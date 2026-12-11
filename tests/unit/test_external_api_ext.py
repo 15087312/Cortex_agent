@@ -8,8 +8,9 @@ from infra.tool_manager.tools import external_api as ea
 # ── _is_private_ip 边界 ───────────────────────────────────────────────────────
 
 def test_no_hostname():
-    assert ea._is_private_ip("not a url") is False
-    assert ea._is_private_ip("") is False
+    # 空主机名 / 非 http(s) 必须 fail-closed 拒绝（SSRF 防护）
+    assert ea._is_private_ip("not a url") is True
+    assert ea._is_private_ip("") is True
 
 
 def test_domain_resolves_to_private(monkeypatch):
@@ -36,9 +37,9 @@ def test_domain_gaierror(monkeypatch):
 
 
 def test_domain_oserror(monkeypatch):
-    # 通用 OSError 不进 web_fetch 的 gaierror 兜底，由外层 except 返回 False
+    # SSRF 守卫异常必须 fail-closed：拒绝（True），不能放行
     with patch("socket.getaddrinfo", side_effect=OSError("conn")):
-        assert ea._is_private_ip("https://bad.example.com") is False
+        assert ea._is_private_ip("https://bad.example.com") is True
 
 
 def test_reserved_ip():
@@ -50,7 +51,7 @@ def test_reserved_ip():
 
 def test_is_private_ip_generic_exception(monkeypatch):
     with patch("urllib.parse.urlparse", side_effect=Exception("boom")):
-        assert ea._is_private_ip("anything") is False
+        assert ea._is_private_ip("anything") is True
 
 
 # ── http_get 分支 ─────────────────────────────────────────────────────────────
@@ -95,7 +96,7 @@ def test_http_get_with_headers(monkeypatch):
     assert r["success"] is True
     assert captured["headers"] == {"Authorization": "Bearer x"}
     assert captured["timeout"] == 100
-    assert captured["allow_redirects"] is True
+    assert captured["allow_redirects"] is False
 
 
 def test_http_get_timeout_clamped(monkeypatch):

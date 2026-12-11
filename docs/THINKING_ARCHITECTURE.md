@@ -21,7 +21,7 @@
 ```
 ModelRunner._think_loop()                          ← 会话循环（跨委托）
   │
-  ├─ ContinuousThinker.continuous_think()          ← 思考轮次
+  ├─ WorkflowThinker.continuous_think()            ← 思考轮次（默认内核）
   │   │
   │   ├─ round 0: _build_prompt()                  ← 重建上下文
   │   │     → 黑板切片（目标/委托/专家发现）
@@ -59,6 +59,17 @@ ModelRunner._think_loop()                          ← 会话循环（跨委托�
 
 双层分离让重建只在需要时发生（新任务、被唤醒），而工具执行的连续上下文保持在 messages 数组中增量追加。
 
+> **实现收敛（2026-11-25）**：图中工具循环（L3）现在只有 **一份实现** `ReActSubflow`
+> （`workflow_react.py`）；`model_runner.py` 里旧的内联 `for turn` 已删除，
+> `THINKING_ENGINE_MODE` 降级为兼容开关（只影响 thinker 类名，不再改变 L3 行为）。
+> 另外 `_wait_for_wakeup(300s)` 是**软窗口**而非硬截止：超时后模型可用
+> `continue_thinking(wait_seconds=N)` 续等；但默认 `PROGRESS_INTERVAL=300` 与超时相等，
+> 心跳不生效。详见 `docs/bugfixes/09-process-docs.md` §146。
+>
+> 深入阅读：[`THINKING_LOOP_DESIGN.md`](./THINKING_LOOP_DESIGN.md)（为什么需要 L2）、
+> [`SUBAGENT_DISPATCH_AND_TIMEOUT.md`](./SUBAGENT_DISPATCH_AND_TIMEOUT.md)（超时与派送）、
+> [`DEAD_CODE_AND_ARCHITECTURE_AUDIT.md`](./DEAD_CODE_AND_ARCHITECTURE_AUDIT.md)（全仓死代码与功能性架构评估）。
+
 ### 跨模型协作
 
 ```
@@ -79,7 +90,7 @@ ModelRunner._think_loop()                          ← 会话循环（跨委托�
 
 ### 关于 RuntimeExpert
 
-`RuntimeExpert` 是一个预留的抽象基类，用于将来可能需要不同生命周期管理的专家类型（如持久运行的安全监控专家）。当前所有专家都走 `_think_loop` → `_generate_with_tools` 路径，`RuntimeExpert.run_cli_mode` 未被生产环境使用。
+`RuntimeExpert` 是早期预留的抽象基类（`modules/thinking/runtime_expert.py`），原设想用于通过子类继承实现独立循环的常驻专家。当前所有专家已统一收敛到 `_think_loop` → `WorkflowThinker` → `ReActSubflow`（靠角色模板、技能、工具白名单与 `scheduled_tasks` 差异化），`RuntimeExpert` 生产零注册、零使用，已在 [`DEAD_CODE_AND_ARCHITECTURE_AUDIT.md`](./DEAD_CODE_AND_ARCHITECTURE_AUDIT.md) 中定性为已被替代、建议删除的遗留抽象。
 
 ---
 

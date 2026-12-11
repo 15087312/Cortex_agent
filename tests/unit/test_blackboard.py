@@ -1,8 +1,25 @@
 """
 Tests for CognitiveBlackboard — shared cognitive state.
 """
+import threading
+
 import pytest
+
+import modules.database.blackboard_repo as brepo
+import modules.database.connection as conn
 from modules.thinking.cognition.blackboard import CognitiveBlackboard
+
+
+@pytest.fixture
+def db(tmp_path, monkeypatch):
+    """真 SQLite（tmp_path），持久化结论由真落库/真恢复验证。"""
+    monkeypatch.setattr(conn.config, "sqlite_path", str(tmp_path / "bb.db"))
+    monkeypatch.setattr(conn, "_db_manager", None)
+    monkeypatch.setattr(conn, "_db_manager_lock", threading.RLock())
+    dm = conn.get_db_manager()
+    dm.initialize()
+    monkeypatch.setattr(brepo, "get_db_manager", lambda: dm)
+    return dm
 
 
 @pytest.fixture
@@ -125,16 +142,8 @@ def test_blackboard_id_default(bb):
     assert len(bb.blackboard_id) > 4
 
 
-def test_persist_and_load_roundtrip(monkeypatch):
-    """persist 落库后可从 (session_id, blackboard_id) 恢复整块黑板状态"""
-    import modules.database.blackboard_repo as brepo
-
-    saved = {}
-    def fake_save(state):
-        saved["state"] = state
-        return True
-    monkeypatch.setattr(brepo, "save_blackboard", fake_save)
-
+def test_persist_and_load_roundtrip(db):
+    """persist → load 真走 SQLite：断言从库里恢复的黑板状态。"""
     src = CognitiveBlackboard(session_id="sess-p", turn_id="turn-p", blackboard_id="bb-test-1")
     src.set_goal("测试目标")
     src.add_observation("expert", "观察内容", metadata={"role": "专家"})
@@ -142,42 +151,25 @@ def test_persist_and_load_roundtrip(monkeypatch):
     src.resume_context = [{"role": "user", "content": "断点"}]
     src.persist()
 
-    state = saved["state"]
-    assert state["blackboard_id"] == "bb-test-1"
-    assert state["session_id"] == "sess-p"
-    assert state["goal"] == "测试目标"
-    assert len(state["observations"]) == 1
-    assert state["observations"][0]["content"] == "观察内容"
-    assert len(state["dialog_entries"]) >= 1
-    assert state["resume_context"] == [{"role": "user", "content": "断点"}]
+    restored = CognitiveBlackboard.load("sess-p", "bb-test-1")
+    assert restored is not None
+    assert restored.blackboard_id == "bb-test-1"
+    assert restored._session_id == "sess-p"
+    assert restored.goal == "测试目标"
+    assert len(restored.observations) == 1
+    assert restored.observations[0].content == "观察内容"
+    assert len(restored.read_dialog()) >= 1
+    assert restored.resume_context == [{"role": "user", "content": "断点"}]
 
 
-def test_load_restores_blackboard(monkeypatch):
-    """load 从 DB 恢复黑板（含断点上下文）"""
-    import modules.database.blackboard_repo as brepo
-
-    snapshot = {
-        "session_id": "sess-l",
-        "turn_id": "turn-l",
-        "blackboard_id": "bb-test-2",
-        "goal": "恢复目标",
-        "current_plan": [],
-        "active_tasks": [],
-        "observations": [
-            {"observation_id": "o1", "tier": "expert", "content": "旧观察",
-             "created_at": 100.0, "metadata": {}}
-        ],
-        "risks": [],
-        "memory_refs": [],
-        "delegations": {},
-        "expert_findings": {},
-        "decisions": [],
-        "runtime_state": {},
-        "final_response": "最终答复",
-        "dialog_entries": [],
-        "resume_context": [{"role": "assistant", "content": "断点继续"}],
-    }
-    monkeypatch.setattr(brepo, "load_blackboard", lambda s, b: snapshot)
+def test_load_restores_blackboard(db):
+    """load 从真 DB 恢复黑板（含断点上下文与最终答复）。"""
+    src = CognitiveBlackboard(session_id="sess-l", turn_id="turn-l", blackboard_id="bb-test-2")
+    src.set_goal("恢复目标")
+    src.add_observation("expert", "旧观察")
+    src.final_response = "最终答复"
+    src.resume_context = [{"role": "assistant", "content": "断点继续"}]
+    src.persist()
 
     bb2 = CognitiveBlackboard.load("sess-l", "bb-test-2")
     assert bb2 is not None
@@ -187,10 +179,8 @@ def test_load_restores_blackboard(monkeypatch):
     assert bb2.resume_context == [{"role": "assistant", "content": "断点继续"}]
 
 
-def test_load_missing_returns_none(monkeypatch):
-    """按不存在键 load 返回 None"""
-    import modules.database.blackboard_repo as brepo
-    monkeypatch.setattr(brepo, "load_blackboard", lambda s, b: None)
+def test_load_missing_returns_none(db):
+    """按不存在键 load 返回 None（真 DB 查询，不再用假 load）。"""
     assert CognitiveBlackboard.load("sess-x", "bb-x") is None
 
 
@@ -372,21 +362,26 @@ def test_delegation_failed_status_and_error():
 
 
 async def test_broadcast_carries_session_id(monkeypatch):
-    """_broadcast 的 metadata 必须带 session_id，否则 MessageBus emitter 无法精确路由 → 多会话串台。"""
+    """真 MessageBus + 双会话 emitter：metadata 的 session_id 必须让事件只进本会话。
+
+    原版用 FakeBus.captured 只看消息对象，删掉 metadata.session_id 仍能通过。
+    """
+    import asyncio
     import modules.thinking.communication.message_bus as mb_mod
+    from modules.thinking.communication.message_bus import ModelMessageBus
 
-    captured = {}
+    bus = ModelMessageBus()
+    monkeypatch.setattr(mb_mod, "get_message_bus", lambda: bus)
+    events_a, events_b = [], []
+    bus.set_event_emitter(events_a.append, session_id="session_ABC")
+    bus.set_event_emitter(events_b.append, session_id="session_other")
 
-    class FakeBus:
-        async def broadcast(self, msg):
-            captured["msg"] = msg
-            return "mid"
-
-    monkeypatch.setattr(mb_mod, "get_message_bus", lambda: FakeBus())
     board = CognitiveBlackboard(session_id="session_ABC", turn_id="t1")
     board.write_response("expert_1", "expert", "专家回复")
-    import asyncio
     await asyncio.sleep(0)  # 让 create_task 的 broadcast 协程执行
-    msg = captured["msg"]
+
+    assert len(bus._broadcast_history) == 1
+    msg = bus._broadcast_history[0]
     assert msg.metadata.get("session_id") == "session_ABC"
     assert msg.metadata.get("dialog_id") == "session_ABC"
+    assert len(events_a) == 1 and events_b == [], "事件必须只投递给本会话 emitter"

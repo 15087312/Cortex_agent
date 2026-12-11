@@ -119,16 +119,23 @@ def start_backend(args) -> subprocess.Popen:
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
 
+def _client_host(host: str) -> str:
+    """将通配绑定地址归一为本机可连接地址（Windows 下连接 0.0.0.0 会报 WinError 10049）。"""
+    return "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+
+
 # @link:block FnCortexMainLaunchTui_4a20ed = Structure
-def launch_tui(args):
-    """启动 TUI（替换当前进程）"""
-    api_url = args.api_url or f"http://{args.host}:{args.port}"
+def launch_tui(args, *, replace_process: bool = True):
+    """启动 TUI（连接远程时可替换进程；自托管后端时用 subprocess.run 以保留 stderr 管道与优雅停机）。"""
+    api_url = args.api_url or f"http://{_client_host(args.host)}:{args.port}"
     cmd = [sys.executable, "-m", "cli_tui.main", "--api-url", api_url]
     if args.api_key:
         cmd.extend(["--api-key", args.api_key])
     if args.model:
         cmd.extend(["--model", args.model])
-    os.execvp(sys.executable, cmd)
+    if replace_process:
+        os.execvp(sys.executable, cmd)
+    return subprocess.run(cmd)
 
 
 # @link:block FnCortexMainLaunchQt_784bef = Structure
@@ -144,11 +151,20 @@ def _launch_qt(args, api_url, backend_proc, cleanup) -> None:
     server_script = str(frontend_dir / "server.py")
     main_script = str(frontend_dir / "main.py")
 
+    child_env = os.environ.copy()
+    child_env["SERVER_PORT"] = str(args.port)
+    if backend_proc is not None and isinstance(getattr(backend_proc, "pid", None), int) and backend_proc.pid > 1:
+        # 显式把后端 PID 透传给代理与 Qt 客户端：
+        # 1) server.py 的 bind_backend() 立即命中，不再阻塞 2s 等 backend_pid.json；
+        # 2) frontend/main.py 的 _ensure_backend() 得知后端已由启动器拉起，不再重复起第二个 uvicorn 导致 Errno 48。
+        child_env["CORTEX_BACKEND_PID"] = str(backend_proc.pid)
+
     print("🚀 启动前端代理 (server.py)...")
     import subprocess as _sp
     front_server = _sp.Popen(
         [sys.executable, server_script],
         cwd=str(project_root),
+        env=child_env,
         stdout=_sp.DEVNULL, stderr=_sp.DEVNULL,
     )
     # 代理是纯静态服务器，端口起来即可；轮询而非固定 sleep(1)
@@ -158,15 +174,42 @@ def _launch_qt(args, api_url, backend_proc, cleanup) -> None:
 
     print("🪟 打开桌面窗口...")
     import subprocess as _sp2
-    desktop_proc = _sp2.Popen([sys.executable, main_script], cwd=str(project_root))
+    desktop_proc = _sp2.Popen(
+        [sys.executable, main_script],
+        cwd=str(project_root),
+        env=child_env,
+    )
     _mark("Qt 进程 spawn")
     _report("cortex --qt 启动耗时（到窗口 spawn）")
 
+    _cleaned = False
+
+    def _stop_all_qt_children():
+        nonlocal _cleaned
+        if _cleaned:
+            return
+        _cleaned = True
+        for proc in (front_server, desktop_proc):
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+            except Exception:
+                pass
+        if backend_proc is not None:
+            try:
+                if backend_proc.poll() is None:
+                    backend_proc.terminate()
+                    try:
+                        backend_proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        backend_proc.kill()
+            except Exception:
+                pass
+
 # @link:block FnCortexMainQtCleanup_422e6a = Structure
     def qt_cleanup(signum=None, frame=None):
-        front_server.terminate()
-        desktop_proc.terminate()
-        cleanup()
+        _stop_all_qt_children()
+        sys.exit(0)
 
     signal.signal(signal.SIGINT, qt_cleanup)
     signal.signal(signal.SIGTERM, qt_cleanup)
@@ -174,6 +217,9 @@ def _launch_qt(args, api_url, backend_proc, cleanup) -> None:
         desktop_proc.wait()
     except KeyboardInterrupt:
         qt_cleanup()
+    finally:
+        # 窗口正常退出（Cmd+Q 等）后也优雅停掉代理与后端，避免后端靠 orphan-watchdog os._exit 残留陈旧 PID 文件
+        _stop_all_qt_children()
 
 
 # @link:block FnCortexMainWaitPort_e20514 = Structure
@@ -211,7 +257,7 @@ def main():
         return
 
     # ── 模式 2: 自动启动后端 ──
-    api_url = f"http://{args.host}:{args.port}"
+    api_url = f"http://{_client_host(args.host)}:{args.port}"
 
     # 端口被占用 → 停止旧进程再重启
     if _port_in_use(args.port):
@@ -220,21 +266,30 @@ def main():
             if sys.platform == "win32":
                 import subprocess as _sp
                 r = _sp.run(["netstat", "-ano"], capture_output=True, text=True, timeout=5)
+                target_suffix = f":{args.port}"
                 for line in r.stdout.split("\n"):
-                    if f":{args.port}" in line and ("LISTENING" in line or "ESTABLISHED" in line):
-                        parts = line.strip().split()
-                        if parts:
-                            pid = parts[-1]
-                            if pid != my_pid:
-                                _sp.run(["taskkill", "/PID", pid, "/F"], capture_output=True, timeout=3)
+                    parts = line.strip().split()
+                    # 仅精确匹配本地监听端口（LISTENING），避免误杀前缀端口或客户端 ESTABLISHED 连接
+                    if len(parts) >= 5 and parts[3].upper() == "LISTENING" and parts[1].endswith(target_suffix):
+                        pid = parts[-1]
+                        if pid != my_pid and pid.isdigit():
+                            _sp.run(["taskkill", "/PID", pid, "/F"], capture_output=True, timeout=3)
             else:
                 import subprocess as _sp
-                pid_cmd = ["lsof", "-ti", f"tcp:{args.port}"]
-                pids = _sp.check_output(pid_cmd, timeout=5).decode().strip().split()
+                pid_cmd = ["lsof", "-ti", f"tcp:{args.port}", "-sTCP:LISTEN"]
+                try:
+                    pids = _sp.check_output(pid_cmd, timeout=5).decode().strip().split()
+                except _sp.CalledProcessError:
+                    # TOCTOU：旧进程恰好已释放端口，不视为错误
+                    pids = []
                 for pid in pids:
                     if pid != my_pid:
                         os.kill(int(pid), signal.SIGTERM)
-            time.sleep(1.5)
+            # 轮询等待旧进程释放端口（lifespan 优雅关停可能需 3~4s），最多 6s
+            for _ in range(30):
+                if not _port_in_use(args.port):
+                    break
+                time.sleep(0.2)
         except Exception as e:
             print(f"⚠ 无法释放端口 {args.port}: {e}，后端可能启动失败")
             raise
@@ -246,8 +301,8 @@ def main():
     try:
         from utils.port_discovery import save_backend_port
         save_backend_port(args.port)
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"⚠ 写入后端端口发现文件失败，前端代理可能连错端口: {e}", file=sys.stderr)
 
     # 读取后端初始化日志（配置目录创建、WARNING 等）
     import threading
@@ -295,6 +350,10 @@ def main():
         print("   1. 后端是否异常退出（查看上方日志）")
         print("   2. 视觉模型加载是否过慢（可切换到 API 后端或设 VISION_BACKEND=api）")
         backend_proc.terminate()
+        try:
+            backend_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            backend_proc.kill()
         sys.exit(1)
 
     if args.no_tui:
@@ -307,7 +366,10 @@ def main():
         except KeyboardInterrupt:
             cleanup()
     else:
-        launch_tui(args)
+        try:
+            launch_tui(args, replace_process=False)
+        finally:
+            cleanup()
 
 
 if __name__ == "__main__":

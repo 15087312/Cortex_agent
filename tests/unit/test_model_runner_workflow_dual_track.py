@@ -1,15 +1,13 @@
-"""ModelRunner 思考内核双轨平替测试 (Phase 1 验收)
+"""ModelRunner 思考内核契约测试
 
-验证 ModelRunner 能够根据配置开关平滑在 ContinuousThinker 和 WorkflowThinker 之间切换，
-且契约、属性、生命周期完全一致。
+验证 ModelRunner 统一使用 WorkflowThinker 状态机内核，
+且契约、属性、生命周期完整。
 """
 import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from config.settings import settings
-from modules.thinking.core.continuous_thinker import ContinuousThinker
 from modules.thinking.core.model_runner import ModelRunner
 from modules.thinking.core.workflow_thinker import WorkflowThinker
 
@@ -38,27 +36,8 @@ def fake_model_runner():
     return runner
 
 
-def test_model_runner_defaults_to_continuous(fake_model_runner, monkeypatch):
-    """验证默认配置下使用 ContinuousThinker"""
-    monkeypatch.setattr(settings, "THINKING_ENGINE_MODE", "continuous")
-    
-    # 触发 _think_loop 的初始化部分（通过局部运行）
-    async def init_runner():
-        # mock _think_loop 后续循环，仅测试 thinker 创建
-        with patch.object(ContinuousThinker, "continuous_think", AsyncMock(return_value=[])):
-            fake_model_runner._running = False  # 启动后立刻退出
-            await fake_model_runner._think_loop()
-
-    _run(init_runner())
-    assert isinstance(fake_model_runner._thinker, ContinuousThinker)
-    assert fake_model_runner._thinker.max_rounds == 5
-    assert fake_model_runner._thinker.min_rounds == 1
-
-
-def test_model_runner_switches_to_workflow(fake_model_runner, monkeypatch):
-    """验证开启 workflow 模式后平滑切换为 WorkflowThinker"""
-    monkeypatch.setattr(settings, "THINKING_ENGINE_MODE", "workflow")
-
+def test_model_runner_uses_workflow_thinker(fake_model_runner):
+    """验证 ModelRunner._think_loop 默认实例化 WorkflowThinker"""
     async def init_runner():
         with patch.object(WorkflowThinker, "continuous_think", AsyncMock(return_value=[])):
             fake_model_runner._running = False
@@ -67,13 +46,10 @@ def test_model_runner_switches_to_workflow(fake_model_runner, monkeypatch):
     _run(init_runner())
     assert isinstance(fake_model_runner._thinker, WorkflowThinker)
     assert fake_model_runner._thinker.max_rounds == 5
-    assert fake_model_runner._thinker.min_rounds == 1
 
 
-def test_workflow_thinker_runner_lifecycle_contract(fake_model_runner, monkeypatch):
+def test_workflow_thinker_runner_lifecycle_contract(fake_model_runner):
     """验证 WorkflowThinker 具备 ModelRunner 所需的全部接口契约与生命周期方法"""
-    monkeypatch.setattr(settings, "THINKING_ENGINE_MODE", "workflow")
-
     async def test_contract():
         with patch.object(WorkflowThinker, "continuous_think", AsyncMock(return_value=[])):
             fake_model_runner._running = False

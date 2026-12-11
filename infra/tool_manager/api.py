@@ -37,14 +37,15 @@ async def _security_gate_check(tool_name: str, params: Dict[str, Any], caller_ro
         raise HTTPException(status_code=403, detail=f"安全门控拦截: {reason}")
 
 
+_EXTERNAL_ALLOWED_ROLES = {"expert", "supervisor", "commander"}
+
+
 # @link:block FnInfraToolManagerApiRequireToolAuth_0773d7 = Structure
 def require_tool_auth(x_api_key: str = Header(None), caller_role: str = Header(default="expert")) -> str:
-    """统一认证 + 提取调用者角色"""
+    """统一认证 + 提取调用者角色（禁止外部请求自称 system 提权）"""
     require_api_key(x_api_key)
 
-    # Validate caller_role is from a limited set of allowed roles
-    allowed_roles = {"expert", "supervisor", "commander", "system"}
-    if caller_role not in allowed_roles:
+    if caller_role not in _EXTERNAL_ALLOWED_ROLES:
         caller_role = "expert"
 
     return caller_role
@@ -82,11 +83,11 @@ async def get_tool_status():
 
 
 # @link:block FnInfraToolManagerApiCallTool_92691b = Structure
-@router.post("/call", dependencies=[Depends(require_tool_auth)])
+@router.post("/call")
 async def call_tool(
     tool_name: str = Body(..., description="工具名称"),
     params: Dict[str, Any] = Body(default={}, description="工具参数"),
-    caller_role: str = Header(default="expert", description="调用者角色")
+    caller_role: str = Depends(require_tool_auth),
 ):
     """调用工具（经过安全门检查）"""
     await _security_gate_check(tool_name, params, caller_role)
@@ -95,32 +96,38 @@ async def call_tool(
 
 
 # @link:block FnInfraToolManagerApiCallToolSync_7a8cde = Structure
-@router.post("/call-sync", dependencies=[Depends(require_tool_auth)])
+@router.post("/call-sync")
 async def call_tool_sync(
     tool_name: str = Body(..., description="工具名称"),
     params: Dict[str, Any] = Body(default={}, description="工具参数"),
-    caller_role: str = Header(default="expert", description="调用者角色")
+    caller_role: str = Depends(require_tool_auth),
 ):
-    """同步调用工具（经过安全门检查）"""
+    """同步调用工具（经过安全门检查，放线程池避免阻塞事件循环）"""
+    import asyncio
     await _security_gate_check(tool_name, params, caller_role)
-    result = tool_manager.call_tool_sync(tool_name, params, caller_role=caller_role)
+    result = await asyncio.to_thread(tool_manager.call_tool_sync, tool_name, params, caller_role=caller_role)
     return {"success": True, "data": result}
 
 
 # @link:block FnInfraToolManagerApiCallFromJson_c359bd = Structure
-@router.post("/call-json", dependencies=[Depends(require_tool_auth)])
-async def call_from_json(json_str: str = Body(..., description="JSON格式的工具调用")):
+@router.post("/call-json")
+async def call_from_json(
+    json_str: str = Body(..., description="JSON格式的工具调用"),
+    auth_role: str = Depends(require_tool_auth),
+):
     """从JSON调用工具（经过安全门检查）"""
+    import asyncio
     try:
         import json
         parsed = json.loads(json_str) if isinstance(json_str, str) else json_str
         tool_name = parsed.get("tool_name") or parsed.get("name", "")
         params = parsed.get("params") or parsed.get("arguments", {})
-        caller_role = parsed.get("caller_role", "expert")
+        raw_role = parsed.get("caller_role", auth_role)
+        caller_role = raw_role if raw_role in _EXTERNAL_ALLOWED_ROLES else "expert"
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON format")
     await _security_gate_check(tool_name, params, caller_role)
-    result = tool_manager.call_tool_sync(tool_name, params, caller_role=caller_role)
+    result = await asyncio.to_thread(tool_manager.call_tool_sync, tool_name, params, caller_role=caller_role)
     return {"success": True, "data": result}
 
 
@@ -171,7 +178,7 @@ async def clear_tool_events():
 
 
 # @link:block FnInfraToolManagerApiSetToolEnabled_8bb62b = Structure
-@router.put("/enabled/{tool_name}")
+@router.put("/enabled/{tool_name}", dependencies=[Depends(require_tool_auth)])
 async def set_tool_enabled(tool_name: str, body: dict = None):
     """运行时启用/禁用工具（持久化）。安全工具不可禁用。"""
     body = body or {}
@@ -218,8 +225,9 @@ async def list_ai_tools():
                 rec = persisted.get(name)
                 if rec and isinstance(rec, dict):
                     ai_tools[name]["code"] = rec.get("code", "")
-    except Exception as _swallowed_err:
-        logger.debug(f"[list_ai_tools] ignored Exception: {_swallowed_err}")
+    except Exception as e:
+        # 持久化代码读不到会把工具代码当成空串返回，回写时可能覆盖真实代码
+        logger.warning(f"[list_ai_tools] 读取持久化代码失败: {e}", exc_info=True)
     return {"success": True, "data": {"tools": ai_tools, "count": len(ai_tools)}}
 
 

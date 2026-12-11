@@ -90,67 +90,7 @@ def test_model_interface_exports():
     assert ChatMessage and ChatResponse
 
 
-# ───────────────────────── infra.tool_manager ─────────────────────────
-def test_context_budget_allocate():
-    from infra.tool_manager.context_budget import ContextBudget, ContextBudgetManager
-    b = ContextBudget()
-    r = b.allocate(10)
-    assert set(r) == {"system_prompt", "tool_descriptions", "conversation_history", "memory_retrieval"}
-    assert sum(r.values()) <= b.total_tokens
-    # 工具少 → 减少工具描述空间
-    low = b.allocate(2)["tool_descriptions"]
-    many = b.allocate(30)["tool_descriptions"]
-    assert low <= many
-    m = ContextBudgetManager()
-    assert m.estimate_tokens("这是一个比较长的测试文本，用于估算 token 数量") > 0
-    assert m.estimate_tokens("") == 0
-
-
-def test_tool_discovery_search():
-    from infra.tool_manager.tool_discovery import get_tool_discovery_engine
-    res = get_tool_discovery_engine().search("文件", limit=3)
-    assert isinstance(res, list)
-    for r in res:
-        assert r.tool_name and r.relevance_score >= 0
-
-
-def test_tool_discovery_categories():
-    from infra.tool_manager.tool_discovery import get_tool_discovery_engine
-    eng = get_tool_discovery_engine()
-    cats = eng.get_tools_by_category("query")
-    assert isinstance(cats, list)
-    assert isinstance(eng.get_tools_by_tag("file"), list)
-
-
-# ───────────────────────── infra.mcp ─────────────────────────
-def test_in_memory_tool_provider():
-    from infra.mcp.in_memory import InMemoryMCPToolProvider
-    from infra.mcp.types import ToolSpec
-    t = ToolSpec(name="t1", description="d", source="test", risk_level="LOW")
-    prov = InMemoryMCPToolProvider()
-    prov.register(t)
-    assert prov.get_tool("t1").name == "t1"
-    assert prov.list_tools(source="test") == {"t1": t}
-    assert prov.list_tools(source="other") == {}
-    api = prov.get_tools_for_api(["t1"])
-    assert api and api[0]["function"]["name"] == "t1"
-    assert prov.get_tools_for_api(["nope"]) == []
-    assert prov.get_tool("missing") is None
-
-
-# ───────────────────────── modules.database ─────────────────────────
-def test_database_models_importable():
-    import modules.database.models  # noqa: F401  占位模块，保证可导入
-
-
 # ───────────────────────── modules.management ─────────────────────────
-def test_management_error_reporter():
-    from modules.management.interface import get_error_reporter, ErrorReporterPort
-    reporter = get_error_reporter()
-    assert reporter is not None
-    assert hasattr(reporter, "report")
-
-
 def test_management_core_interfaces():
     from modules.management.core.interfaces import (
         PerceptionStatusAdapter,
@@ -314,10 +254,6 @@ def test_probe_permission():
     assert isinstance(pm.can_control("large", "expert"), bool)
 
 
-def test_runtime_expert_importable():
-    import modules.thinking.runtime_expert  # noqa: F401
-
-
 def test_session_graph():
     from modules.thinking.session_graph import SessionGraphStore
     g = SessionGraphStore()
@@ -328,30 +264,8 @@ def test_session_graph():
 
 
 # ───────────────────────── utils 工具模块冒烟 ─────────────────────────
-def test_utils_async_json_exceptions():
-    import asyncio
-    from utils.async_utils import async_wrap
-    from utils.json_utils import DateTimeEncoder
-    from utils.exceptions import BackendError, ModelError, ToolError
-    from datetime import datetime
-    assert asyncio.run(async_wrap(lambda: 42)()) == 42
-    assert DateTimeEncoder().default(datetime(2026, 1, 1)) == "2026-01-01T00:00:00"
-    e = BackendError("消息", cause=ValueError("根因"), code=400)
-    assert isinstance(e, BackendError)
-    assert issubclass(ModelError, BackendError)
-    assert issubclass(ToolError, BackendError)
-
-
-def test_utils_time_autostart_power():
-    from utils.time_utils import now, datetime_to_timestamp, format_datetime
+def test_utils_autostart_power():
     from utils.autostart import _build_plist
     from utils.power import is_active
-    assert datetime_to_timestamp(now()) > 0
     assert "Label" in _build_plist()
     assert isinstance(is_active(), bool)
-
-
-def test_utils_ocr_engine_importable():
-    from utils.ocr_utils import get_ocr_engine
-    engine, _ = get_ocr_engine()
-    assert engine is not None or True  # 无 OCR 依赖时返回 (None, 原因)，不抛异常

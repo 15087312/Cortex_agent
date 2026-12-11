@@ -186,7 +186,7 @@ def broadcast(session_id: str) -> List[Dict[str, Any]]:
         )
         connection_manager.send_json_from_thread(session_id, envelope)
     except Exception as e:
-        logger.debug(f"[Pending] 推送待办快照失败 (非致命): {e}")
+        logger.warning(f"[Pending] 推送待办快照失败 session={session_id}，卡片可能不显示: {e}", exc_info=True)
     return requests
 
 

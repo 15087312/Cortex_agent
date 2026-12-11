@@ -287,7 +287,9 @@ class TestMain:
         times = [0.0, 0.0, 0.0, 0.0, 300.0, 300.0]
 
         def fake_time():
-            return times.pop(0)
+            # watchdog.bind_backend() 也会读同一个 time.time（模块对象被 monkeypatch）；
+            # 有限列表会被额外调用耗尽，超出后沿用最后的 300.0 即可。
+            return times.pop(0) if times else 300.0
 
         monkeypatch.setattr(dss.time, "time", fake_time)
         lines = [
@@ -302,7 +304,8 @@ class TestMain:
         monkeypatch.setattr(dss.sys, "stdin", iter(lines))
         dss.main()
         msgs = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
-        assert len(msgs) == 3
+        assert len(msgs) == 4
         assert msgs[0]["result"]["serverInfo"]["name"] == "screen_diff"
         assert {t["name"] for t in msgs[1]["result"]["tools"]} & {"get_stats"}
         assert msgs[2]["result"]["isError"] is True
+        assert msgs[3]["error"]["code"] == -32601

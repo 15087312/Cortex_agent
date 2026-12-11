@@ -14,6 +14,19 @@ from utils.logger import setup_logger
 
 
 logger = setup_logger(__name__)
+
+
+# Gemini functionDeclarations.parameters 只接受 JSON Schema 的一个子集。
+# 直接透传 OpenAI 风格 schema 会因为 additionalProperties / minProperties 等
+# 关键字报 400（Unknown name "additionalProperties" ...）。这里按白名单清洗，
+# 其余约束靠 description 表达，避免整次模型调用失败。
+_GEMINI_SCHEMA_KEYS = frozenset({
+    "type", "description", "enum", "items", "properties", "required",
+    "format", "nullable", "minimum", "maximum", "minLength", "maxLength",
+    "pattern", "minItems", "maxItems", "anyOf",
+})
+
+
 class GeminiProvider(ProviderBase):
     """Google Gemini 原生 GenerateContent API"""
 
@@ -35,9 +48,7 @@ class GeminiProvider(ProviderBase):
     def _role_to_gemini(role: str) -> str:
         if role == "assistant":
             return "model"
-        if role == "system":
-            return "user"  # system 单独提取，不进入 contents
-        return role  # user / tool → user（工具结果也归入 user）
+        return "user"  # user / tool / system → user（Gemini API 仅接受 user 或 model）
 
 # @link:block FnConfigProvidersGeminiMessagesToContents_07c85f = Structure
     def _messages_to_contents(self, messages: List[Dict[str, Any]]) -> tuple[List[Dict[str, Any]], List[str]]:
@@ -65,11 +76,53 @@ class GeminiProvider(ProviderBase):
                         "functionCall": {"name": fn.get("name", ""), "args": args},
                     })
             elif m.get("tool_call_id"):
-                parts.append({"text": content})
+                parts.append({"text": content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)})
+            elif isinstance(content, list):
+                for blk in content:
+                    if not isinstance(blk, dict):
+                        continue
+                    btype = blk.get("type")
+                    if btype == "text" and blk.get("text"):
+                        parts.append({"text": str(blk["text"])})
+                    elif btype == "image_url":
+                        url = (blk.get("image_url") or {}).get("url", "")
+                        if isinstance(url, str) and url.startswith("data:") and "," in url:
+                            head, b64 = url.split(",", 1)
+                            mime = head[5:].split(";", 1)[0] or "image/jpeg"
+                            parts.append({"inlineData": {"mimeType": mime, "data": b64}})
             else:
                 parts.append({"text": content})
             contents.append({"role": self._role_to_gemini(role), "parts": parts})
         return contents, system_texts
+
+    @classmethod
+    def _sanitize_schema(cls, schema: Any) -> Any:
+        """把 OpenAI/JSON Schema 转成 Gemini Schema 支持的子集（递归）。"""
+        if not isinstance(schema, dict):
+            return schema
+        out: Dict[str, Any] = {}
+        schema_type = schema.get("type")
+        if isinstance(schema_type, list):
+            # Gemini 的 type 是单值；联合类型里的 null 用 nullable 表达
+            non_null = [t for t in schema_type if t != "null"]
+            if non_null:
+                out["type"] = non_null[0] if len(non_null) == 1 else non_null
+                if "null" in schema_type:
+                    out["nullable"] = True
+        for key, value in schema.items():
+            if key == "type" and isinstance(schema_type, list):
+                continue
+            if key not in _GEMINI_SCHEMA_KEYS:
+                continue
+            if key == "properties" and isinstance(value, dict):
+                out[key] = {name: cls._sanitize_schema(prop) for name, prop in value.items()}
+            elif key == "items":
+                out[key] = cls._sanitize_schema(value)
+            elif key == "anyOf" and isinstance(value, list):
+                out[key] = [cls._sanitize_schema(item) for item in value]
+            else:
+                out[key] = value
+        return out
 
 # @link:block FnConfigProvidersGeminiToolsToGemini_6086ff = Structure
     def _tools_to_gemini(self, tools: List[Dict]) -> Optional[List[Dict]]:
@@ -79,7 +132,9 @@ class GeminiProvider(ProviderBase):
             declarations.append({
                 "name": func.get("name", ""),
                 "description": func.get("description", ""),
-                "parameters": func.get("parameters", func.get("input_schema", {})),
+                "parameters": self._sanitize_schema(
+                    func.get("parameters", func.get("input_schema", {}))
+                ),
             })
         if not declarations:
             return None
@@ -208,6 +263,9 @@ class GeminiProvider(ProviderBase):
         for part in parts:
             if "text" in part:
                 result["content"] = result.get("content", "") + part["text"]
+            elif "thought" in part:
+                # Gemini thinking 模型的思考片段（流式）
+                result["reasoning_content"] = result.get("reasoning_content", "") + part["thought"]
             elif "functionCall" in part:
                 fc = part["functionCall"]
                 result["tool_calls"] = result.get("tool_calls", []) + [

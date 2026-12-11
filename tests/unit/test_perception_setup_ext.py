@@ -2,7 +2,7 @@
 
 补足: 已启动时重建、event_bus 为空、PetEngine 失败、屏幕感知关闭、
       非 hotkey 语音模式、语音依赖不可用、窗口后台循环各分支、
-      OCR 初始化异常、定时任务失败、stop 全组件收尾、get_status 全量、单例双重检查锁。
+      定时任务失败、stop 全组件收尾、get_status 全量、单例双重检查锁。
 """
 import threading
 from unittest.mock import MagicMock, patch
@@ -25,7 +25,6 @@ def _patch_common(monkeypatch):
 def _new_system():
     ps = PerceptionSystem()
     ps._setup_window_detector = MagicMock()
-    ps._setup_ocr_detector = MagicMock()
     return ps
 
 
@@ -69,7 +68,6 @@ def test_setup_screen_disabled(monkeypatch):
     ps = _new_system()
     ps.setup(voice_enabled=False)
     ps._setup_window_detector.assert_not_called()
-    ps._setup_ocr_detector.assert_not_called()
 
 
 def test_setup_voice_wakeword_mode(monkeypatch):
@@ -197,19 +195,8 @@ def test_window_detector_loop_exit_via_condition(monkeypatch):
 
 
 # ====================================================================
-# OCR / start / stop / status
+# start / stop / status
 # ====================================================================
-
-def test_setup_ocr_detector_exception(monkeypatch):
-    import modules.perception.detectors.ocr_detector as ocr_mod
-    monkeypatch.setattr(
-        ocr_mod, "OCRDetector",
-        lambda **kw: (_ for _ in ()).throw(RuntimeError("ocr down")),
-    )
-    ps = PerceptionSystem()
-    ps._setup_ocr_detector()
-    assert ps.ocr_detector is None
-
 
 def test_start_task_manager_failure():
     ps = PerceptionSystem()
@@ -223,8 +210,8 @@ def test_start_task_manager_failure():
 def test_stop_with_all_components():
     ps = PerceptionSystem.__new__(PerceptionSystem)
     ps._started = True
-    ocr = MagicMock()
-    ps.ocr_detector = ocr
+    vd = MagicMock()
+    ps.voice_detector = vd
     t = MagicMock()
     ps._window_detector_thread = t
     ps._window_stop_event = threading.Event()
@@ -233,7 +220,7 @@ def test_stop_with_all_components():
     import modules.perception.events.bus as bus_mod
     with patch.object(bus_mod, "get_event_bus", return_value=bus):
         ps.stop()
-    ocr.stop.assert_called_once()
+    vd.stop.assert_called_once()
     t.join.assert_called_once_with(timeout=3)
     assert ps._window_detector_thread is None
     ps.world_state.stop.assert_called_once_with(bus)
@@ -249,9 +236,6 @@ def test_get_status_populated():
     wd = MagicMock()
     wd.is_available.return_value = True
     ps.window_detector = wd
-    od = MagicMock()
-    od.is_available.return_value = True
-    ps.ocr_detector = od
     ws = MagicMock()
     ws.get_state.return_value.to_dict.return_value = {"active_app": "x"}
     ps.world_state = ws
@@ -264,7 +248,8 @@ def test_get_status_populated():
     assert status["voice_available"] is True
     assert status["voice_detector_type"] == "voice"
     assert status["window_detector_available"] is True
-    assert status["ocr_detector_available"] is True
+    # OCR 检测器已移除，状态恒为 False（见 modules/perception/setup.py get_status）
+    assert status["ocr_detector_available"] is False
     assert status["world_state"] == {"active_app": "x"}
     assert status["event_bus"] == {"total_events": 3}
 

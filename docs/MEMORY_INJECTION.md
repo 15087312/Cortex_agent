@@ -96,17 +96,16 @@ modules/thinking/chat_light/continuous_thinker._extract_memory (line 157)
 
 ### 4.2 记忆块逻辑（会话优先）
 ```python
-# 1. 会话记忆 = 【对话历史】（system prompt 注入），事件记忆按 owner_id + 门控：
-#    _memory_focus 始终召回 / 本会话已有历史对话时才 retrieve（core/continuous_thinker._build_prompt）
-events = await retrieval.retrieve(query, owner_id=f"{tier}::{model_id}", threshold=0.10)
-
-# 2. 事件记忆补充
-events = session_events
-if self._memory_focus:            # 显式聚焦：始终召回
-    events += retrieve_mixed(mix=self._memory_focus)
-elif session_events:              # 有会话记忆 → 补充全局相关
-    events += retrieve(query=initial_question)
-# 无会话记忆且无聚焦 → events 为空 → 不注入
+# 1. 会话记忆 = 【对话历史】（system prompt 注入），事件记忆按 owner_id + 门控
+#    当前实现位于 core/workflow_thinker.py:513-523（core/continuous_thinker 是其子类并继承该逻辑）
+# 2. 事件记忆（命中哪一路就注入哪一路的结果，不是累加）
+if self._memory_focus:            # 显式聚焦：始终召回；权重按"条数配比"分配，各主题至少 1 条
+    events = await retrieval.retrieve_mixed(mix=self._memory_focus, max_results=5,
+                                             threshold=0.10, owner_id=owner_id)
+elif has_conversation:            # 本会话已有历史对话 → 按当前问题全局检索
+    events = await retrieval.retrieve(query=initial_question, owner_id=owner_id, threshold=0.10)
+else:                             # 新会话且无聚焦 → 不注入
+    events = []
 
 # 3. 格式化标注
 【当前会话记忆】     ← 会话事件（不带日期）
@@ -216,7 +215,7 @@ model_runner._generate(prompt)
 - **事件记忆 = 全局记忆**：全局 `EventStore` 提取的事件，以 `【曾经发生的事】`（标注日期 + 注释"非当前会话、仅供参考、优先当前会话对话"）注入 user 消息。
 - **AI 知道当前时间**：`_build_time_context()`（model_runner.py:1334）给 system prompt 注入 `【当前时间】` + `【对话对象】` + `【上次对话】`。
 
-**事件记忆注入 gate**（`continuous_thinker._build_prompt` + `modules/thinking/chat_light/continuous_thinker._recall_memories`）：
+**事件记忆注入 gate**（`core/workflow_thinker.py:513-523`；`core/continuous_thinker` 继承该逻辑，`chat_light` 轻量路径无记忆焦点）：
 ```
 if _memory_focus:               # 显式记忆聚焦 → 始终注入
     events = retrieve_mixed(...)
@@ -229,6 +228,9 @@ else:                           # 新会话（如只发"1"）→ 不注入事件
 - 多轮会话（有历史对话）→ 注入与当前问题相关的全局事件记忆（`【曾经发生的事】`+日期）
 
 **验证**：新会话"1"→ 不注入；多轮会话 → 注入全局相关事件；显式聚焦 → 始终注入。
+`SET_MEMORY_FOCUS_TOOL` 仅对 large 可见（`tool_permission_controller.get_control_tools`），
+调用时校验权重（0~1、总和≈1、最多 5 主题）并返回回执；`reset=true` 或空 `mix` 清除焦点，
+`reset_for_continuation()` / `clear_memory()` 也会清除（§139）。
 
 ---
 

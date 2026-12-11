@@ -2,7 +2,31 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+
+# @link:block FnInfraMcpTypesDeriveMcpRiskAndCategory_61a101 = Structure
+def derive_mcp_risk_and_category(annotations: Optional[Dict[str, Any]]) -> Tuple[str, str]:
+    """根据 MCP Tool Annotations 自动推导本地 fail-closed 安全风险等级与类别。
+
+    规则：
+    - `destructiveHint=True` → (`HIGH`, `mutation`)，强制触发高危审批；
+    - `readOnlyHint=True` 且非 destructive → (`LOW`, `query`)；
+    - 未声明或其它情况 → (`MEDIUM`, `mcp`)，不盲信未知远程工具为只读。
+    """
+    if not isinstance(annotations, dict) or not annotations:
+        return "MEDIUM", "mcp"
+    destructive = annotations.get("destructiveHint")
+    if destructive is None:
+        destructive = annotations.get("destructive_hint")
+    read_only = annotations.get("readOnlyHint")
+    if read_only is None:
+        read_only = annotations.get("read_only_hint")
+    if destructive is True:
+        return "HIGH", "mutation"
+    if read_only is True:
+        return "LOW", "query"
+    return "MEDIUM", "mcp"
 
 
 @dataclass(frozen=True)
@@ -42,6 +66,7 @@ class ToolSpec:
     risk_level: str = "LOW"
     category: str = "query"
     registered_at: str = ""
+    annotations: Dict[str, Any] = field(default_factory=dict)
 
 # @link:block FnInfraMcpTypesToApiTool_812a4f = Structure
     def to_api_tool(self) -> Dict[str, Any]:
@@ -81,6 +106,7 @@ class ToolCallRequest:
     caller_model_id: str = ""
     timeout: float = 30.0
     source: str = "mcp"
+    metadata: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

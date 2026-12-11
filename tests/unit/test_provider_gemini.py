@@ -1,4 +1,6 @@
 """测试：config/providers/gemini.py — Google Gemini 原生格式适配器。"""
+import json
+
 import pytest
 
 from config.providers.gemini import GeminiProvider
@@ -38,6 +40,64 @@ class TestBuildRequest:
                                  "parameters": {"type": "object"}}}])
         assert req["tools"] == [{"functionDeclarations": [{"name": "lookup", "description": "d",
                                                            "parameters": {"type": "object"}}]}]
+
+    def test_tools_strip_unsupported_json_schema_keys(self, provider):
+        """Gemimi functionDeclarations 不接受 additionalProperties/minProperties 等关键字。"""
+        req = provider.build_request(
+            [{"role": "user", "content": "x"}], 10, 0.5,
+            tools=[{"function": {
+                "name": "lookup",
+                "description": "d",
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "tags": {
+                            "type": "array",
+                            "items": {"type": "string", "additionalProperties": True},
+                        },
+                        "mix": {
+                            "type": "object",
+                            "description": "权重 0~1",
+                            "additionalProperties": {"type": "number", "minimum": 0},
+                            "minProperties": 0,
+                            "maxProperties": 5,
+                        },
+                    },
+                    "required": ["mix"],
+                },
+            }}])
+        schema = req["tools"][0]["functionDeclarations"][0]["parameters"]
+        serialized = json.dumps(schema)
+        for banned in ("additionalProperties", "minProperties", "maxProperties"):
+            assert banned not in serialized
+        assert schema["properties"]["mix"]["description"] == "权重 0~1"
+        assert schema["required"] == ["mix"]
+        assert schema["properties"]["tags"]["items"] == {"type": "string"}
+
+    def test_tools_real_memory_focus_schema(self, provider):
+        """回归：set_memory_focus 曾让 Gemini 返回 400 Unknown name additionalProperties。"""
+        from modules.thinking.core.control_tools import SET_MEMORY_FOCUS_TOOL
+
+        req = provider.build_request(
+            [{"role": "user", "content": "x"}], 10, 0.5,
+            tools=[SET_MEMORY_FOCUS_TOOL])
+        decl = req["tools"][0]["functionDeclarations"][0]
+        assert decl["name"] == "set_memory_focus"
+        serialized = json.dumps(decl)
+        for banned in ("additionalProperties", "minProperties", "maxProperties"):
+            assert banned not in serialized
+        assert "0~1" in decl["parameters"]["properties"]["mix"]["description"]
+
+    def test_tools_nullable_union_type(self, provider):
+        req = provider.build_request(
+            [{"role": "user", "content": "x"}], 10, 0.5,
+            tools=[{"function": {
+                "name": "lookup",
+                "parameters": {"properties": {"v": {"type": ["string", "null"]}}},
+            }}])
+        v = req["tools"][0]["functionDeclarations"][0]["parameters"]["properties"]["v"]
+        assert v == {"type": "string", "nullable": True}
 
     def test_tool_call_history(self, provider):
         msgs = [

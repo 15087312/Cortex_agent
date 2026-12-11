@@ -26,21 +26,32 @@ def model_config_fingerprint(tier: str) -> tuple:
         getattr(settings, prefix + "API_KEY", ""),
         getattr(settings, prefix + "NAME", ""),
         getattr(settings, prefix + "API_FORMAT", ""),
+        getattr(settings, prefix + "PROVIDER", ""),
+        getattr(settings, prefix + "OPENROUTER_SUPPLIER", ""),
     )
 
 
 # @link:block CONFIG_CloseSession_Guard = Guard
 def close_client_session(client) -> None:
-    """尽力关闭旧 model client 的 aiohttp session（配置变更重建时调用，非阻塞）"""
+    """尽力关闭旧 model client 的 aiohttp session（不产生未 await 协程，同时清空引用）"""
     if client is None:
         return
     try:
         import asyncio
         sess = getattr(client, "_session", None)
-        if sess is not None and not sess.closed:
-            try:
-                asyncio.ensure_future(sess.close())
-            except RuntimeError:
-                sess.close()  # 无运行中 loop：同步发起关闭（aiohttp 兼容）
+        if sess is not None:
+            client._session = None
+            if not sess.closed:
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(sess.close())
+                except RuntimeError:
+                    # 无运行中事件循环：避免创建未 await 协程导致 RuntimeWarning
+                    connector = getattr(sess, "_connector", None)
+                    if connector is not None and not getattr(connector, "closed", True):
+                        try:
+                            connector._close()
+                        except Exception:
+                            pass
     except Exception as _swallowed_err:
         logger.debug(f"[close_client_session] ignored Exception: {_swallowed_err}")

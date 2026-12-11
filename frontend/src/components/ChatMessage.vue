@@ -18,17 +18,6 @@ const { t } = useI18n()
 const isUser = computed(() => props.message.role === 'user')
 const kind = computed(() => props.message.kind || '')
 
-// ── 桌宠互动消息：content 匹配动作提示词 → 显示图标（提示词不展示） ──
-const petActions = ref([])
-fetch('/api/stream/pet/actions', { headers: { Accept: 'application/json' } })
-  .then((r) => r.json())
-  .then((d) => { petActions.value = (d?.data?.actions) || [] })
-  .catch(() => {})
-const petAction = computed(() => {
-  if (!isUser.value || !props.message.content) return null
-  return petActions.value.find((a) => a.prompt === props.message.content) || null
-})
-
 const messageClass = computed(() => {
   if (kind.value === 'approval') return 'approval-banner'
   if (kind.value === 'intent') return 'intent-banner'
@@ -180,11 +169,8 @@ function submitIntent() {
         <!-- 模型深度思考（deepseek reasoning_content）：可折叠，默认展开 -->
         <DeepThinking v-if="!isUser && message.thinking" :text="message.thinking" />
         <div class="message-bubble" :class="{ 'bubble-error': message.error, 'bubble-proactive': !isUser && message.proactive }">
-          <!-- 用户消息：桌宠互动 → 图标；否则纯文本 -->
-          <div v-if="isUser && petAction" class="pet-interaction" :title="petAction.label">
-            <span class="pet-interaction-ic"><Icon :name="petAction.icon" :size="22" /></span>
-          </div>
-          <div v-else-if="isUser">
+          <!-- 用户消息：纯文本与附件 -->
+          <div v-if="isUser">
             <div v-if="message.images && message.images.length" class="user-attachments">
               <img v-for="(src, i) in message.images" :key="i" :src="src" class="user-attachment-img" />
             </div>

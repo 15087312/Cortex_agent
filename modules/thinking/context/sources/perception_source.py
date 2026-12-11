@@ -33,4 +33,15 @@ class PerceptionSource:
                 section_title="环境感知",
                 priority=5,
             )
-        return integrator.pool.snapshot()
+        fragment = integrator.pool.snapshot()
+        # 空池时 snapshot 返回占位文本"无感知数据"；不要把它当环境事实注入 prompt，
+        # 返回空片段与"感知总开关关闭/模块未加载"的语义保持一致。
+        if not getattr(fragment, "content", "") or fragment.content.strip() == "无感知数据":
+            return ContextFragment(
+                source="perception",
+                content="",
+                target_roles=(),
+                section_title="环境感知",
+                priority=5,
+            )
+        return fragment

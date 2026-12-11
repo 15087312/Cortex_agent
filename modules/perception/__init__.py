@@ -1,17 +1,18 @@
 """
 感知模块 - 动态感知外部变化
 """
+import logging
+
+logger = logging.getLogger(__name__)
+
 from .difference.detector import get_detector
 from .difference.heartbeat import get_heartbeat
-
-# 新的独立模块
-from .change_event import ChangeEvent
-
 
 # integration.py 可能包含重型可选依赖，使用 try/except 确保不阻塞模块导入
 try:
     from .integration import PerceptionIntegrator
-except Exception:
+except Exception as e:
+    logger.warning(f"[perception] 导入 PerceptionIntegrator 失败，感知集成不可用: {e}")
     PerceptionIntegrator = None  # type: ignore[misc, assignment]
 
 # 新系统（按需导入）
@@ -74,7 +75,6 @@ perception_manager = _get_compat_proxy()
 
 __all__ = [
     "get_perception_system",
-    "ChangeEvent",
     "PerceptionIntegrator",
     "perception_manager",
     "get_detector",

@@ -21,12 +21,6 @@ FORBIDDEN_SYSTEM_COMMANDS = [
 ]
 
 
-PROTECTED_CORE_MODULES = [
-    "security_system", "security_api", "security_level",
-    "global_monitor"
-]
-
-
 FORBIDDEN_CODE_PATTERNS = [
     "os.system('rm -rf", "subprocess.call(['rm",
     "eval(\"__import__", "exec(open('/etc/",
@@ -37,7 +31,7 @@ FORBIDDEN_CODE_PATTERNS = [
 # SEC-10: Dangerous modules and functions that should be restricted
 DANGEROUS_MODULES: Set[str] = {
     "os", "subprocess", "sys", "socket", "importlib", "ctypes",
-    "pickle", "marshal", "shelve", "dbm", "code", "codeop"
+    "pickle", "marshal", "shelve", "dbm", "code", "codeop", "shutil"
 }
 
 DANGEROUS_FUNCTIONS: Set[str] = {
@@ -57,14 +51,16 @@ def _check_code_with_ast(code: str) -> Tuple[bool, str]:
         return True, ""
 
     for node in ast.walk(tree):
-        # Check for dangerous imports
+        # Check for dangerous imports (按顶级包名匹配，防 os.path / importlib.util 子模块绕过)
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name in DANGEROUS_MODULES:
+                root_pkg = (alias.name or "").split(".")[0]
+                if root_pkg in DANGEROUS_MODULES:
                     return False, f"禁止导入模块: {alias.name}"
 
         elif isinstance(node, ast.ImportFrom):
-            if node.module and node.module in DANGEROUS_MODULES:
+            root_pkg = (node.module or "").split(".")[0]
+            if root_pkg and root_pkg in DANGEROUS_MODULES:
                 return False, f"禁止导入模块: {node.module}"
 
         # Check for dangerous function calls

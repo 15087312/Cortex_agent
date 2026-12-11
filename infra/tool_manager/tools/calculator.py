@@ -24,7 +24,7 @@ ops = {
     "calc",
     description="简单二元计算（旧版）。推荐统一用 calc_expr(expression)。",
     params={"a": "左操作数", "op": "运算符", "b": "右操作数"},
-    core=True,
+    core=False,
 )
 def calculate(a: Union[int, float], op: str, b: Union[int, float]) -> str:
     """数学计算"""

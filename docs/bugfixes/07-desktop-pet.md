@@ -160,7 +160,7 @@
 - `pet_engine.on_message`：用户对话落库时累加轮次；assistant 产出时若 `should_extract` 则调度批量提炼（工具观察/主动思考不触发，一次 send 内只调度一次）。
 - 旧的 `schedule_extract` 保留为兼容方法（测试仍用），生产不再调用。
 
-**过期注释清理：** `config/settings.py`（`MEMORY_SUMMARY_ENABLED` 两处）、`chat_light/continuous_thinker.py`（顶部流程 + `_extract_memory` docstring）、`memory/event_reducer.py`、`memory/__init__.py`、`README.md`、`docs/ARCHITECTURE.md`、`docs/EVALUATION_REPORT.md`、`docs/MEMORY_INJECTION.md`、`docs/KNOWLEDGE_BASE_DESIGN.md` 中"会话结束后提炼/每轮提炼"改为"阈值触发"。
+**过期注释清理：** `config/settings.py`（`MEMORY_SUMMARY_ENABLED` 两处）、`chat_light/continuous_thinker.py`（顶部流程 + `_extract_memory` docstring）、`memory/event_reducer.py`、`memory/__init__.py`、`README.md`、`docs/ARCHITECTURE.md`、`docs/MEMORY_INJECTION.md`、`docs/KNOWLEDGE_BASE_DESIGN.md` 中"会话结束后提炼/每轮提炼"改为"阈值触发"。
 
 **概念澄清（本次问答）：**
 - **良知反馈**（`Conscience.analyze_feedback`，agent 每轮）：LLM 判定回复确认/否定了哪些本轮用过的因果概念，confirmed 节点 +0.05、邻边 +0.02，contradicted 节点 -0.1，形成"经验校准闭环"。

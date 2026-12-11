@@ -131,10 +131,10 @@ def test_log_encoding_failure_fallback(tmp_path):
     assert any("[内容包含无法编码的字符]" in item for item in lines)
 
 
-def test_log_info_exception_falls_back_to_debug(tmp_path):
+def test_log_info_exception_falls_back_to_warning(tmp_path):
     logger = _logger(tmp_path)
     with patch.object(logger, "_save_local"):
         with patch("modules.security_system.audit_logger.logger.info", side_effect=RuntimeError("boom")):
-            with patch("modules.security_system.audit_logger.logger.debug") as dbg:
-                logger.log("t", "L1", "x", True)  # logger.info 失败 → debug 兜底，不抛异常
-    assert dbg.called and "审计日志输出失败" in str(dbg.call_args)
+            with patch("modules.security_system.audit_logger.logger.warning") as wrn:
+                logger.log("t", "L1", "x", True)  # logger.info 失败 → warning，不抛异常
+    assert wrn.called and "审计日志输出失败" in str(wrn.call_args)

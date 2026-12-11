@@ -37,7 +37,9 @@ class _PathLock:
 
 # @link:block FnUtilsFaissLockAcquire_17c52b = Structure
     def acquire(self):
-        with self._rlock:
+        # 持有可重入线程锁直到 release()，确保进程内多线程严格互斥（不能用 with 提前释放）
+        self._rlock.acquire()
+        try:
             if self._depth == 0:
                 os.makedirs(os.path.dirname(self.lock_path) or ".", exist_ok=True)
                 # 追加模式打开（不截断）；锁文件内容无关紧要，仅用于 flock
@@ -50,10 +52,13 @@ class _PathLock:
                         raise
                 self._fd = fd
             self._depth += 1
+        except Exception:
+            self._rlock.release()
+            raise
 
 # @link:block FnUtilsFaissLockRelease_516dec = Structure
     def release(self):
-        with self._rlock:
+        try:
             self._depth -= 1
             if self._depth == 0 and self._fd is not None:
                 try:
@@ -62,6 +67,8 @@ class _PathLock:
                 finally:
                     self._fd.close()
                     self._fd = None
+        finally:
+            self._rlock.release()
 
 
 _registry: dict = {}

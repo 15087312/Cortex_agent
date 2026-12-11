@@ -16,7 +16,6 @@ def _thinker(**kw):
     t = ContinuousThinker.__new__(ContinuousThinker)
     t.think_fn = kw.get("think_fn", None)
     t.max_rounds = kw.get("max_rounds", 30)
-    t.min_rounds = kw.get("min_rounds", 1)
     t.interval = kw.get("interval", 3.0)
     t.memory = kw.get("memory", None)
     t.notebook = kw.get("notebook", None)
@@ -27,8 +26,6 @@ def _thinker(**kw):
     t._running = kw.get("running", False)
     t._session_id = kw.get("session_id", "sid")
     t.history_thoughts = kw.get("history_thoughts", [])
-    t._tool_validator = None
-    t.gcm_pool = None
     t._blackboard = kw.get("blackboard", None)
     t._runner_ref = kw.get("runner_ref", None)
     t._context_tokens = 0
@@ -43,15 +40,10 @@ def _thinker(**kw):
     t._process_collector.complete = MagicMock(return_value="snap2")
     t._process_collector.record_step = MagicMock()
     t._process_collector.reset = MagicMock()
-    t._delegation_port = MagicMock()
     t._last_process_snapshot = kw.get("last_snapshot", None)
     t._pending_delegations = kw.get("pending", {})
-    t._last_sd_read_count = 0
-    t._consecutive_new_delegation_rounds = 0
-    t._total_tool_calls_in_session = 0
     t._delegation_results = kw.get("delegation_results", [])
     t._last_control_data = kw.get("last_control_data", None)
-    t._supervisor_strict_retries = 0
     t._role = kw.get("role", "orchestrator")
     return t
 
@@ -422,43 +414,12 @@ async def test_continuous_think_duplicate_detection(monkeypatch):
     assert len(results) == 2
 
 
-async def test_continuous_think_runner_update(monkeypatch):
-    """runner._update_loop_state 调用（1177-1181）"""
-    t = _thinker(think_fn=AsyncMock(return_value="回复"))
-    t._running = True
-    t.notebook = MagicMock()
-    t.notebook.append = MagicMock()
-    t._process_collector = MagicMock()
-    t._process_collector.record_step = MagicMock()
-    t._process_collector.complete = MagicMock()
-    t._build_prompt = AsyncMock(return_value="p")
-    t._finalize_thinking_results = AsyncMock(return_value="")
-    runner = MagicMock()
-    runner._update_loop_state = MagicMock()
-    t._runner_ref = runner
-    with patch.object(ct_mod.asyncio, "sleep", new=AsyncMock()):
-        results = await t.continuous_think("问题", max_rounds=1)
-    runner._update_loop_state.assert_called()
-    assert len(results) == 1
-
-
-async def test_continuous_think_runner_update_error(monkeypatch):
-    t = _thinker(think_fn=AsyncMock(return_value="回复"))
-    t._running = True
-    t.notebook = MagicMock()
-    t.notebook.append = MagicMock()
-    t._process_collector = MagicMock()
-    t._process_collector.record_step = MagicMock()
-    t._process_collector.complete = MagicMock()
-    t._build_prompt = AsyncMock(return_value="p")
-    t._finalize_thinking_results = AsyncMock(return_value="")
-    runner = MagicMock()
-    runner._update_loop_state = MagicMock(side_effect=RuntimeError("boom"))
-    t._runner_ref = runner
-    with patch.object(ct_mod.asyncio, "sleep", new=AsyncMock()):
-        results = await t.continuous_think("问题", max_rounds=1)  # 不抛
-    assert len(results) == 1
-
+# 说明：以下三项此前"测试" ContinuousThinker 的 runner._update_loop_state 调用，
+# 但该调用早已随思考引擎拆分迁到 WorkflowThinker.continuous_think（见
+# modules/thinking/core/workflow_thinker.py:1344）。ContinuousThinker 里没有任何
+# _runner_ref / _update_loop_state 代码，这些用例靠 MagicMock 空转，属于死测试；
+# 保留会给出虚假覆盖并因断言"被调用"而稳定失败，故删除。真路径由
+# test_workflow_thinker.py / test_model_runner_core.py 覆盖。
 
 async def test_continuous_think_restore_task_context_on_error(monkeypatch):
     """异常路径恢复 previous_task_context（1214）"""
@@ -620,25 +581,6 @@ async def test_continuous_think_second_thought_empty(monkeypatch):
     t._finalize_thinking_results = AsyncMock(return_value="")
     with patch.object(ct_mod.asyncio, "sleep", new=AsyncMock()):
         await t.continuous_think("问题", max_rounds=3)
-
-
-async def test_continuous_think_runner_no_updater(monkeypatch):
-    """runner 无 _update_loop_state → 跳过（1178->1184）"""
-    t = _thinker(think_fn=AsyncMock(return_value="回复"))
-    t._running = True
-    t.notebook = MagicMock()
-    t.notebook.append = MagicMock()
-    t._process_collector = MagicMock()
-    t._process_collector.record_step = MagicMock()
-    t._process_collector.complete = MagicMock()
-    t._process_collector.reset = MagicMock()
-    t._build_prompt = AsyncMock(return_value="p")
-    t._finalize_thinking_results = AsyncMock(return_value="")
-    runner = MagicMock()
-    runner._update_loop_state = None
-    t._runner_ref = runner
-    with patch.object(ct_mod.asyncio, "sleep", new=AsyncMock()):
-        await t.continuous_think("问题", max_rounds=1)
 
 
 async def test_continuous_think_restore_task_context_on_error2(monkeypatch):
@@ -1096,13 +1038,11 @@ def test_request_resume_no_context():
 
 
 def test_reset_for_continuation_keeps_last_5():
-    """reset_for_continuation 保留最近 5 条历史 + 重置委托计数"""
+    """reset_for_continuation 保留最近 5 条历史"""
     t = _thinker(history_thoughts=[f"思考{i}" for i in range(10)])
-    t._consecutive_new_delegation_rounds = 3
     t.reset_for_continuation()
     assert len(t.history_thoughts) == 5
     assert t.history_thoughts == [f"思考{i}" for i in range(5, 10)]
-    assert t._consecutive_new_delegation_rounds == 0
 
 
 def test_produce_intermediate_response_empty():

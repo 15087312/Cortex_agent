@@ -85,19 +85,28 @@ def _default_history_read_limit() -> int:
 
 # @link:block FnModulesThinkingContextDialogMemoryContextWindowSize_cd6cac = Structure
 def _context_window_size() -> int:
-    """解析大模型输入上下文窗口（token 数），未配置返回 0（表示不截断）"""
+    """解析大模型输入上下文窗口（token 数），未配置返回 0（表示不截断）
+
+    优先走 settings.get_context_length("large")（即 LARGE_MODEL_CONTEXT_LENGTH →
+    CONTEXT_WINDOW_SIZE），避免默认 CONTEXT_WINDOW_SIZE=128000 截胡用户在设置页
+    配置的大模型上下文窗口。
+    """
     try:
         from config.settings import settings
+        getter = getattr(settings, "get_context_length", None)
+        if callable(getter):
+            window = int(getter("large") or 0)
+            if window > 0:
+                return window
+        large_ctx = int(getattr(settings, "LARGE_MODEL_CONTEXT_LENGTH", 0) or 0)
+        if large_ctx > 0:
+            return large_ctx
         window = int(getattr(settings, "CONTEXT_WINDOW_SIZE", 0) or 0)
         if window > 0:
             return window
     except Exception as _swallowed_err:
         logger.debug(f"[_context_window_size] ignored Exception: {_swallowed_err}")
-    try:
-        from config.settings import settings
-        return int(settings.get_context_length("large") or 0)
-    except Exception:
-        return 0
+    return 0
 
 
 # @link:block FnModulesThinkingContextDialogMemoryLoadDialogFromDb_bc02d4 = Structure
@@ -140,7 +149,7 @@ def load_dialog_from_db(
         else:
             rows = repo.get_messages(session_id, limit=limit)
     except Exception as e:
-        logger.debug(f"[dialog_memory] 读取对话失败: {e}")
+        logger.warning(f"[dialog_memory] 读取对话失败 session={session_id}，模型将没有历史上下文: {e}", exc_info=True)
         return []
 
     dialog: List[Dict[str, Any]] = []
@@ -166,7 +175,8 @@ def load_dialog_from_db(
             try:
                 from datetime import datetime as _dt
                 ts = _dt.fromisoformat(created).timestamp()
-            except Exception:
+            except Exception as e:
+                logger.warning(f"[dialog_memory] 消息时间戳解析失败，按 0 处理: {e}")
                 ts = 0.0
         # identity_name 随消息落库在 metadata 里（含多 agent 场景：总指挥/主管/专家各自的名字）。
         # 带出来供构造 ChatMessage.name，让模型在结构化 messages 里就能区分发言者，
@@ -269,19 +279,3 @@ def budget_trim(
     return kept
 
 
-# @link:block FnModulesThinkingContextDialogMemoryGetDialog_b28353 = Structure
-def get_dialog(
-    session_id: str,
-    fallback: Optional[List[Dict[str, Any]]] = None,
-    limit: Optional[int] = None,
-) -> List[Dict[str, Any]]:
-    """获取会话真实对话：DB 优先（唯一真源），fallback（内存缓存）兜底
-
-    与前端取数同源，保证前端展示的对话过程 = 注入模型的对话历史数据来源一致。
-    """
-    dialog = load_dialog_from_db(session_id, limit=limit)
-    if dialog:
-        return dialog
-    if not fallback:
-        return []
-    return [m for m in fallback if m.get("role") not in NON_DIALOG_ROLES]

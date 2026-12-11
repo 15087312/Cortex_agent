@@ -7,7 +7,6 @@ import pytest
 
 from modules.thinking.conscience import (
     Conscience,
-    ConscienceGuidance,
     get_conscience,
     _conscience_instance,
     CONSCIENCE_PROMPT,

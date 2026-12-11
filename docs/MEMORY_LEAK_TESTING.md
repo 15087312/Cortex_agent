@@ -83,7 +83,7 @@
 | `test_leak_blackboard_state.py` | 委托链上限 / 黑板观察有界 |
 | `test_leak_client_rebuild.py` | client 重建时 session 关闭 |
 | `test_leak_conscience_dialogs.py` | 心理活动缓存有界 |
-| `test_leak_todo_persistence.py` | todo 持久化不累积 |
+| `test_leak_todo_persistence.py` | todo 单会话列表 ≤50 条；`clear_todos` 删文件后不留孤儿（§145） |
 | `test_leak_pet_loop.py` | 桌宠持续循环空拍退避有界（§103） |
 | `test_leak_frontend_proxy.py` | SSE 代理每请求「上游连接 + 读线程 + 队列」有界（§103.1） |
 | `test_leak_viz_events.py` | 事件表 seq 计数器 / 投影单行覆盖 / 待办表清理有界 |

@@ -208,11 +208,6 @@ class EventReducer:
         self._graph = graph
         self._max_tokens = max(512, int(max_tokens or 4096))
 
-# @link:block FnModulesMemoryEventReducerSetModel_947d0a = Structure
-    def set_model(self, client):
-        """注入 LLM 客户端（兼容旧 API）"""
-        self._model_client = client
-
     # ------------------------------------------------------------------
     # 核心方法
     # ------------------------------------------------------------------
@@ -299,11 +294,15 @@ class EventReducer:
                 f"[EventReducer] 丢弃不合格事件：{item.fact}（{'; '.join(item.reasons)}）"
             )
 
-        # 跨会话去重：检查已有事件，跳过 fact 相似的
-        existing_facts = set()
+        # 跨会话去重：按 owner_id 隔离，避免不同身份/模型的记忆互相去重吞掉
+        existing_facts = {}
         try:
             existing = store.list_events(limit=500)
-            existing_facts = {e.fact[:60] for e in existing}
+            existing_facts = {
+                e.fact[:60]: e.id
+                for e in existing
+                if (getattr(e, "owner_id", "") or "") == owner_id
+            }
         except Exception as e:
             logger.warning(f"[EventReducer] 去重查询失败: {e}")
 
@@ -313,9 +312,13 @@ class EventReducer:
             # 跳过重复事件
             fact_key = ev.fact[:60]
             if fact_key in existing_facts:
-                logger.debug(f"[EventReducer] 跳过重复事件: {fact_key}")
+                try:
+                    store.increment_mention(existing_facts[fact_key])
+                    logger.debug(f"[EventReducer] 话题复现，mention_count+1: {fact_key}")
+                except Exception as e:
+                    logger.warning(f"[EventReducer] mention 累加失败: {e}")
                 continue
-            existing_facts.add(fact_key)
+            existing_facts[fact_key] = ""  # 新事件 id 落盘后由 save_event 分配，批内去重仍用 key
 
             # save_event 内部会自动向量化 + 写 FAISS。
             # 单条落盘失败（DB 异常、FAISS 异常等）不得拖垮整批。
@@ -604,19 +607,23 @@ class EventReducer:
                 if isinstance(keywords, str):
                     keywords = [keywords]
 
-                # 查找已有节点
-                existing = graph.find_nodes_by_label(label)
+                # 查找已有节点（精确 label 匹配，避免 LIKE 模糊查询把短词串到无关长节点上）
+                existing = [
+                    n for n in graph.find_nodes_by_label(label)
+                    if (n.label or "").strip() == label
+                ]
                 if existing:
                     node = existing[0]
-                    # --- 置信度每日上限检查开始 ---
+                    # --- 置信度每日上限检查开始（单位：置信度增量，与 boost_confidence 一致）---
                     from datetime import datetime
                     today = datetime.now().date().isoformat()
                     if node.confidence_last_reset != today:
-                        node.confidence_daily_count = 0
+                        node.confidence_daily_count = 0.0
                         node.confidence_last_reset = today
-                    if node.confidence_daily_count < MAX_DAILY_BOOST and node.id not in adjusted_ids:
-                        node.confidence = min(0.99, node.confidence + 0.02)
-                        node.confidence_daily_count += 1
+                    if node.confidence_daily_count < MAX_DAILY_BOOST - 1e-9 and node.id not in adjusted_ids:
+                        delta = min(0.02, max(0.0, MAX_DAILY_BOOST - node.confidence_daily_count))
+                        node.confidence = min(0.99, node.confidence + delta)
+                        node.confidence_daily_count = round(node.confidence_daily_count + delta, 6)
                     # --- 置信度每日上限检查结束 ---
                     node.event_count += 1
                     graph.save_node(node)
@@ -654,15 +661,16 @@ class EventReducer:
                 if existing_edges:
                     # 已存在，提升置信度
                     edge = CausalEdge.from_dict(dict(existing_edges[0]))
-                    # --- 置信度每日上限检查开始 ---
+                    # --- 置信度每日上限检查开始（单位：置信度增量，而非次数）---
                     from datetime import datetime
                     today = datetime.now().date().isoformat()
                     if edge.confidence_last_reset != today:
-                        edge.confidence_daily_count = 0
+                        edge.confidence_daily_count = 0.0
                         edge.confidence_last_reset = today
-                    if edge.confidence_daily_count < MAX_DAILY_BOOST:
-                        edge.confidence = min(0.99, edge.confidence + 0.03)
-                        edge.confidence_daily_count += 1
+                    if edge.confidence_daily_count < MAX_DAILY_BOOST - 1e-9:
+                        delta = min(0.03, max(0.0, MAX_DAILY_BOOST - edge.confidence_daily_count))
+                        edge.confidence = min(0.99, edge.confidence + delta)
+                        edge.confidence_daily_count = round(edge.confidence_daily_count + delta, 6)
                     # --- 置信度每日上限检查结束 ---
                     graph.save_edge(edge)
                 else:

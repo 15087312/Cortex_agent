@@ -88,6 +88,7 @@ class TestVoiceDetectorExt:
         det = VoiceDetector()
         det._available = True
         with patch.dict("sys.modules", {"speech_recognition": fake_sr}), \
+             patch("modules.desktop_pet.voice.voice_policy.evaluate_voice_policy", return_value={"always_on_allowed": True, "blocked_reason": ""}), \
              patch("modules.perception.detectors.voice_detector.threading.Thread") as mt:
             det.start()
         assert det._running is True
@@ -150,12 +151,15 @@ class TestVoiceDetectorExt:
         det, calls = self._make_listener(recognize="科特 帮我查天气 完毕", stop_after=2)
         bus = MagicMock()
         det._event_bus = bus
+        owner_ok = {"allowed": True, "is_owner": True, "speaker": "主人", "role": "owner", "similarity": 0.9}
         with patch.dict("sys.modules", {"speech_recognition": _fake_sr_module()}), \
+             patch("modules.perception.voiceprint_gate.evaluate_voiceprint", return_value=owner_ok), \
              patch("modules.perception.detectors.voice_detector.time.sleep") as mock_sleep:
             det._listen_loop()
         assert calls["n"] == 2
         assert len(det._events) == 1
         assert det._events[0].payload["text"] == "帮我查天气"
+        assert det._events[0].payload["owner_verified"] is True
         bus.publish.assert_called_once()
         # 只校验冷却时长；time.sleep 是全局模块，可能记录到其他后台线程的短 sleep。
         cooldowns = [c.args[0] for c in mock_sleep.call_args_list if c.args]
@@ -163,7 +167,9 @@ class TestVoiceDetectorExt:
 
     def test_listen_loop_no_end_word_no_cooldown(self):
         det, _ = self._make_listener(recognize="科特 你好", stop_after=2)
+        owner_ok = {"allowed": True, "is_owner": True, "speaker": "主人", "role": "owner", "similarity": 0.9}
         with patch.dict("sys.modules", {"speech_recognition": _fake_sr_module()}), \
+             patch("modules.perception.voiceprint_gate.evaluate_voiceprint", return_value=owner_ok), \
              patch("modules.perception.detectors.voice_detector.time.sleep") as mock_sleep:
             det._listen_loop()
         assert len(det._events) == 1
@@ -173,7 +179,9 @@ class TestVoiceDetectorExt:
     def test_listen_loop_end_word_zero_cooldown(self):
         det, _ = self._make_listener(recognize="科特 帮我查天气 完毕", stop_after=2)
         det._end_stop_cooldown = 0.0
+        owner_ok = {"allowed": True, "is_owner": True, "speaker": "主人", "role": "owner", "similarity": 0.9}
         with patch.dict("sys.modules", {"speech_recognition": _fake_sr_module()}), \
+             patch("modules.perception.voiceprint_gate.evaluate_voiceprint", return_value=owner_ok), \
              patch("modules.perception.detectors.voice_detector.time.sleep") as mock_sleep:
             det._listen_loop()
         assert len(det._events) == 1
@@ -563,22 +571,27 @@ class TestHotkeyVoiceDetectorExt:
         det._end_word = "完毕"
         det._stop_recording = threading.Event()
         det._frames = []
-        sleep_calls = {"n": 0}
+        # 用 detector 自己的局部状态驱动"先无帧、后补帧"；不要断言全局
+        # time.sleep 的调用次数——全量跑时其它线程的 sleep 也会命中这个 patch。
+        state = {"sleeps": 0, "transcribes": 0}
 
         def _sleep(secs):
-            sleep_calls["n"] += 1
-            if sleep_calls["n"] >= 2:
+            state["sleeps"] += 1
+            if state["sleeps"] >= 2:
                 with det._frames_lock:
-                    det._frames = [b"\x00\x00" * 1024]
+                    if not det._frames:
+                        det._frames = [b"\x00\x00" * 1024]
 
         def _transcribe(data):
+            state["transcribes"] += 1
             det._recording = False  # 无结束词 → 下一轮退出
             return "没有完毕词"
 
         with patch.object(det, "_transcribe_raw", _transcribe), \
              patch("modules.perception.detectors.hotkey_voice_detector.time.sleep", _sleep):
             det._end_word_check_loop()
-        assert sleep_calls["n"] == 2
+        assert state["transcribes"] == 1, "补帧后应转写一次并结束循环"
+        assert det._recording is False
 
     def test_end_check_transcribe_error_then_end_word(self):
         det = HotkeyVoiceDetector(end_check_interval=1.0)

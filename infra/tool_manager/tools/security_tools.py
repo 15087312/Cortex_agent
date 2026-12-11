@@ -49,6 +49,7 @@ def scan_secrets(path: str) -> Dict[str, Any]:
     if not p.exists(): return {"error": f"路径不存在: {path}"}
     findings = []
     files = [p] if p.is_file() else list(p.rglob("*.py")) + list(p.rglob("*.env")) + list(p.rglob("*.yml")) + list(p.rglob("*.yaml")) + list(p.rglob("*.json")) + list(p.rglob("*.toml"))
+    skipped = []
     for f in files:
         if ".git" in f.parts or "__pycache__" in f.parts: continue
         try:
@@ -56,8 +57,13 @@ def scan_secrets(path: str) -> Dict[str, Any]:
             for pattern, secret_type in SECRET_PATTERNS:
                 for m in re.finditer(pattern, content):
                     findings.append({"file": str(f), "line": content[:m.start()].count("\n") + 1, "type": secret_type, "match": m.group(0)[:60]})
-        except Exception: continue
-    return {"success": True, "total": len(findings), "findings": findings[:50]}
+        except Exception as e:
+            skipped.append(str(f))
+            logger.warning(f"[scan_secrets] 跳过无法读取的文件 {f}: {e}")
+    result = {"success": True, "total": len(findings), "findings": findings[:50]}
+    if skipped:
+        result["skipped"] = skipped  # 扫描不完整必须可见，不能报"clean"
+    return result
 
 
 # @link:block FnInfraToolManagerToolsSecurityToolsScanSast_587b94 = Structure
@@ -77,6 +83,7 @@ def scan_sast(path: str) -> Dict[str, Any]:
         (r"(?i)secret_key\s*=\s*[\"\'][a-zA-Z0-9]{1,16}[\"\']", "Weak Secret Key", "密钥过短"),
     ]
     files = [p] if p.is_file() else list(p.rglob("*.py"))
+    skipped = []
     for f in files:
         if ".git" in f.parts or "__pycache__" in f.parts: continue
         try:
@@ -84,8 +91,13 @@ def scan_sast(path: str) -> Dict[str, Any]:
             for pat, vuln_type, desc in patterns:
                 for m in re.finditer(pat, content):
                     vulnerabilities.append({"file": str(f), "line": content[:m.start()].count("\n") + 1, "type": vuln_type, "description": desc, "match": m.group(0)[:80]})
-        except Exception: continue
-    return {"success": True, "total": len(vulnerabilities), "vulnerabilities": vulnerabilities[:50]}
+        except Exception as e:
+            skipped.append(str(f))
+            logger.warning(f"[scan_sast] 跳过无法读取的文件 {f}: {e}")
+    result = {"success": True, "total": len(vulnerabilities), "vulnerabilities": vulnerabilities[:50]}
+    if skipped:
+        result["skipped"] = skipped
+    return result
 
 
 # @link:block FnInfraToolManagerToolsSecurityToolsScanDangerousCode_5cf268 = Structure
@@ -95,6 +107,7 @@ def scan_dangerous_code(path: str) -> Dict[str, Any]:
     if not p.exists(): return {"error": f"路径不存在: {path}"}
     findings = []
     files = [p] if p.is_file() else list(p.rglob("*.py"))
+    skipped = []
     for f in files:
         if ".git" in f.parts or "__pycache__" in f.parts: continue
         try:
@@ -102,8 +115,13 @@ def scan_dangerous_code(path: str) -> Dict[str, Any]:
             for pat in DANGEROUS_PATTERNS:
                 for m in re.finditer(pat, content):
                     findings.append({"file": str(f), "line": content[:m.start()].count("\n") + 1, "pattern": m.group(0)[:60]})
-        except Exception: continue
-    return {"success": True, "total": len(findings), "findings": findings[:50]}
+        except Exception as e:
+            skipped.append(str(f))
+            logger.warning(f"[scan_dangerous_code] 跳过无法读取的文件 {f}: {e}")
+    result = {"success": True, "total": len(findings), "findings": findings[:50]}
+    if skipped:
+        result["skipped"] = skipped
+    return result
 
 
 # @link:block FnInfraToolManagerToolsSecurityToolsScanDependencies_304d88 = Structure

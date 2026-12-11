@@ -172,8 +172,8 @@ class CognitiveBlackboard:
         self._last_read_index: int = 0
         self._change_callbacks: List[Callable[[str], None]] = []
 
-        # ── 断点续思考上下文（工具循环 messages 快照，随黑板按 session+blackboard_id 落库）──
-        self.resume_context: Optional[List[Dict[str, Any]]] = None
+        # ── 断点续思考上下文（工具循环 messages 结构化快照，随黑板按 session+blackboard_id 落库）──
+        self.resume_context: Optional[Any] = None
 
         logger.debug(
             f"[CognitiveBlackboard] 创建: session={session_id[:8]}, turn={turn_id[:8]}"
@@ -198,6 +198,7 @@ class CognitiveBlackboard:
             self._write_cursors.clear()
             self._dialog_entries.clear()
             self._last_read_index = 0
+            self.resume_context = None
         logger.info(f"[CognitiveBlackboard] turn={self._turn_id[:8]} 已清空")
 
     # ── 写入接口 ──
@@ -598,7 +599,7 @@ class CognitiveBlackboard:
             except RuntimeError as _swallowed_err:
                 logger.debug(f"[_broadcast] ignored RuntimeError: {_swallowed_err}")
         except Exception as e:
-            logger.debug(f"[CognitiveBlackboard] 广播失败 (非致命): {e}")
+            logger.warning(f"[CognitiveBlackboard] 黑板条目广播失败，模型回复可能不出现在 UI session={self._session_id}: {e}", exc_info=True)
 
     # @link:block BB_WriteThought = Guard · Write · Emit
     def write_thought(
@@ -968,8 +969,9 @@ class CognitiveBlackboard:
         try:
             from modules.database.blackboard_repo import save_blackboard
             save_blackboard(self.to_state_dict())
-        except Exception as _swallowed_err:
-            logger.debug(f"[persist] ignored Exception: {_swallowed_err}")
+        except Exception as e:
+            # 黑板快照是中断回复的恢复源；落库失败必须可见
+            logger.warning(f"[persist] 黑板快照落库失败 session={self._session_id}: {e}", exc_info=True)
 
 # @link:block FnModulesThinkingCognitionBlackboardLoad_e64ce2 = Structure
     @classmethod
@@ -978,7 +980,8 @@ class CognitiveBlackboard:
         try:
             from modules.database.blackboard_repo import load_blackboard
             data = load_blackboard(session_id, blackboard_id)
-        except Exception:
+        except Exception as e:
+            logger.warning(f"[CognitiveBlackboard] 读取黑板快照失败 session={session_id} bb={blackboard_id}: {e}", exc_info=True)
             data = None
         if not data:
             return None

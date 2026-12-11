@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Optional, List, Callable
 import aiohttp
 import json
+import re
 import ssl
 from datetime import datetime
 
@@ -63,14 +64,17 @@ class ToolCall:
 
 @dataclass
 class ChatMessage:
-    """聊天消息 (含工具调用支持)"""
+    """聊天消息 (含工具调用与多模态图片支持)"""
     role: str  # system / user / assistant / tool
     content: Optional[str] = None
     tool_calls: Optional[List[ToolCall]] = None
     name: Optional[str] = None        # DashScope: tool role 时标识函数名
     tool_call_id: Optional[str] = None  # OpenAI: tool role 时关联 tool_call
     reasoning_content: Optional[str] = None  # thinking模式下的推理内容
+    images: Optional[List[str]] = None  # 标准多模态图片 dataURL 列表（仅随当前请求发送，不落库）
     is_context_summary: bool = False  # 内部标记：该 system 消息是滚动摘要（不参与再总结/不回传 API）
+    db_id: str = ""  # 内部标记：对应的持久化消息 ID（滚动摘要水位线用，不回传 API）
+    db_created_at: str = ""  # 内部标记：对应的持久化消息时间戳（不回传 API）
 
 # @link:block FnInfraModelBaseModelToDict_281374 = Structure
     def to_dict(self) -> dict:
@@ -81,10 +85,16 @@ class ChatMessage:
             "tool_call_id": self.tool_call_id,
             "reasoning_content": self.reasoning_content,
         }
+        if self.images:
+            d["images"] = list(self.images)
         if self.tool_calls:
             d["tool_calls"] = [tc.to_dict() for tc in self.tool_calls]
         if self.is_context_summary:
             d["is_context_summary"] = True
+        if self.db_id:
+            d["db_id"] = self.db_id
+        if self.db_created_at:
+            d["db_created_at"] = self.db_created_at
         return d
 
 # @link:block FnInfraModelBaseModelFromDict_a5d767 = Structure
@@ -99,7 +109,10 @@ class ChatMessage:
             name=d.get("name"),
             tool_call_id=d.get("tool_call_id"),
             reasoning_content=d.get("reasoning_content"),
+            images=list(d["images"]) if d.get("images") else None,
             is_context_summary=bool(d.get("is_context_summary", False)),
+            db_id=str(d.get("db_id", "") or ""),
+            db_created_at=str(d.get("db_created_at", "") or ""),
             tool_calls=tool_calls,
         )
 
@@ -110,6 +123,82 @@ class ChatResponse:
     message: ChatMessage
     finish_reason: str = "stop"
     usage: Optional[Dict[str, int]] = None
+
+
+def parse_image_dataurl(dataurl: str) -> tuple:
+    """把 dataURL 拆成 (media_type, base64)；非 dataURL 视为裸 base64。"""
+    if isinstance(dataurl, str) and dataurl.startswith("data:"):
+        try:
+            head, b64 = dataurl.split(",", 1)
+            media_type = head[5:].split(";", 1)[0] or "image/jpeg"
+            return media_type, b64
+        except Exception:
+            return "image/jpeg", dataurl
+    return "image/jpeg", dataurl
+
+
+def consume_turn_images_for_tier(tier: str = "large") -> Optional[List[str]]:
+    """按模型层级读取并一次性消费当前回合图片。
+
+    当对应层级的 `*_MODEL_ENABLE_IMAGE` 关闭时返回 None（仍清空 contextvar 防残留）。
+    """
+    from config.settings import settings
+    from infra.tool_manager.service_registry import get_capability
+
+    tier_l = str(tier or "large").lower()
+    if tier_l in ("supervisor", "medium"):
+        enabled = bool(getattr(settings, "MEDIUM_MODEL_ENABLE_IMAGE", True))
+    elif tier_l in ("expert", "small"):
+        enabled = bool(getattr(settings, "SMALL_MODEL_ENABLE_IMAGE", True))
+    else:
+        enabled = bool(getattr(settings, "LARGE_MODEL_ENABLE_IMAGE", True))
+
+    try:
+        factory = get_capability("turn_images")
+        if factory is None:
+            return None
+        get_turn_images, clear_turn_images = factory()
+        turn_images = get_turn_images()
+        if turn_images:
+            clear_turn_images()
+        return turn_images if (enabled and turn_images) else None
+    except Exception:
+        return None
+
+
+def attach_turn_images_to_api_messages(
+    api_messages: List[Dict[str, Any]],
+    api_format: str,
+    turn_images: Optional[List[str]],
+) -> None:
+    """将当前回合图片挂载到最后一个纯文本 user 消息上（原地修改，兼容 OpenAI & Anthropic）。"""
+    if not turn_images:
+        return
+    for msg in reversed(api_messages):
+        if msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if content is not None and not isinstance(content, str):
+            continue
+        if api_format == "anthropic":
+            blocks: List[Dict[str, Any]] = []
+            if content:
+                blocks.append({"type": "text", "text": content})
+            for img in turn_images:
+                media, b64 = parse_image_dataurl(img)
+                blocks.append({
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": media, "data": b64},
+                })
+            msg["content"] = blocks
+        else:
+            blocks = []
+            if content:
+                blocks.append({"type": "text", "text": content})
+            for img in turn_images:
+                blocks.append({"type": "image_url", "image_url": {"url": img}})
+            msg["content"] = blocks
+        break
 
 
 class BaseModelClient(ABC):
@@ -177,10 +266,11 @@ class BaseModelClient(ABC):
         # 优先取调用方显式传入的，否则从 messages 的 system 消息提取；都没有则报错。
         system_prompt = kwargs.pop("system_prompt", None)
         if system_prompt is None:
-            system_prompt = next(
-                (m.content for m in messages if m.role == "system" and m.content),
-                None,
-            )
+            system_parts = [
+                m.content for m in messages
+                if m.role == "system" and m.content
+            ]
+            system_prompt = "\n\n".join(system_parts) if system_parts else None
         if system_prompt is None:
             raise TypeError(
                 "chat() 兜底调用 generate() 需要 system_prompt："
@@ -256,7 +346,9 @@ class BaseModelClient(ABC):
         try:
             import certifi as _certifi
             ctx.load_verify_locations(cafile=_certifi.where())
-        except Exception:
+        except Exception as e:
+            # CA 信任集被静默换掉会影响所有HTTPS请求的安全性/连通性
+            logger.warning(f"certifi CA 加载失败，改用系统默认证书: {e}")
             ctx.load_default_certs(ssl.Purpose.SERVER_AUTH)
 
         # 安全的密码套件子集（移除 PSK/SRP 等非对称认证套件，避免干扰）
@@ -328,100 +420,6 @@ class BaseModelClient(ABC):
             return "openai"
         return "openai"
 
-# @link:block FnInfraModelBaseModelBuildHeaders_61982e = Structure
-    def _build_headers(self, api_format: str) -> Dict[str, str]:
-        """按 API 格式构建请求头"""
-        if api_format == "anthropic":
-            return {
-                "x-api-key": self.api_key,
-                "anthropic-version": "2023-06-01",
-                "content-type": "application/json",
-            }
-        return {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-        }
-
-# @link:block FnInfraModelBaseModelMessagesToAnthropic_b46a7c = Structure
-    def _messages_to_anthropic(self, messages: List[ChatMessage]) -> tuple:
-        """将 ChatMessage 列表转为 Anthropic 格式。
-
-        Returns:
-            (system_text, anthropic_messages) 元组
-        """
-        system_text = ""
-        result = []
-        for m in messages:
-            if m.role == "system":
-                system_text = m.content or ""
-                continue
-            if m.role == "tool":
-                result.append({
-                    "role": "user",
-                    "content": [{
-                        "type": "tool_result",
-                        "tool_use_id": m.tool_call_id or "",
-                        "content": m.content or "",
-                    }],
-                })
-                continue
-            if m.tool_calls:
-                blocks = []
-                if m.content:
-                    blocks.append({"type": "text", "text": m.content})
-                for tc in m.tool_calls:
-                    try:
-                        inp = json.loads(tc.arguments)
-                    except Exception as e:
-                        logger.warning(f"工具调用参数解析失败: {e}")
-                        inp = {}
-                    blocks.append({"type": "tool_use", "id": tc.id, "name": tc.name, "input": inp})
-                result.append({"role": "assistant", "content": blocks})
-            else:
-                result.append({"role": m.role, "content": m.content or ""})
-        return system_text, result
-
-# @link:block FnInfraModelBaseModelParseAnthropicResponse_8b82ae = Structure
-    @staticmethod
-    def _parse_anthropic_response(data: Dict) -> ChatResponse:
-        """解析 Anthropic API 响应为 ChatResponse"""
-        content_blocks = data.get("content", [])
-        stop_reason = data.get("stop_reason", "end_turn")
-        usage = data.get("usage")
-
-        text_parts = []
-        tool_calls = None
-        for block in content_blocks:
-            if block.get("type") == "text":
-                text_parts.append(block.get("text", ""))
-            elif block.get("type") == "tool_use":
-                if tool_calls is None:
-                    tool_calls = []
-                tool_calls.append(ToolCall(
-                    id=block.get("id", ""),
-                    name=block.get("name", ""),
-                    arguments=json.dumps(block.get("input", {}), ensure_ascii=False),
-                ))
-
-        finish_reason = "stop"
-        if stop_reason == "tool_use":
-            finish_reason = "tool_calls"
-        elif stop_reason == "max_tokens":
-            finish_reason = "length"
-
-        return ChatResponse(
-            message=ChatMessage(
-                role="assistant",
-                content="\n".join(text_parts) if text_parts else None,
-                tool_calls=tool_calls,
-            ),
-            finish_reason=finish_reason,
-            usage={
-                "prompt_tokens": usage.get("input_tokens", 0) if usage else 0,
-                "completion_tokens": usage.get("output_tokens", 0) if usage else 0,
-            } if usage else None,
-        )
-
 # @link:block FnInfraModelBaseModelToolsToAnthropic_91c335 = Structure
     def _tools_to_anthropic(self, tools: List[Dict]) -> List[Dict]:
         """将 OpenAI 格式工具列表转为 Anthropic 格式"""
@@ -435,17 +433,6 @@ class BaseModelClient(ABC):
             })
         return result
     
-# @link:block FnInfraModelBaseModelUpdateUsageStats_baa737 = Structure
-    def _update_usage_stats(self, tokens_used: int = 0):
-        """更新使用统计信息
-        
-        Args:
-            tokens_used: 本次消耗的 token 数
-        """
-        self._request_count += 1
-        self._last_request_time = datetime.now()
-        self._total_tokens_used += tokens_used
-
 # @link:block FnInfraModelBaseModelLogRequest_94eac3 = Structure
     def _log_request(self, method: str, url: str, payload_size: int = 0):
         """记录每次模型 API 请求（POST 日志）"""
@@ -456,14 +443,34 @@ class BaseModelClient(ABC):
         )
 
 # @link:block FnInfraModelBaseModelLogPayload_21613a = Structure
+    @staticmethod
+    def _redact_for_log(obj: Any) -> Any:
+        """日志脱敏：按 key 名屏蔽凭据，并对常见密钥串做模式替换。"""
+        sensitive = ("api_key", "apikey", "authorization", "token", "secret", "password", "credential")
+        if isinstance(obj, dict):
+            return {
+                k: ("***REDACTED***" if any(p in str(k).lower() for p in sensitive)
+                    else BaseModelClient._redact_for_log(v))
+                for k, v in obj.items()
+            }
+        if isinstance(obj, list):
+            return [BaseModelClient._redact_for_log(v) for v in obj]
+        if isinstance(obj, str):
+            obj = re.sub(r"sk-[A-Za-z0-9_-]{8,}", "sk-***REDACTED***", obj)
+            obj = re.sub(r"(Bearer\s+)[A-Za-z0-9._-]{8,}", r"\1***REDACTED***", obj)
+            return obj
+        return obj
+
     def _log_payload(self, payload: dict):
-        """记录完整请求体（INFO 级别）
+        """记录请求体（INFO 级别），凭据字段与密钥串自动脱敏。
 
         tools 字段压缩为单行，避免超大工具定义刷屏；
-        system 提示词完整打印，便于排查 prompt 相关问题。
+        system 提示词保留以便排查 prompt 相关问题。
         """
-        # 复制一份，不影响原始 payload
-        log_data = {k: v for k, v in payload.items() if k != "tools"}
+        # 复制 + 脱敏一份，不影响原始 payload
+        log_data = BaseModelClient._redact_for_log(
+            {k: v for k, v in payload.items() if k != "tools"}
+        )
         tools = payload.get("tools")
 
         main_part = json.dumps(log_data, ensure_ascii=False, indent=2)
@@ -484,33 +491,6 @@ class BaseModelClient(ABC):
         """记录完整响应体（INFO 级别）"""
         logger.info(f"[API RESPONSE #{self._request_count + 1}] status={status} elapsed={elapsed_ms:.0f}ms tokens={tokens}\n{text}")
 
-# @link:block FnInfraModelBaseModelLogResponse_5e0666 = Structure
-    def _log_response(self, status: int, elapsed_ms: float, tokens: int = 0):
-        logger.info(
-            f"[API RESPONSE #{self._request_count}] "
-            f"status={status} elapsed={elapsed_ms:.0f}ms tokens={tokens}"
-        )
-    
-# @link:block FnInfraModelBaseModelGetUsageStats_c11e4b = Structure
-    def get_usage_stats(self) -> Dict[str, Any]:
-        """获取使用统计信息
-        
-        Returns:
-            包含请求次数、最后请求时间、token 使用量的字典
-        """
-        return {
-            "request_count": self._request_count,
-            "last_request_time": self._last_request_time.isoformat() if self._last_request_time else None,
-            "total_tokens_used": self._total_tokens_used
-        }
-    
-# @link:block FnInfraModelBaseModelResetUsageStats_9f1a71 = Structure
-    def reset_usage_stats(self):
-        """重置使用统计信息"""
-        self._request_count = 0
-        self._last_request_time = None
-        self._total_tokens_used = 0
-    
 # @link:block FnInfraModelBaseModelAenter_cf31a4 = Structure
     async def __aenter__(self):
         return self

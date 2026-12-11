@@ -21,9 +21,12 @@ def _orch():
 
 
 class FakeBlackboard:
-    def __init__(self):
+    def __init__(self, session_id="", turn_id="", **kwargs):
+        # 与生产 CognitiveBlackboard(session_id=..., turn_id=...) 签名一致
         self.runtime_state = {}
         self.final_response = "思考完成回复"
+        self.session_id = session_id
+        self.turn_id = turn_id
 
     def set_goal(self, g):
         pass
@@ -35,47 +38,37 @@ class FakeBlackboard:
         return type("E", (), {"timestamp": 1.0})()
 
 
-class FakeBus:
-    """订阅时立刻投递 thinking_complete，让等待循环不空转。"""
+async def make_real_bus_with_done(session_id):
+    """真 ModelMessageBus + 一条真实的 thinking_complete（订阅前到达的 stale 场景）。
 
-    def __init__(self, session_id: str):
-        self.session_id = session_id
-        self.cb = None
+    旧版 FakeBus 自己伪造 peek() 的返回值，等于把状态机触发条件整个造出来；
+    现在消息经真实 send/receive/peek 流转，状态推进必须由真投递驱动。
+    """
+    from modules.thinking.communication.addressing import orch_channel
+    from modules.thinking.communication.message_bus import (
+        Message, MessageType, ModelMessageBus,
+    )
 
-    async def send(self, msg):
-        return msg.msg_id
-
-    async def subscribe(self, channel, cb):
-        self.cb = cb
-        await cb(object())
-
-    async def unsubscribe(self, channel, cb):
-        return None
-
-    async def peek(self, channel, limit=5):
-        return [
-            type(
-                "M",
-                (),
-                {
-                    "content": {
-                        "action": "thinking_complete",
-                        "tier": "large",
-                        "session_id": self.session_id,
-                    }
-                },
-            )()
-        ]
-
-    async def receive(self, channel):
-        return []
+    bus = ModelMessageBus()
+    msg = Message(
+        msg_type=MessageType.SYSTEM,
+        sender="large_primary",
+        recipient=orch_channel(session_id),
+        content={
+            "action": "thinking_complete",
+            "tier": "large",
+            "session_id": session_id,
+        },
+    )
+    await bus.send(msg)
+    return bus
 
 
 async def test_turn_state_advances_through_the_turn(monkeypatch):
     session = "lifecycle-sess"
     orch = _orch()
     bb = FakeBlackboard()
-    bus = FakeBus(session)
+    bus = await make_real_bus_with_done(session)
     runner_manager = MagicMock()
     runner_manager.start_listening = AsyncMock()
     runner_manager.get_active_runners = MagicMock(return_value={})

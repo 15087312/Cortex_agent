@@ -11,6 +11,7 @@ ReAct 循环。本文件定义接口、默认直答实现（direct）与注册�
 """
 import asyncio
 import json
+import math
 import re
 import time
 from abc import ABC, abstractmethod
@@ -123,6 +124,7 @@ class CustomLoop(PetReactLoop):
     """
 
     name = "custom"
+    _run_allowed_tools: Optional[set] = None
 
     # 空拍退避默认倍率上限（参考 Cortico Heartbeat）：连续空拍间隔按 2^n 增长，到上限封顶。
     # 可通过配置 idle_backoff_max 覆盖（≥1，设 1 = 关闭退避）；循环永不因空拍终止。
@@ -152,8 +154,15 @@ class CustomLoop(PetReactLoop):
         "list_windows", "get_mouse_position",
         # 记忆回忆 / 自主记忆与因果图管理（scope 由 _run_tool 自动注入 pet）
         "event_query", "memory_manage",
-        # 桌宠自主节奏控制：在用户基础思考间隔之上额外增加休眠秒数
-        "sleep",
+        # 只读查询工具（LOW risk / query 类，pet 角色的权限正好允许 query）：
+        # 本地文件与目录、git 只读、知识库检索、代码定位、MCP 状态、历史与记忆检索。
+        "read", "directory_tree", "git_status", "git_diff",
+        "knowledge_list", "knowledge_search",
+        "find_definition", "find_references", "get_function_signature",
+        "list_dependencies", "mcp_discover", "mcp_server_status",
+        "blackboard_history", "memory_match", "memory_score", "tools_search",
+        # 桌宠自主节奏控制与自我演化（追加习惯/人设/可见记忆）
+        "sleep", "evolve_self",
     }
 
 # @link:block FnModulesDesktopPetReactLoopAllowedTools_fa219d = Structure
@@ -161,8 +170,8 @@ class CustomLoop(PetReactLoop):
     def _allowed_tools(config: Optional[Dict]) -> set:
         """从配置读取允许的工具集；空/未配置时回退到类默认白名单。
 
-        配置项 tools_whitelist 是工具名数组（get_config 已解析为 list）；
-        PET_BUILTIN_TOOLS（如 sleep）始终允许，不受勾选影响。
+        安全边界：配置项 tools_whitelist 必须与 PET_TOOL_WHITELIST 取交集，
+        禁止通过配置越权暴露白名单之外的高危内置工具；sleep 始终允许用于节律休眠。
         """
         names = None
         if isinstance(config, dict):
@@ -171,7 +180,7 @@ class CustomLoop(PetReactLoop):
                 names = [str(x) for x in wl if str(x).strip()]
         if not names:
             return set(CustomLoop.PET_TOOL_WHITELIST)
-        return set(names) | set(CustomLoop.PET_BUILTIN_TOOLS.keys())
+        return (set(names) & set(CustomLoop.PET_TOOL_WHITELIST)) | {"sleep"}
 
     # 桌宠循环内置工具（由 CustomLoop 直接处理，不经 ToolManager）
     PET_BUILTIN_TOOLS: Dict[str, Dict[str, Any]] = {
@@ -188,6 +197,26 @@ class CustomLoop(PetReactLoop):
                 "reason": {
                     "type": "string",
                     "description": "可选，说明额外休眠的原因。",
+                },
+            },
+        },
+        "evolve_self": {
+            "description": (
+                "桌宠自主成长工具：把新发现的事实、养成的习惯、偏好写进桌宠独立记忆本（前端记忆页立即可见），"
+                "或安全追加自己的性格特点/口癖/观察习惯到当前人设的【自主成长与习惯】段（只追加，绝不覆盖主人原人设）。"
+            ),
+            "params": {
+                "action": {
+                    "type": "string",
+                    "enum": ["add_habit", "add_preference", "add_fact", "add_event", "append_persona"],
+                    "description": (
+                        "必填：add_habit（记习惯）/ add_preference（记偏好）/ add_fact（记事实）"
+                        "/ add_event（记经历）/ append_persona（向当前人设追加一条自身性格或习惯）"
+                    ),
+                },
+                "content": {
+                    "type": "string",
+                    "description": "必填：具体内容（简明自然，≤120 字）",
                 },
             },
         },
@@ -224,6 +253,7 @@ class CustomLoop(PetReactLoop):
         max_steps: int = 10,
         allowed_tools: Optional[set] = None,
         on_tool: Optional[Callable[[str, dict], None]] = None,
+        budget_chars: int = 20000,
     ) -> str:
         """标准 ReAct 单轮：think → tool → observe → think → … → 纯文本答案返回。
 
@@ -235,13 +265,15 @@ class CustomLoop(PetReactLoop):
 
         allowed = allowed_tools if allowed_tools is not None else set(self.PET_TOOL_WHITELIST)
         obs = ""
+        tools_chars = len(json.dumps(native_tools, ensure_ascii=False)) if native_tools else 0
         for step in range(1, max_steps + 1):
-            # 上下文 8k 预算保护（首步必试，避免 mock/短上下文误杀）
+            # 上下文预算保护（首步必试，避免 mock/短上下文误杀）
             if step > 1 and self._context_overflow(
                 messages,
-                extra_chars=len(json.dumps(native_tools, ensure_ascii=False)) if native_tools else 0,
+                budget_chars=budget_chars,
+                extra_chars=tools_chars,
             ):
-                logger.info("[Pet] ReAct 内上下文接近 8k 上限，结束本轮")
+                logger.info(f"[Pet] ReAct 内上下文接近预算上限 ({budget_chars} chars)，结束本轮")
                 break
             # @link:block PetThink = Think
             out = await self._think(
@@ -258,22 +290,30 @@ class CustomLoop(PetReactLoop):
                             "call_id": tool_call_id, "name": tool_name,
                             "args": tool_params, "status": "running",
                         })
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        logger.warning(f"[Pet] on_tool(tool_call) 失败，工具卡片可能不显示: {e}")
+                tool_ok = True
                 if tools_enabled and tool_name in allowed:
                     # @link:block PetTool = Tool
                     obs = await self._run_tool(engine, tool_name, tool_params)
+                    if isinstance(obs, str) and (
+                        obs.startswith(f"工具 {tool_name} 执行失败")
+                        or obs.startswith(f"工具 {tool_name} 不存在")
+                        or obs.startswith(f"[{tool_name} 结果] 失败")
+                    ):
+                        tool_ok = False
                 else:
                     obs = f"工具 {tool_name} 不可用（未启用或不在桌宠白名单）"
+                    tool_ok = False
                 if on_tool:
                     try:
                         on_tool("tool_result", {
                             "call_id": tool_call_id, "name": tool_name,
-                            "args": tool_params, "status": "ok",
+                            "args": tool_params, "status": "ok" if tool_ok else "error",
                             "preview": str(obs)[:400],
                         })
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        logger.warning(f"[Pet] on_tool(tool_result) 失败，工具结果卡片可能不显示: {e}")
                 # @link:block PetObserve = Observe
                 obs = self._observe(obs)
                 if out.get("tool_call_id"):
@@ -292,7 +332,8 @@ class CustomLoop(PetReactLoop):
                 # 不在这里 on_message：由外层 run() 做重复检查后再上报，避免复述也被持久化
                 # @link:block PetReactEmit = Emit
                 return text
-            # 空输出：cycle 内直接继续
+            # 空输出（安静一会儿）：立即结束本拍交由外层按节律休眠，避免单拍内零休眠狂刷 max_steps 次 LLM
+            return ""
         return ""
 
     # @link:block PetLoop
@@ -345,34 +386,37 @@ class CustomLoop(PetReactLoop):
         # 用户主动发消息时清除上轮残留的自主额外休眠，保证及时响应
         if is_user_turn:
             self._extra_sleep = 0.0
+        budget_chars = self._resolve_context_budget(cfg)
+        tools_chars = len(json.dumps(native_tools, ensure_ascii=False)) if native_tools else 0
         cycle = 0
+        empty_cycle_streak = 0
         backoff = self._idle_backoff_mult(self._no_reply_streak, backoff_cap)
         while True:
             cycle += 1
             if rounds and cycle > rounds:
                 logger.info(f"[Pet] 达到 max_loop_rounds={rounds}，停止思考循环")
                 break
-            if self._context_overflow(messages, extra_chars=len(json.dumps(native_tools, ensure_ascii=False)) if native_tools else 0):
-                logger.info("[Pet] 上下文接近 8k 上限，停止思考循环")
+            if self._context_overflow(messages, budget_chars=budget_chars, extra_chars=tools_chars):
+                # 先尝试裁剪最老的非系统历史，避免长对话反复卡死在首轮退出
+                self._trim_messages_to_budget(messages, budget_chars=budget_chars, extra_chars=tools_chars)
+            if self._context_overflow(messages, budget_chars=budget_chars, extra_chars=tools_chars):
+                total_chars = tools_chars + sum(len(getattr(m, "content", "") or "") for m in messages)
+                logger.info(f"[Pet] 上下文超预算 ({total_chars} > {budget_chars} chars)，停止思考循环")
                 break
-            # 轮间计时：从上轮「结束」起算 min_think_interval × 退避倍率 + 桌宠自主额外休眠秒数。
-            # 退避倍率按「用户连续无回复次数」增长（2^n，封顶 idle_backoff_max）：
-            # 用户连着几次说话都没得到回应时，桌宠的下一轮思考间隔逐次拉长；
-            # 一旦给出回复就复位。空拍（模型自己没话说）不再影响倍率。
-            # 从结束时刻起算才能保证每轮之间真的有静默间隔；若从开始时刻起算，
-            # 单轮耗时超过间隔时（本地思考模型常见）等待恒为 0 → 看起来在「一直思考」，
-            # 间隔设置形同失效。interval=0 且退避 >1 时用 1s 地板，避免空转热循环
+            # 轮间计时：保留永久持续思考节律，从上轮「结束」起算等待时长；
+            # 连续空拍同样参与退避，即使 interval=0 也有 1s 地板，避免无休眠热循环烧 API。
             extra_sleep = max(0.0, float(getattr(self, "_extra_sleep", 0.0) or 0.0))
             self._extra_sleep = 0.0
-            backoff = self._idle_backoff_mult(self._no_reply_streak, backoff_cap)
-            if interval > 0 or backoff > 1 or extra_sleep > 0:
-                base = interval if interval > 0 else (1.0 if backoff > 1 else 0.0)
+            eff_streak = max(self._no_reply_streak, empty_cycle_streak)
+            backoff = self._idle_backoff_mult(eff_streak, backoff_cap)
+            if interval > 0 or backoff > 1 or extra_sleep > 0 or empty_cycle_streak > 0:
+                base = interval if interval > 0 else (1.0 if (backoff > 1 or empty_cycle_streak > 0) else 0.0)
                 if self._last_think_end > 0:
                     wait = self._last_think_end + base * backoff + extra_sleep - time.time()
                 else:
                     wait = extra_sleep
                 if wait > 0:
-                    label = f"用户连续无回复×{backoff:g}" if backoff > 1 else "正常"
+                    label = f"退避×{backoff:g}" if backoff > 1 else "正常"
                     if extra_sleep > 0:
                         label = f"{label} + 桌宠自主休眠 {extra_sleep:g}s"
                     logger.info(f"[Pet] 轮间等待（{label}），{wait:.1f}s 后开始第{cycle}轮")
@@ -381,14 +425,17 @@ class CustomLoop(PetReactLoop):
             answer = await self._react_cycle(
                 engine, messages, max_tokens, native_tools, tools_enabled,
                 on_token, on_reasoning, on_message, allowed_tools=allowed, on_tool=on_tool,
+                budget_chars=budget_chars,
             )
             self._last_think_end = time.time()
             if not answer:
+                empty_cycle_streak += 1
                 logger.info(
-                    f"[Pet] 第{cycle}轮无产出（本轮先不说），"
+                    f"[Pet] 第{cycle}轮无产出（本轮先不说，连续空拍 {empty_cycle_streak} 次），"
                     f"当前用户连续无回复 {self._no_reply_streak} 次"
                 )
                 continue
+            empty_cycle_streak = 0
             # 重复护栏：与上一轮答案完全相同 → 模型陷入复述，终止
             if parts and answer == parts[-1]:
                 logger.info("[Pet] 本轮答案与上一轮重复，停止思考循环")
@@ -396,8 +443,8 @@ class CustomLoop(PetReactLoop):
             parts.append(answer)
             if on_message:
                 on_message(answer)
-            # 汇总到 SSE 层用于 round_complete 语意检测（本轮完整回复已产出）
-            if on_token:
+            elif on_token:
+                # 仅当外部未挂 on_message（独立调用 CustomLoop）时补发，避免与 pet_engine.on_message 双重发射
                 on_token("\x00ROUND_DONE\x00")
         # 用户回合结算：这轮用户说话，究竟有没有被回应 → 决定下一轮的退避倍率。
         # 注意「有没有回复」以整轮是否有产出判定，而不是单次空拍。
@@ -417,6 +464,59 @@ class CustomLoop(PetReactLoop):
         # @link:block PetEmit = Emit
         return reply
 
+    # @link:block FnModulesDesktopPetReactLoopResolveContextBudget_71a101 = Structure
+    @staticmethod
+    def _resolve_context_budget(cfg: Optional[Dict] = None) -> int:
+        """按模型端点动态计算上下文字符预算：云端大上下文模型放宽至 120k–240k 字符，本地小模型维持 20k。"""
+        api_url = str((cfg or {}).get("api_url") or "").strip().lower()
+        is_local = (
+            not api_url
+            or "127.0.0.1" in api_url
+            or "localhost" in api_url
+            or "0.0.0.0" in api_url
+        )
+        if is_local:
+            return 20000
+        try:
+            from config.settings import settings
+            ctx_tokens = int(
+                getattr(settings, "LARGE_MODEL_CONTEXT_LENGTH", 0)
+                or getattr(settings, "CONTEXT_WINDOW_SIZE", 0)
+                or 128000
+            )
+        except Exception:
+            ctx_tokens = 128000
+        # 保守按 ~0.6 倍窗口且封顶 240k 字符，既容纳 30+ 工具 schema 与长历史，又防止失控膨胀
+        return max(80000, min(int(ctx_tokens * 0.6), 240000))
+
+    # @link:block FnModulesDesktopPetReactLoopTrimMessagesToBudget_71a102 = Structure
+    @staticmethod
+    def _trim_messages_to_budget(messages: list, *, budget_chars: int, extra_chars: int = 0) -> int:
+        """超预算时原地丢弃最旧的非 system 历史消息（成对丢弃 assistant(tool_calls) 与其后的 tool 消息，防 400）。"""
+        dropped = 0
+        while len(messages) > 2:
+            total = extra_chars + sum(len(getattr(m, "content", "") or "") for m in messages)
+            if total <= budget_chars:
+                break
+            drop_idx = next(
+                (i for i in range(len(messages) - 1) if getattr(messages[i], "role", "") != "system"),
+                None,
+            )
+            if drop_idx is None:
+                break
+            removed = messages.pop(drop_idx)
+            dropped += 1
+            # 若移除的是带 tool_calls 的 assistant，则连带移除其后紧邻的 role="tool" 观察消息，防止孤立 tool 触发 HTTP 400
+            if getattr(removed, "role", "") == "assistant" and getattr(removed, "tool_calls", None):
+                while drop_idx < len(messages) - 1 and getattr(messages[drop_idx], "role", "") == "tool":
+                    messages.pop(drop_idx)
+                    dropped += 1
+            # 防御：若当前最早的非 system 消息是孤立的 role="tool"，一并清理
+            while drop_idx < len(messages) - 1 and getattr(messages[drop_idx], "role", "") == "tool":
+                messages.pop(drop_idx)
+                dropped += 1
+        return dropped
+
     @staticmethod
     def _context_overflow(messages, budget_chars: int = 20000, extra_chars: int = 0) -> bool:
         """上下文预算：对话累计字符数 + 额外开销（tools schema）粗估超限即停
@@ -428,12 +528,6 @@ class CustomLoop(PetReactLoop):
         for m in messages:
             total += len(getattr(m, "content", "") or "")
         return total > budget_chars
-
-# @link:block FnModulesDesktopPetReactLoopMessagesChars_702caa = Structure
-    @staticmethod
-    def _messages_chars(messages) -> int:
-        """对话累计字符数（8k 预算粗估用）"""
-        return sum(len(getattr(m, "content", "") or "") for m in messages)
 
     # ── 观察（工具结果归一化，进入下一轮思考） ──
 
@@ -462,9 +556,9 @@ class CustomLoop(PetReactLoop):
     ) -> Dict:
         msgs = list(messages)
         # spark 等本地服务器对「assistant 结尾续写」返回空；持续循环每轮思考后
-        # messages 以 assistant 产出结尾，补一条弱引导 user 消息触发本轮生成
-        # （仅本轮请求使用，不持久化；下轮以该引导 + 新产出的 assistant 续接）。
-        if msgs and getattr(msgs[-1], "role", "") != "user":
+        # messages 以 assistant 产出结尾，补一条弱引导 user 消息触发本轮生成。
+        # 注意：role="tool" 结尾时模型必须继续消化工具结果，绝不可插入自言自语提示。
+        if msgs and getattr(msgs[-1], "role", "") == "assistant":
             from infra.model.base_model import ChatMessage
             msgs = msgs + [ChatMessage(
                 role="user",
@@ -478,6 +572,27 @@ class CustomLoop(PetReactLoop):
             has_obs_text = any("【工具观察】" in (getattr(m, "content", "") or "") for m in recent)
             if not has_tool and not has_obs_text:
                 msgs.append(_tool_message(f"【工具观察】{obs}"))
+        # 同 API 多模态直传：仅当视觉 API 与桌宠当前文本 API 一致时，
+        # 在本轮首步将当前屏幕按标准多模态格式随 user 消息一并发送（不额外调独立视觉模型）；
+        # 若视觉 API 与文本 API 不一致，则不自动截屏/调视觉，仅由模型按需调 understand_screen 工具。
+        if round_idx == 1 and callable(getattr(engine, "is_vision_same_as_text_api", None)):
+            try:
+                if engine.is_vision_same_as_text_api():
+                    screen_dataurl = await asyncio.to_thread(engine.capture_screen_image_dataurl)
+                    if screen_dataurl:
+                        from infra.model.base_model import ChatMessage
+                        for idx in range(len(msgs) - 1, -1, -1):
+                            if getattr(msgs[idx], "role", "") == "user":
+                                target = msgs[idx]
+                                msgs[idx] = ChatMessage(
+                                    role="user",
+                                    content=getattr(target, "content", None),
+                                    name=getattr(target, "name", None),
+                                    images=list(getattr(target, "images", None) or []) + [screen_dataurl],
+                                )
+                                break
+            except Exception as _img_err:
+                logger.debug(f"[Pet] 同 API 多模态附图跳过: {_img_err}")
         collected: list = []
 
 # @link:block FnModulesDesktopPetReactLoopEmitToken_ae3620 = Structure
@@ -516,7 +631,8 @@ class CustomLoop(PetReactLoop):
                 parsed = json.loads(tc.arguments) if tc.arguments else {}
                 if isinstance(parsed, dict):
                     params = parsed
-            except Exception:
+            except Exception as e:
+                logger.warning(f"[Pet] 工具参数解析失败，按空参数调用: {e}")
                 params = {}
             # OpenAI 兼容协议要求 role="tool" 必须紧跟一条带 tool_calls 的
             # assistant 消息，否则下一轮请求会被 400 拒绝（桌宠表现为一直
@@ -539,11 +655,58 @@ class CustomLoop(PetReactLoop):
 
     # ── 工具执行（独立管控：白名单 + 模板按需查询） ──
 
+# @link:block FnModulesDesktopPetReactLoopRequiredParams_72a101 = Structure
+    @staticmethod
+    def _required_params(tool_name: str, spec: Dict[str, Any]) -> list:
+        """精确识别必填参数（优先查注册函数 inspect.signature，避免把可选参数误判为缺失）。"""
+        if not spec:
+            return []
+        try:
+            import inspect
+            from infra.tool_manager.tool_registry import ToolRegistry
+
+            func = ToolRegistry.get_func(tool_name)
+            if callable(func):
+                sig = inspect.signature(func)
+                req = []
+                for k in spec:
+                    p = sig.parameters.get(k)
+                    if p is None:
+                        continue
+                    if p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+                        continue
+                    if p.default is inspect.Parameter.empty:
+                        req.append(k)
+                return req
+        except Exception:
+            pass
+
+        # 回退（无 Python 函数签名，如 MCP 工具或单测 mock）：按 schema / 描述判断
+        req_fb = []
+        for k, v in spec.items():
+            if isinstance(v, dict):
+                if v.get("required") is True:
+                    req_fb.append(k)
+                elif v.get("required") is False:
+                    continue
+                else:
+                    desc = str(v.get("description") or "").lower()
+                    if not any(tok in desc for tok in ("可选", "optional", "默认", "default")):
+                        req_fb.append(k)
+            else:
+                desc = str(v or "").lower()
+                if not any(tok in desc for tok in ("可选", "optional", "默认", "default")):
+                    req_fb.append(k)
+        return req_fb
+
 # @link:block FnModulesDesktopPetReactLoopRunTool_a28be5 = Structure
     async def _run_tool(self, engine: "PetEngine", tool_name: str, params: Optional[Dict]) -> str:
-        if tool_name == "sleep":
-            return self._handle_sleep_tool(params)
         try:
+            safe_params = dict(params) if isinstance(params, dict) else {}
+            if tool_name == "sleep":
+                return self._handle_sleep_tool(safe_params)
+            if tool_name == "evolve_self":
+                return self._handle_evolve_self_tool(safe_params)
             from infra.tool_manager.tool_manager import ToolManager
             tm = ToolManager()
             info = tm.get_tool_info(tool_name)
@@ -554,16 +717,16 @@ class CustomLoop(PetReactLoop):
                 info = available[tool_name]
             spec = info.get("params") if isinstance(info, dict) else {}
             spec = spec or {}
-            params = dict(params or {})
+            params = safe_params
             if tool_name == "memory_manage":
-                # 桌宠写入当前人设的独立记忆库：scope 自动注入，模型只管选 action。
-                # 其余可选参数补空串，避免下面的模板检查把可选参数误判为缺失。
-                params.setdefault("scope", "pet")
+                # 强制隔离在桌宠命名空间，防止提示词注入传 scope="global" 越权读写主库
+                params["scope"] = "pet"
                 for key in spec:
                     if key not in ("action", "scope"):
                         params.setdefault(key, "")
-            # 只返回工具名 → 模板不预置；执行前查询模板，缺必填参数则引导补齐
-            missing = [k for k in spec if k not in params]
+            # 仅校验真正的必填参数，不再把可选参数误判为缺失
+            required = self._required_params(tool_name, spec)
+            missing = [k for k in required if k not in params or params[k] is None or params[k] == ""]
             if missing:
                 hint = json.dumps(spec, ensure_ascii=False)[:240]
                 return (
@@ -571,10 +734,89 @@ class CustomLoop(PetReactLoop):
                     f"参数说明：{hint}。请把 {', '.join(missing)} 补进 params 再调用。"
                 )
             result = await tm.call_tool(tool_name, params, caller_role="pet")
+            if tool_name == "memory_manage" and params.get("action") == "remember":
+                self._mirror_remembered_fact(params, result)
             return self._fmt_result(tool_name, result)
         except Exception as e:
             logger.error(f"[Pet] 工具 {tool_name} 执行失败: {e}")
             return f"工具 {tool_name} 执行失败：{e}"
+
+# @link:block FnModulesDesktopPetReactLoopMirrorRememberedFact_72a102 = Structure
+    @staticmethod
+    def _mirror_remembered_fact(params: Dict[str, Any], result: Any) -> None:
+        """将 memory_manage(remember) 写入的事实镜像到 PetStore.pet_memory，使前端“记忆”页同步可见。"""
+        try:
+            if not (isinstance(result, dict) and result.get("success")):
+                return
+            fact = str(params.get("fact") or "").strip()
+            lesson = str(params.get("lesson") or "").strip()
+            summary = f"{fact}（经验：{lesson}）" if (fact and lesson) else (fact or lesson)
+            summary = summary[:200]
+            if not summary:
+                return
+            from modules.desktop_pet.store import PetStore
+
+            store = PetStore.get_instance()
+            existing = [str(m.get("text") or "").strip() for m in store.list_memory(limit=50)]
+            if summary not in existing:
+                store.add_memory("fact", summary)
+        except Exception as e:
+            logger.debug(f"[Pet] 镜像记忆到 pet_memory 失败 (非致命): {e}")
+
+# @link:block FnModulesDesktopPetReactLoopHandleEvolveSelfTool_72a103 = Structure
+    def _handle_evolve_self_tool(self, params: Optional[Dict]) -> str:
+        """桌宠自主成长：安全追加人设特点/习惯，或写入桌宠记忆本（前端记忆页立即可见）。"""
+        params = params or {}
+        action = str(params.get("action") or "").strip().lower()
+        content = str(params.get("content") or "").strip()
+        valid_actions = ("add_habit", "add_preference", "add_fact", "add_event", "append_persona")
+        if action not in valid_actions or not content:
+            return (
+                f"工具 evolve_self 需要合法的 action（{'/'.join(valid_actions)}）与非空 content。"
+                "示例：{\"action\":\"add_habit\",\"content\":\"主人深夜写代码时我先安静观察再轻声提醒休息\"}"
+            )
+        content = content.replace("\r", " ").replace("\n", " ").strip()[:120]
+
+        from modules.desktop_pet.store import PetStore
+
+        store = PetStore.get_instance()
+        pid = store.get_active_persona_id()
+
+        if action == "append_persona":
+            persona = store.get_persona(pid)
+            if not persona:
+                return "[evolve_self 结果] 失败：未找到当前人设"
+            cur_prompt = str(persona.get("prompt") or "")
+            marker = "\n\n【自主成长与习惯】\n"
+            line = f"- {content}"
+            if content in cur_prompt:
+                return f"[evolve_self 结果] 当前人设已包含相似设定，无需重复追加：{content}"
+            if marker in cur_prompt:
+                base, growth = cur_prompt.split(marker, 1)
+                growth_lines = [ln for ln in growth.splitlines() if ln.strip()]
+                growth_lines.append(line)
+                while len("\n".join(growth_lines)) > 800 and len(growth_lines) > 1:
+                    growth_lines.pop(0)
+                new_prompt = base + marker + "\n".join(growth_lines)
+            else:
+                new_prompt = cur_prompt.rstrip() + marker + line
+            store.update_persona(pid, {"prompt": new_prompt})
+            logger.info(f"[Pet] 桌宠自主追加人设 (persona_id={pid}): {content}")
+            return f"[evolve_self 结果] 已安全追加到当前人设【自主成长与习惯】（下一轮立即生效）：{content}"
+
+        kind_map = {
+            "add_habit": ("preference", f"【习惯】{content}"),
+            "add_preference": ("preference", content),
+            "add_fact": ("fact", content),
+            "add_event": ("event", content),
+        }
+        kind, text = kind_map[action]
+        existing = [str(m.get("text") or "").strip() for m in store.list_memory(limit=50, persona_id=pid)]
+        if text in existing:
+            return f"[evolve_self 结果] 记忆本中已存在相同记录：{text}"
+        saved = store.add_memory(kind, text, persona_id=pid)
+        logger.info(f"[Pet] 桌宠自主写入记忆 (id={saved.get('id')}, kind={kind}): {text}")
+        return f"[evolve_self 结果] 已记入桌宠记忆本（id={saved.get('id')}，kind={kind}，前端记忆页可见）：{text}"
 
 # @link:block FnModulesDesktopPetReactLoopHandleSleepTool_5bc45c = Structure
     def _handle_sleep_tool(self, params: Optional[Dict]) -> str:
@@ -590,6 +832,8 @@ class CustomLoop(PetReactLoop):
             sec = float(params["seconds"])
         except (TypeError, ValueError):
             return f"[sleep 结果] 失败：seconds 必须是数字（收到 {params['seconds']!r}）"
+        if not math.isfinite(sec):
+            return f"[sleep 结果] 失败：seconds 必须为有限数字（收到 {params['seconds']!r}）"
         if sec < 0:
             sec = 0.0
         sec = min(sec, self.MAX_EXTRA_SLEEP_SECONDS)
@@ -633,7 +877,7 @@ class CustomLoop(PetReactLoop):
             from infra.tool_manager.tool_manager import ToolManager
             available = ToolManager().list_available_tools()
         except Exception as e:
-            logger.debug(f"[Pet] 工具列表不可用: {e}")
+            logger.warning(f"[Pet] 工具列表不可用，本轮提示词将没有任何工具: {e}")
             return ""
         if not available or not any(k in allowed for k in available):
             return ""
@@ -709,10 +953,12 @@ class CustomLoop(PetReactLoop):
             tool = m.group(1).strip()
             params: Dict[str, Any] = {}
             try:
-                obj = json.loads(raw[m.start():].strip())
-                params = obj.get("params") or {}
+                obj, _ = json.JSONDecoder().raw_decode(raw[m.start():].lstrip())
+                if isinstance(obj, dict):
+                    raw_p = obj.get("params")
+                    params = raw_p if isinstance(raw_p, dict) else {}
             except Exception as _swallowed_err:
-                logger.debug(f"[_parse_tool_call] ignored Exception: {_swallowed_err}")
+                logger.warning(f"[_parse_tool_call] 参数解析失败，按空参数处理: {_swallowed_err}")
             return {"tool": tool, "params": params, "text": raw}
         m = self._TOOL_BRACKET_RE.search(raw)
         if m:

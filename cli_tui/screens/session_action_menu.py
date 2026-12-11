@@ -16,7 +16,7 @@ class SessionActionMenu(ModalScreen):
     #action-dialog {
         width: 56;
         height: auto;
-        max-height: 20;
+        max-height: 24;  /* 5 个按钮（含分叉）需要更高 */
         border: thick $primary;
         background: $surface;
         padding: 1 2;
@@ -51,6 +51,7 @@ class SessionActionMenu(ModalScreen):
             yield Button("🗑  删除对话", variant="error", id="btn-delete")
             yield Button("⏪ 回滚文件 + 删除（用户消息→剪贴板）", variant="warning", id="btn-rollback")
             yield Button("▶ 继续对话", variant="primary", id="btn-continue")
+            yield Button("🔀 分叉会话", variant="primary", id="btn-fork")
             yield Button("取消", variant="default", id="btn-cancel")
 
 # @link:block FnCliTuiScreensSessionActionMenuDoAction_b1961a = Structure
@@ -66,6 +67,7 @@ class SessionActionMenu(ModalScreen):
             "btn-delete": "delete",
             "btn-rollback": "rollback",
             "btn-continue": "continue",
+            "btn-fork": "fork",
             "btn-cancel": "cancel",
         }
         action = action_map.get(event.button.id, "cancel")

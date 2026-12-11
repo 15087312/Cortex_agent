@@ -5,7 +5,7 @@
 """
 from .interface import SecurityPort, get_security_port, set_security_port
 from .api import SecurityAPI
-from .security_level import SecurityLevel, FORBIDDEN_SYSTEM_COMMANDS, PROTECTED_CORE_MODULES
+from .security_level import SecurityLevel, FORBIDDEN_SYSTEM_COMMANDS
 from .switch_manager import SecuritySwitchManager
 from .audit_logger import SecurityAuditLogger
 from .tool_security_gate import ToolSecurityGate, get_tool_security_gate
@@ -19,7 +19,6 @@ __all__ = [
     "SecuritySwitchManager",
     "SecurityAuditLogger",
     "FORBIDDEN_SYSTEM_COMMANDS",
-    "PROTECTED_CORE_MODULES",
     "ToolSecurityGate",
     "get_tool_security_gate",
 ]

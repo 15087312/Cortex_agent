@@ -194,12 +194,14 @@ class PetMemoryBank:
                 return
             self._pending.add(pid)
         task = loop.create_task(self._batch_extract(pid, model_client))
-        self._tasks.add(task)
+        task._pet_pid = pid  # type: ignore[attr-defined]
+        with self._state_lock:
+            self._tasks.add(task)
 
 # @link:block FnModulesDesktopPetMemoryBankDone_f6ff76 = Structure
         def _done(t: asyncio.Task):
-            self._tasks.discard(t)
             with self._state_lock:
+                self._tasks.discard(t)
                 self._pending.discard(pid)
 
         task.add_done_callback(_done)
@@ -236,14 +238,16 @@ class PetMemoryBank:
                 conversation_text=conversation,
                 owner_id=f"pet:{pid}",
             )
+            # 只要 reduce 成功返回（即便无新记忆产生 saved==[]）也推进水位线，
+            # 避免 pending_count 永久 >= 阈值引发每轮重复调用 LLM 提炼
+            store.reset_memory_extract_count(pid, last_history_id=int(last_id or 0))
             if saved:
-                store.reset_memory_extract_count(pid, last_history_id=int(last_id or 0))
                 logger.info(
                     f"[PetMemoryBank] 人设 {pid} 达阈值，批量提炼 {len(rows)} 轮对话 "
                     f"→ {len(saved)} 条记忆"
                 )
         except Exception as e:
-            logger.debug(f"[PetMemoryBank] 批量提炼失败 (persona={pid}): {e}")
+            logger.warning(f"[PetMemoryBank] 批量提炼失败 persona={pid}，记忆未形成: {e}", exc_info=True)
 
 # @link:block FnModulesDesktopPetMemoryBankScheduleExtract_8161ed = Structure
     def schedule_extract(self, pid: int, user_text: str, assistant_text: str,
@@ -264,12 +268,14 @@ class PetMemoryBank:
             self._pending.add(pid)
         conversation = f"用户：{user_text.strip()}\n桌宠：{assistant_text.strip()}"
         task = loop.create_task(self._extract(pid, conversation, model_client))
-        self._tasks.add(task)
+        task._pet_pid = pid  # type: ignore[attr-defined]
+        with self._state_lock:
+            self._tasks.add(task)
 
 # @link:block FnModulesDesktopPetMemoryBankDone_807317 = Structure
         def _done(t: asyncio.Task):
-            self._tasks.discard(t)
             with self._state_lock:
+                self._tasks.discard(t)
                 self._pending.discard(pid)
 
         task.add_done_callback(_done)
@@ -294,20 +300,35 @@ class PetMemoryBank:
             if saved:
                 logger.info(f"[PetMemoryBank] 人设 {pid} 提炼 {len(saved)} 条记忆")
         except Exception as e:
-            logger.debug(f"[PetMemoryBank] 提炼失败 (persona={pid}): {e}")
+            logger.warning(f"[PetMemoryBank] 提炼失败 persona={pid}，记忆未形成: {e}", exc_info=True)
 
     # ── 生命周期 ──
 
 # @link:block FnModulesDesktopPetMemoryBankDeletePersona_ffeffb = Structure
     def delete_persona(self, pid: int) -> None:
-        """关闭连接并删除该人设的记忆/因果图文件。"""
+        """取消在途提炼任务、关闭连接并删除该人设的记忆/因果图文件。"""
         pid = int(pid)
         with self._state_lock:
             store = self._stores.pop(pid, None)
             graph = self._graphs.pop(pid, None)
             self._retrievers.pop(pid, None)
             self._pending.discard(pid)
+            tasks_to_cancel = [t for t in list(self._tasks) if getattr(t, "_pet_pid", None) == pid and not t.done()]
+        for t in tasks_to_cancel:
+            try:
+                t.cancel()
+            except Exception:
+                pass
         for obj in (store, graph):
+            if obj is None:
+                continue
+            close_fn = getattr(obj, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                    continue
+                except Exception:
+                    pass
             conn = getattr(obj, "_conn", None)
             if conn is not None:
                 try:

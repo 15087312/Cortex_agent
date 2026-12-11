@@ -106,7 +106,7 @@ def is_delegation_available(self) -> bool:
 **覆盖率：** 57% → 60%（miss -335 行）。剩余低覆盖集中在需要真实环境/重型 mock 的模块：
 api_stream（35%）、model_runner（45%）、image_analyzer（23%→含本地视觉）、speech_recognizer/hardware_input/
 mouse_keyboard/perception_tools/cdp_scanner（外部硬件依赖）。高危需确认项见
-`docs/BUGS_REQUIRING_CONFIRMATION.md`（本轮无新增高危行为变更，发现的均为普通 bug 已直接修复）。
+`docs/bugfixes/pending.md`（本轮无新增高危行为变更，发现的均为普通 bug 已直接修复）。
 
 ### 27.21 后端测试补全（续）：覆盖率 60% → 61%
 
@@ -258,7 +258,7 @@ _run_task/_think_loop）、`api_stream` 完整 WS 流、`output_system` 深路�
 **根因调查：**
 
 已验证的正确路径（不丢数据）：
-- `set_system_override` / `set_persona` / `set_model_params` 等 setter 均采用 read-modify-write 模式（`_load_personas_yaml` 读全量 → 修改 → `_save_personas_yaml` 写回），**不会丢其他键**。
+- 历史记录（§136 后已更新）：`set_system_override` / `set_persona` 已删除，人设与覆盖统一走原子 `set_persona_and_override`（一次 `_modify_personas_yaml`：读全量 → 修改 → 原子写回），**不会丢其他键**；其余 `set_*`（`set_model_params` 等）仍沿用 read-modify-write 且已由 §96 跨进程锁保护。
 - 后端 live server 实测：`PUT /config/persona/orchestrator` 写入 → `~/.cortex/personas.yaml` 落盘 → `GET /management/orchestration` 读回 → `POST /management/orchestration/preview` 组装 prompt 均正确使用覆盖。
 - `composer.build_system` 读 `get_system_override(req.role)` → 返回覆盖文本（优先于所有组装逻辑）。
 - 前端 `saveOverride` 正确发送 `{value, system_override}`，`savePersona` 不包含 `system_override` 字段 → 后端 `if body.system_override is not None` 跳过 → 不会误清。
@@ -280,7 +280,7 @@ _run_task/_think_loop）、`api_stream` 完整 WS 流、`output_system` 深路�
 
 **现象：** 两个并发 API 请求（如同时更新 persona 和 tools）修改 personas.yaml，第二个写入覆盖第一个的更改。极端情况下导致 §86 的"重启后数据丢失"。
 
-**根因：** 所有 `set_*` 方法（`set_persona`/`set_system_override`/`set_role_tools`/`set_model_params`/`set_agent_active`/`set_custom_agent` 等）都采用 read-modify-write 模式（`_load_personas_yaml` → 修改 → `_save_personas_yaml`），但**无进程级锁**。多个并发请求同时读取同一版本文件，各自修改不同键后写回——后者覆盖前者。原子 `os.replace` 只防半写，不防 lost-update。
+**根因（历史）：** 当时所有 `set_*` 方法（`set_persona`/`set_system_override` 等，前者现已删）都采用 read-modify-write 模式但无进程级锁；多个并发请求各改不同键后写回，后者覆盖前者。✅ 已修（§96）：全部写路径走 `_modify_personas_yaml`（线程锁 + `faiss_file_lock`），原子 `os.replace` 防半写，锁内读-改-写防 lost-update。
 
 **影响范围：** 14+ 个 `set_*` 方法共用同一个 `_save_personas_yaml`，任何两个并发调用都会丢数据。
 
@@ -304,7 +304,7 @@ _run_task/_think_loop）、`api_stream` 完整 WS 流、`output_system` 深路�
 
 ## 89. delete_custom_agent 四次独立 read-modify-write 级联丢数据（后端）
 
-**现象：** 删除自定义 agent 时，`delete_custom_agent` 先删除 agent，然后**四次独立**调用 `set_persona`/`set_system_override`/`set_role_tools`/`set_model_params` 清理该 agent 的配置。中间任何一次写入被并发请求覆盖，都会留下孤立数据；进程崩溃则部分清理不完整。
+**现象（历史，已修）：** 删除自定义 agent 时曾**四次独立**调用 `set_persona`/`set_system_override`/`set_role_tools`/`set_model_params` 清理配置，中间写入可能被并发覆盖。✅ 现 `delete_custom_agent` 在单次 `_modify_personas_yaml` 内合并清理全部键（§89）。
 
 **根因：** `api/main.py:950-962`：五次独立的 read-modify-write，每次之间其他请求可插入修改。
 

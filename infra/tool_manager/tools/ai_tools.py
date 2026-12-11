@@ -30,8 +30,8 @@ _AI_TOOLS_FILE = _DATA_DIR / "ai_tools.json"
 # 确保持久化目录存在（启动时创建一次）
 _DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-# 内存锁（保护持久化读写）
-_ai_tools_lock = threading.Lock()
+# 内存锁（可重入锁：保护持久化完整读-改-写）
+_ai_tools_lock = threading.RLock()
 
 # 限制 exec 的可用内置函数（白名单模式，只允许安全函数）
 _SAFE_BUILTINS: Dict[str, Any] = {
@@ -72,42 +72,60 @@ def _load_persisted() -> Dict[str, Dict[str, Any]]:
 
 # @link:block FnInfraToolManagerToolsAiToolsSavePersisted_7145f6 = Structure
 def _save_persisted(tools: Dict[str, Dict[str, Any]]) -> None:
-    """保存自创工具记录到磁盘"""
+    """原子保存自创工具记录到磁盘（临时文件 + os.replace）"""
+    import os
+    import tempfile
+
     try:
         with _ai_tools_lock:
-            _AI_TOOLS_FILE.write_text(
-                json.dumps(tools, ensure_ascii=False, indent=2),
-                encoding="utf-8",
+            _AI_TOOLS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(
+                prefix=".ai_tools_", suffix=".tmp", dir=str(_AI_TOOLS_FILE.parent)
             )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(tools, f, ensure_ascii=False, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, _AI_TOOLS_FILE)
+            except Exception:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
     except Exception as e:
         logger.warning(f"[ai_tools] 持久化文件写入失败: {e}")
 
 
 # @link:block FnInfraToolManagerToolsAiToolsAddPersisted_b5dd67 = Structure
 def _add_persisted(name: str, record: Dict[str, Any]) -> None:
-    """添加一条持久化记录"""
-    tools = _load_persisted()
-    tools[name] = record
-    _save_persisted(tools)
+    """添加一条持久化记录（持锁保护完整读-改-写）"""
+    with _ai_tools_lock:
+        tools = _load_persisted()
+        tools[name] = record
+        _save_persisted(tools)
 
 
 # @link:block FnInfraToolManagerToolsAiToolsRemovePersisted_8c884f = Structure
 def _remove_persisted(name: str) -> bool:
-    """删除一条持久化记录"""
-    tools = _load_persisted()
-    if name in tools:
-        del tools[name]
-        _save_persisted(tools)
-        return True
-    return False
+    """删除一条持久化记录（持锁保护完整读-改-写）"""
+    with _ai_tools_lock:
+        tools = _load_persisted()
+        if name in tools:
+            del tools[name]
+            _save_persisted(tools)
+            return True
+        return False
 
 
 # @link:block FnInfraToolManagerToolsAiToolsUpdatePersisted_2eeb58 = Structure
 def _update_persisted(name: str, record: Dict[str, Any]) -> None:
-    """更新一条持久化记录"""
-    tools = _load_persisted()
-    tools[name] = record
-    _save_persisted(tools)
+    """更新一条持久化记录（持锁保护完整读-改-写）"""
+    with _ai_tools_lock:
+        tools = _load_persisted()
+        tools[name] = record
+        _save_persisted(tools)
 
 
 # ── 代码验证 ──────────────────────────────────────────────────────────
@@ -141,19 +159,24 @@ def _validate_tool_code(code: str, expected_func_name: str) -> Optional[str]:
     if not has_func:
         return f"代码中必须包含函数定义: def {expected_func_name}(...)"
 
-    # 检查危险节点
+    # 检查危险节点（优先于顶层语句检查，保证 import 等禁用语法返回准确提示）
     for node in ast.walk(tree):
         # 禁止 import（内置函数已白名单化）
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             return "禁止使用 import/from（工具可使用内置函数和数据操作）"
-        # 禁止 exec/eval/compile
+        # 禁止所有双下划线属性与名称访问（阻断 __class__/__subclasses__/__builtins__ 沙箱逃逸）
+        if isinstance(node, ast.Attribute) and node.attr.startswith("__"):
+            return f"禁止访问双下划线属性: {node.attr}"
+        if isinstance(node, ast.Name) and node.id.startswith("__"):
+            return f"禁止访问双下划线标识符: {node.id}"
+        # 禁止 exec/eval/compile/getattr/setattr/delattr/globals/locals
         if isinstance(node, ast.Call):
             func_name = ""
             if isinstance(node.func, ast.Name):
                 func_name = node.func.id
             elif isinstance(node.func, ast.Attribute):
                 func_name = node.func.attr
-            if func_name in ("exec", "eval", "compile", "__import__"):
+            if func_name in ("exec", "eval", "compile", "__import__", "getattr", "setattr", "delattr", "globals", "locals", "vars"):
                 return f"禁止使用 {func_name}()"
             # 禁止 open()（文件系统操作）
             if func_name == "open":
@@ -164,6 +187,16 @@ def _validate_tool_code(code: str, expected_func_name: str) -> Optional[str]:
                     if isinstance(node.func.value, ast.Name):
                         if node.func.value.id in ("os", "subprocess"):
                             return f"禁止使用 {node.func.value.id}.{func_name}()"
+
+    # 检查顶层语句：只允许函数定义、文档字符串或简单常量赋值，禁止注册时执行任意顶层代码
+    for stmt in tree.body:
+        if isinstance(stmt, ast.FunctionDef):
+            continue
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+            continue
+        if isinstance(stmt, ast.Assign):
+            continue
+        return f"顶层仅允许函数定义与常量赋值，禁止顶层执行语句: {type(stmt).__name__}"
 
     return None  # 验证通过
 
@@ -250,6 +283,11 @@ def restore_ai_tools() -> int:
             logger.warning(f"[ai_tools] 跳过恢复「{name}」: 缺少代码")
             continue
 
+        validation_err = _validate_tool_code(code, name)
+        if validation_err:
+            logger.warning(f"[ai_tools] 拒绝恢复不安全自创工具「{name}」: {validation_err}")
+            continue
+
         result = _create_and_register(name, description, code, params)
         if result["success"]:
             restored += 1
@@ -298,7 +336,7 @@ def restore_ai_tools() -> int:
     risk_level="MEDIUM",
     category="mutation",
     tags=["ai_tool", "learning"],
-    core=True,
+    core=False,
 )
 def create_tool(
     tool_name: str,
@@ -390,7 +428,7 @@ def create_tool(
     risk_level="LOW",
     category="query",
     tags=["ai_tool"],
-    core=True,
+    core=False,
 )
 def list_my_tools() -> str:
     """列出所有 AI 自创工具"""
@@ -430,7 +468,7 @@ def list_my_tools() -> str:
     risk_level="MEDIUM",
     category="mutation",
     tags=["ai_tool"],
-    core=True,
+    core=False,
 )
 def delete_tool(tool_name: str) -> str:
     """删除一个 AI 自创工具"""
@@ -476,7 +514,7 @@ def delete_tool(tool_name: str) -> str:
     risk_level="MEDIUM",
     category="mutation",
     tags=["ai_tool"],
-    core=True,
+    core=False,
 )
 def edit_tool(
     tool_name: str,

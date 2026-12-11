@@ -38,14 +38,15 @@ def _make_png_bytes(size=(8, 6), color=(255, 0, 0)) -> bytes:
     return buf.getvalue()
 
 
-# ── _screencapture_image：截图命令包装 ───────────────────────────────────
+# ── _screencapture_image：优先 -t jpg + 回退 -t png ──────────────────────────
 
 def test_screencapture_success_returns_rgb(monkeypatch):
-    """截图命令成功 → 返回 PIL RGB Image"""
+    """默认优先 -t jpg 成功 → 返回 PIL RGB Image"""
     png = _make_png_bytes()
+    cmds = []
 
     def fake_run(cmd, **kw):
-        # cmd = ["screencapture", "-x", "-C", "-t", "png", tmp_path]
+        cmds.append(cmd)
         with open(cmd[-1], "wb") as f:
             f.write(png)
         return SimpleNamespace(returncode=0)
@@ -55,10 +56,33 @@ def test_screencapture_success_returns_rgb(monkeypatch):
     assert img is not None
     assert img.mode == "RGB"
     assert img.size == (8, 6)
+    assert cmds[0][3:5] == ["-t", "jpg"]
+    assert len(cmds) == 1
+
+
+def test_screencapture_jpg_fail_falls_back_to_png(monkeypatch):
+    """-t jpg 失败时自动回退 -t png 并成功返回"""
+    png = _make_png_bytes((12, 8))
+    seen_fmts = []
+
+    def fake_run(cmd, **kw):
+        fmt = cmd[4]
+        seen_fmts.append(fmt)
+        if fmt == "jpg":
+            return SimpleNamespace(returncode=1)
+        with open(cmd[-1], "wb") as f:
+            f.write(png)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    img = _screencapture_image()
+    assert img is not None and img.size == (12, 8)
+    assert seen_fmts == ["jpg", "png"]
+    assert sd_mod._LAST_CAPTURE_BACKEND == "screencapture_png"
 
 
 def test_screencapture_nonzero_returns_none(monkeypatch):
-    """截图命令非零退出码 → None"""
+    """jpg/png 均非零退出码 → None"""
     def fake_run(cmd, **kw):
         return SimpleNamespace(returncode=1)
 
@@ -67,7 +91,7 @@ def test_screencapture_nonzero_returns_none(monkeypatch):
 
 
 def test_screencapture_missing_file_returns_none(monkeypatch):
-    """命令成功但文件不存在 → None"""
+    """命令成功但产物不存在 → None"""
     def fake_run(cmd, **kw):
         return SimpleNamespace(returncode=0)
 
@@ -100,6 +124,86 @@ def test_screencapture_cleans_temp_file(monkeypatch):
     monkeypatch.setattr(os, "unlink", lambda p: (unlinked.append(p), real_unlink(p))[1])
     _screencapture_image()
     assert len(unlinked) == 1
+
+
+def test_stale_while_revalidate_nonblocking_and_updates_in_bg(monkeypatch):
+    """热缓存过期后触发后台异步刷新：调用方 <100ms 立即返回缓存帧，后台完成后自动换新帧。"""
+    from PIL import Image
+    d = ScreenCaptureDaemon("/tmp/t.sock")
+    img1 = Image.new("RGB", (32, 18), color=(200, 10, 10))
+    img2 = Image.new("RGB", (32, 18), color=(10, 200, 10))
+    d._cached_img = img1
+    d._cached_ts = time.time() - CACHE_TTL_SECONDS - 1.0  # 已过 TTL 但仍在 MAX_STALE_SECONDS 内
+
+    done = threading.Event()
+
+    def slow_capture():
+        time.sleep(0.25)
+        done.set()
+        return img2
+
+    monkeypatch.setattr(sd_mod, "_screencapture_image", slow_capture)
+
+    t0 = time.perf_counter()
+    r1 = d.handle_request({"id": 1, "method": "frame", "params": {"max_width": 32}})
+    dt = time.perf_counter() - t0
+    assert "result" in r1
+    assert dt < 0.15, f"stale-while-revalidate 不应阻塞等待后台截图: {dt:.3f}s"
+
+    # 等待后台刷新完成，再次取帧应自动拿到新图 img2
+    assert done.wait(timeout=2.0)
+    time.sleep(0.05)
+    r2 = d.handle_request({"id": 2, "method": "frame", "params": {"max_width": 32}})
+    assert r2["result"]["png"] != r1["result"]["png"]
+    assert d._cached_img is img2
+
+
+def test_force_fresh_blocks_until_new_frame(monkeypatch):
+    """显式传 fresh=True 时同步等待新帧而非返回旧帧。"""
+    from PIL import Image
+    d = ScreenCaptureDaemon("/tmp/t.sock")
+    img1 = Image.new("RGB", (16, 16), color=(1, 1, 1))
+    img2 = Image.new("RGB", (16, 16), color=(250, 250, 250))
+    d._cached_img = img1
+    d._cached_ts = time.time() - CACHE_TTL_SECONDS - 1.0
+    monkeypatch.setattr(sd_mod, "_screencapture_image", lambda: img2)
+
+    r = d.handle_request({"id": 1, "method": "frame", "params": {"max_width": 16, "fresh": True}})
+    assert "result" in r
+    assert d._cached_img is img2
+
+
+def test_encoded_png_cache_avoids_redundant_resize_and_encode(monkeypatch):
+    """同一缓存帧下多个消费者请求同尺寸：只缩放/PNG 编码一次，后续直接命中编码缓存。"""
+    from PIL import Image
+    d = ScreenCaptureDaemon("/tmp/t.sock")
+    src = Image.new("RGB", (64, 36), color=(10, 20, 30))
+    encode_calls = []
+    real_encode = sd_mod._to_png_b64
+
+    def _counting_encode(img):
+        encode_calls.append(img.size)
+        return real_encode(img)
+
+    monkeypatch.setattr(sd_mod, "_screencapture_image", lambda: src)
+    monkeypatch.setattr(sd_mod, "_to_png_b64", _counting_encode)
+
+    r1 = d.handle_request({"id": 1, "method": "frame", "params": {"max_width": 32}})
+    r2 = d.handle_request({"id": 2, "method": "frame", "params": {"max_width": 32}})
+    assert r1["result"]["png"] == r2["result"]["png"]
+    assert r1["result"]["width"] == 32
+    assert len(encode_calls) == 1
+
+
+def test_ping_exposes_version_and_shutdown_sets_event():
+    d = ScreenCaptureDaemon("/tmp/t.sock")
+    p = d.handle_request({"id": 1, "method": "ping"})
+    assert p["result"]["ok"] is True
+    assert p["result"]["version"] == sd_mod.DAEMON_VERSION
+    assert not d._shutdown.is_set()
+    s = d.handle_request({"id": 2, "method": "shutdown"})
+    assert s["result"]["ok"] is True
+    assert d._shutdown.is_set()
 
 
 # ── _crop_resize / _to_png_b64：纯函数 ────────────────────────────────────

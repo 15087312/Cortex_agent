@@ -103,6 +103,20 @@ describe('WsClient', () => {
     expect(cb).toHaveBeenCalledTimes(1)
   })
 
+  it('require_ack 帧自动回执（真实送达确认）', async () => {
+    const p = client.connect('s1')
+    FakeWebSocket.instances[0]._open()
+    await p
+    FakeWebSocket.instances[0]._msg({
+      type: 'proactive', event: 'proactive_handshake',
+      require_ack: true, ack_id: 'ack_123', session_id: 's1',
+    })
+    const sent = JSON.parse(FakeWebSocket.instances[0].sent.at(-1))
+    expect(sent.type).toBe('ack')
+    expect(sent.ack_id).toBe('ack_123')
+    expect(sent.session_id).toBe('s1')
+  })
+
   it('非法 JSON 静默忽略', async () => {
     const p = client.connect('s1')
     FakeWebSocket.instances[0]._open()

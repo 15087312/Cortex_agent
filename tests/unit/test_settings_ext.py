@@ -62,10 +62,6 @@ class TestBasicProperties:
     def test_is_delegation_available(self, tmp_path, monkeypatch):
         assert _new_settings(tmp_path, monkeypatch).is_delegation_available is True
 
-    def test_sqlite_url(self, tmp_path, monkeypatch):
-        s = _new_settings(tmp_path, monkeypatch)
-        assert s.sqlite_url == f"sqlite:///{s.SQLITE_PATH}"
-
     def test_modifiable_fields(self, tmp_path, monkeypatch):
         s = _new_settings(tmp_path, monkeypatch)
         assert "LOG_LEVEL" in s._MODIFIABLE_FIELDS
@@ -166,20 +162,25 @@ class TestPersonasYaml:
         assert s._compose_persona("人格", "", []) == "人格"
 
     def test_set_persona_writes_and_returns(self, tmp_path, monkeypatch):
+        """旧 set_persona 已删；原子版承担同一 strip/往返语义"""
         s = _new_settings(tmp_path, monkeypatch)
-        assert s.set_persona("user", " 你好 ") == "你好"
+        out = s.set_persona_and_override("user", " 你好 ")
+        assert out["persona"] == "你好"
         assert s.get_persona("user") == "你好"
 
     def test_set_persona_clears(self, tmp_path, monkeypatch):
         s = _new_settings(tmp_path, monkeypatch)
-        s.set_persona("user", "你好")
-        assert s.set_persona("user", "") == ""
+        s.set_persona_and_override("user", "你好")
+        assert s.set_persona_and_override("user", "")["persona"] == ""
+        assert s.get_persona("user") == ""
 
     def test_system_override_roundtrip(self, tmp_path, monkeypatch):
         s = _new_settings(tmp_path, monkeypatch)
-        assert s.set_system_override("user", "override") == "override"
+        out = s.set_persona_and_override("user", "", "override")
+        assert out["system_override"] == "override"
         assert s.get_system_override("user") == "override"
-        s.set_system_override("user", "")
+        # 显式空串清除；不传（None）则保留
+        assert s.set_persona_and_override("user", "", "")["system_override"] == ""
         assert s.get_system_override("user") == ""
 
     def test_role_tools_roundtrip(self, tmp_path, monkeypatch):
@@ -270,30 +271,13 @@ class TestPersonasYaml:
         s.set_agent_active("x", False)
         assert s.get_agent_active("x") is False
 
-    def test_deactivate_same_tier(self, tmp_path, monkeypatch):
-        s = _new_settings(tmp_path, monkeypatch)
-        s.set_custom_agent("ca_same", {"tier": "总指挥"})
-        s.set_custom_agent("ca_other", {"tier": "其他"})
-        builtin = {
-            "keep": {"tier": "总指挥"},
-            "disable_me": {"tier": "总指挥"},
-            "other": {"tier": "专家"},
-        }
-        s.deactivate_same_tier("keep", "总指挥", builtin)
-        assert s.get_agent_active("keep") is True
-        assert s.get_agent_active("disable_me") is False
-        assert s.get_agent_active("other") is True
-        assert s.get_agent_active("ca_same") is False
-        assert s.get_agent_active("ca_other") is True
-
     def test_persona_presets_crud(self, tmp_path, monkeypatch):
         s = _new_settings(tmp_path, monkeypatch)
         assert s.get_persona_presets() == []
         s.save_persona_preset("p1", "预设1", {"user": "你好"})
         presets = s.get_persona_presets()
         assert presets == [{"id": "p1", "name": "预设1", "personas": {"user": "你好"}}]
-        assert s.get_persona_preset("p1")["name"] == "预设1"
-        assert s.get_persona_preset("missing") is None
+        # 单条 getter 已删；列表已返回完整预设对象，apply 在锁内自行查找
         assert s.delete_persona_preset("p1") is True
         assert s.delete_persona_preset("p1") is False
 
@@ -328,7 +312,7 @@ class TestPersonasYaml:
     def test_save_personas_yaml_atomic(self, tmp_path, monkeypatch):
         import yaml as _yaml
         s = _new_settings(tmp_path, monkeypatch)
-        s.set_persona("user", "你好")
+        s.set_persona_and_override("user", "你好")
         _dest = s._personas_yaml_path
         saved = _yaml.safe_load(_dest.read_text(encoding="utf-8"))
         assert saved["personas"]["user"] == "你好"
@@ -339,7 +323,7 @@ class TestPersonasYaml:
         s = _new_settings(tmp_path, monkeypatch)
         monkeypatch.setattr("os.replace", lambda *a, **k: (_ for _ in ()).throw(OSError("boom")))
         with pytest.raises(OSError, match="boom"):
-            s.set_persona("user", "你好")
+            s.set_persona_and_override("user", "你好")
 
 
 # ---------------------------------------------------------------------------

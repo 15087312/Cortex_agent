@@ -11,7 +11,6 @@ def _utcnow():
     return datetime.now(timezone.utc).replace(tzinfo=None)
 from typing import List, Optional, Dict, Any
 from sqlalchemy import desc, and_, or_
-import threading
 
 from modules.database.connection import get_db_manager
 from modules.database.chat_models import (
@@ -20,18 +19,6 @@ from modules.database.chat_models import (
 from utils.logger import setup_logger
 
 logger = setup_logger("session_repo")
-
-
-# 本次进程启动后是否保存过用户消息（主动搭话前提判定用，进程级标志）
-_boot_spoken_lock = threading.Lock()
-_boot_has_spoken = False
-
-
-# @link:block FnModulesDatabaseSessionRepoGetBootHasSpoken_358f8c = Structure
-def get_boot_has_spoken() -> bool:
-    """本次进程启动后是否真正发过消息（进程级标志，重启自动归零）。"""
-    with _boot_spoken_lock:
-        return _boot_has_spoken
 
 
 class SessionRepository:
@@ -49,7 +36,6 @@ class SessionRepository:
     @staticmethod
     def _message_dict(r: ChatMessage) -> Dict[str, Any]:
         """消息行 → 前端/上下文通用字典（统一分页与增量读取的字段口径）"""
-        import json as _json
         return {
             "id": r.id,
             "role": r.role,
@@ -57,34 +43,10 @@ class SessionRepository:
             "created_at": r.created_at.isoformat() if r.created_at else "",
             "round_num": r.round_num,
             "tier": r.tier,
-            "metadata": _json.loads(r.metadata_json or "{}") if r.metadata_json else {},
+            "metadata": SessionRepository._parse_metadata(r.metadata_json),
         }
 
     # ── 记忆提炼计数（按 owner_id 累计消息数，达阈值才总结） ──
-
-# @link:block FnModulesDatabaseSessionRepoGetMessagesAfterId_533fa1 = Structure
-    def get_messages_after_id(self, session_id: str, after_id: str,
-                              limit: int = 0) -> List[Dict[str, Any]]:
-        """读取某会话中 id 严格晚于 after_id 的消息（正序），用于按水位线取新增消息。
-
-        created_at 为 naive UTC、同微秒可能多行，故用 (created_at, id) 二级键比较。
-        """
-        with self._session() as s:
-            q = s.query(ChatMessage).filter_by(session_id=session_id)
-            if after_id:
-                anchor = s.query(ChatMessage).filter_by(id=after_id).first()
-                if anchor:
-                    q = q.filter(or_(
-                        ChatMessage.created_at > anchor.created_at,
-                        and_(
-                            ChatMessage.created_at == anchor.created_at,
-                            ChatMessage.id > anchor.id,
-                        ),
-                    ))
-            rows = q.order_by(ChatMessage.created_at, ChatMessage.id).all()
-            if limit > 0:
-                rows = rows[-limit:]
-            return [self._message_dict(r) for r in rows]
 
 # @link:block FnModulesDatabaseSessionRepoGetMemMessagesForOwner_c0254b = Structure
     def get_mem_messages_for_owner(self, owner_id: str, after_message_id: str = "",
@@ -303,10 +265,6 @@ class SessionRepository:
     def save_message(self, session_id: str, role: str, content: str,
                      round_num: int = 0, tier: str = "", metadata: dict = None) -> str:
         """保存单条消息，返回消息 ID"""
-        global _boot_has_spoken
-        if role == "user":
-            with _boot_spoken_lock:
-                _boot_has_spoken = True
         if not content or not content.strip():
             return ""
         import json as _json
@@ -497,6 +455,7 @@ class SessionRepository:
             return []
         with self._session() as s:
             q = s.query(ChatMessage).filter_by(session_id=session_id)
+            anchor_dt = None
             if after_created_at:
                 anchor_dt = after_created_at
                 if isinstance(anchor_dt, str):
@@ -504,17 +463,17 @@ class SessionRepository:
                         anchor_dt = datetime.fromisoformat(anchor_dt)
                     except (TypeError, ValueError):
                         anchor_dt = None
-                if anchor_dt is not None:
-                    cond = ChatMessage.created_at > anchor_dt
-                    if after_id:
-                        cond = or_(
-                            cond,
-                            and_(
-                                ChatMessage.created_at == anchor_dt,
-                                ChatMessage.id > after_id,
-                            ),
-                        )
-                    q = q.filter(cond)
+            if anchor_dt is not None:
+                cond = ChatMessage.created_at > anchor_dt
+                if after_id:
+                    cond = or_(
+                        cond,
+                        and_(
+                            ChatMessage.created_at == anchor_dt,
+                            ChatMessage.id > after_id,
+                        ),
+                    )
+                q = q.filter(cond)
             elif after_id:
                 anchor = s.query(ChatMessage).filter_by(
                     session_id=session_id, id=after_id
@@ -601,22 +560,8 @@ class SessionRepository:
                 row.updated_at = _utcnow()
                 return True
         except Exception as e:
-            logger.debug(f"[SessionRepo] 保存上下文摘要失败 (非致命): {e}")
+            logger.warning(f"[SessionRepo] 保存上下文摘要失败 session={session_id}: {e}", exc_info=True)
             return False
-
-# @link:block FnModulesDatabaseSessionRepoClearContextSummary_6db1ab = Structure
-    def clear_context_summary(self, session_id: str) -> int:
-        """清除会话滚动摘要（消息被编辑/删除/清空时失效）。"""
-        if not session_id:
-            return 0
-        try:
-            with self._session() as s:
-                return s.query(SessionContextSummary).filter_by(
-                    session_id=session_id
-                ).delete(synchronize_session=False)
-        except Exception as e:
-            logger.debug(f"[SessionRepo] 清除上下文摘要失败 (非致命): {e}")
-            return 0
 
 # @link:block FnModulesDatabaseSessionRepoClearContextSummaryInSession_3a48cc = Structure
     def _clear_context_summary_in_session(self, s, session_id: str) -> None:
@@ -626,26 +571,18 @@ class SessionRepository:
                 session_id=session_id
             ).delete(synchronize_session=False)
         except Exception as e:
-            logger.debug(f"[SessionRepo] 清除上下文摘要失败 (非致命): {e}")
+            # 摘要没删掉会随下次 prompt 注入旧内容；删除/更新消息却仍报成功
+            logger.warning(f"[SessionRepo] 清除上下文摘要失败 session={session_id}，旧摘要可能残留: {e}", exc_info=True)
 
 # @link:block FnModulesDatabaseSessionRepoGetRecentMessages_1f9e48 = Structure
     def get_recent_messages(self, session_id: str, limit: int = 20) -> List[Dict[str, Any]]:
         """获取最近 N 条消息（用于重连时恢复上下文）"""
-        import json as _json
         with self._session() as s:
             rows = s.query(ChatMessage).filter_by(
                 session_id=session_id
-            ).order_by(desc(ChatMessage.created_at)).limit(limit).all()
+            ).order_by(desc(ChatMessage.created_at), desc(ChatMessage.id)).limit(limit).all()
             rows.reverse()  # 正序
-            return [{
-                "id": r.id,
-                "role": r.role,
-                "content": r.content,
-                "created_at": r.created_at.isoformat() if r.created_at else "",
-                "round_num": r.round_num,
-                "tier": r.tier,
-                "metadata": _json.loads(r.metadata_json or "{}") if r.metadata_json else {},
-            } for r in rows]
+            return [self._message_dict(r) for r in rows]
 
 # @link:block FnModulesDatabaseSessionRepoGetSessionSummary_b170cb = Structure
     def get_session_summary(self, session_id: str) -> Optional[Dict[str, Any]]:
@@ -725,13 +662,14 @@ class SessionRepository:
                     content=msg.content,
                     round_num=msg.round_num,
                     tier=msg.tier,
+                    metadata_json=msg.metadata_json,
                 ))
             # 目标会话的旧摘要不适用于新复制的历史
             self._clear_context_summary_in_session(s, target_id)
-            # 更新目标会话的消息计数
+            # 更新目标会话的消息计数（累加而非覆盖，避免目标已有消息时计数失真）
             target_session = s.query(ChatSession).filter_by(session_id=target_id).first()
             if target_session:
-                target_session.message_count = len(source_msgs)
+                target_session.message_count = int(target_session.message_count or 0) + len(source_msgs)
             logger.info(f"[SessionRepo] 复制 {len(source_msgs)} 条消息: {source_id[:12]} → {target_id[:12]}")
             return len(source_msgs)
 

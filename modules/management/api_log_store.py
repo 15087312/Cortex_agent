@@ -78,11 +78,11 @@ class ApiLogStore:
             if self._conn:
                 try:
                     self.flush()
-                except Exception as _swallowed_err:
-                    logger.debug(f"[stop] ignored Exception: {_swallowed_err}")
+                except Exception as e:
+                    logger.warning(f"[ApiLog] 停止时最终 flush 失败，日志可能丢失: {e}")
                 self._conn.close()
-        except Exception as _swallowed_err:
-            logger.debug(f"[stop] ignored Exception: {_swallowed_err}")
+        except Exception as e:
+            logger.warning(f"[ApiLog] 关闭连接失败: {e}")
         self._conn = None  # type: ignore[assignment]
 
 # @link:block FnModulesManagementApiLogStoreGetInstance_c19da0 = Structure
@@ -130,8 +130,9 @@ class ApiLogStore:
             time.sleep(_FLUSH_INTERVAL)
             try:
                 self.flush()
-            except Exception as _swallowed_err:
-                logger.debug(f"[_flush_loop] ignored Exception: {_swallowed_err}")
+            except Exception as e:
+                # flush 循环死了之后不再有日志入库，但 store 仍报可用
+                logger.warning(f"[ApiLog] flush 循环异常，日志可能中断: {e}", exc_info=True)
 
 # @link:block FnModulesManagementApiLogStoreFlush_522a43 = Structure
     def flush(self) -> None:
@@ -142,7 +143,7 @@ class ApiLogStore:
 
 # @link:block FnModulesManagementApiLogStoreFlushLocked_4b36c4 = Structure
     def _flush_locked(self) -> None:
-        if not self._queue:
+        if not self._queue or self._conn is None:
             return
         batch = self._queue
         self._queue = []
@@ -154,8 +155,9 @@ class ApiLogStore:
             self._conn.commit()
         except Exception as e:
             logger.warning(f"[ApiLog] 写入失败: {e}")
-            # 失败回填，避免丢日志
-            self._queue = batch + self._queue
+            # 失败回填但限制上限，防止持久化故障时内存无限增长
+            merged = batch + self._queue
+            self._queue = merged[-5000:]
 
     # ── 查询 ──
 

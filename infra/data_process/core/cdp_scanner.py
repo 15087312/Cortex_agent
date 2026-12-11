@@ -33,8 +33,8 @@ class CDPScanner:
         for port in range(9222, 9240):
             try:
                 req = Request(f"http://127.0.0.1:{port}/json", headers={"Accept": "application/json"})
-                resp = urlopen(req, timeout=1)
-                data = json.loads(resp.read())
+                with urlopen(req, timeout=1) as resp:
+                    data = json.loads(resp.read())
                 if data:
                     results.append({
                         "port": port,
@@ -58,8 +58,8 @@ class CDPScanner:
         try:
             # 获取页面列表
             req = Request(f"http://127.0.0.1:{port}/json", headers={"Accept": "application/json"})
-            resp = urlopen(req, timeout=3)
-            pages = json.loads(resp.read())
+            with urlopen(req, timeout=3) as resp:
+                pages = json.loads(resp.read())
 
             if not pages:
                 return []
@@ -96,12 +96,13 @@ class CDPScanner:
         try:
             # 使用 Runtime.evaluate 获取基本信息
             url = f"http://127.0.0.1:{port}/json/activate/{page_id}"
-            urlopen(url, timeout=2)
+            with urlopen(url, timeout=2):
+                pass
 
             # 获取页面信息
             req = Request(f"http://127.0.0.1:{port}/json")
-            resp = urlopen(req, timeout=2)
-            pages = json.loads(resp.read())
+            with urlopen(req, timeout=2) as resp:
+                pages = json.loads(resp.read())
 
             for p in pages:
                 if p.get("id") == page_id:
@@ -129,26 +130,34 @@ class CDPScanner:
             return []
 
         elements = []
+        ws = None
         try:
             ws = websocket.create_connection(ws_url, timeout=5)
-            msg_id = 1
 
-            # 启用 DOM
-            ws.send(json.dumps({"id": msg_id, "method": "DOM.enable"}))
-            ws.recv()
-            msg_id += 1
+            def _send_and_wait(mid: int, payload: Dict[str, Any]) -> Dict[str, Any]:
+                ws.send(json.dumps(payload))
+                for _ in range(50):
+                    msg = json.loads(ws.recv())
+                    if msg.get("id") == mid:
+                        return msg
+                return {}
+
+            # 启用 DOM（跳过异步推送事件，等待匹配 id 的响应）
+            _send_and_wait(1, {"id": 1, "method": "DOM.enable"})
 
             # 获取文档根节点
-            ws.send(json.dumps({"id": msg_id, "method": "DOM.getDocument", "params": {"depth": max_depth}}))
-            result = json.loads(ws.recv())
-            msg_id += 1
+            result = _send_and_wait(2, {"id": 2, "method": "DOM.getDocument", "params": {"depth": max_depth}})
 
             root = result.get("result", {}).get("root", {})
             elements = self._parse_dom_node(root, depth=0, max_depth=max_depth)
-
-            ws.close()
         except Exception as e:
             logger.error(f"CDP WebSocket 扫描失败: {e}")
+        finally:
+            if ws is not None:
+                try:
+                    ws.close()
+                except Exception:
+                    pass
 
         return elements
 
@@ -227,10 +236,10 @@ class CDPScanner:
 
         results = []
         for port_info in ports:
-            elements = self.scan(port_info["port"], max_depth=max_depth)
             for page in port_info.get("pages", []):
                 if app_name and app_name.lower() not in page.get("title", "").lower():
                     continue
+                elements = self.scan(port_info["port"], page_id=page.get("id"), max_depth=max_depth)
                 results.append({
                     "port": port_info["port"],
                     "page": page,

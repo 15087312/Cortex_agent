@@ -93,7 +93,7 @@ class CausalEdge:
     # 边的每日置信度增强状态。event_reducer 的防膨胀逻辑早就在读写这两个
     # 字段，但 CausalEdge 从未声明它们：读已有边时直接 AttributeError，
     # 被外层 except 吞成“因果图保存失败”，置信度增强实际从未生效。
-    confidence_daily_count: int = 0
+    confidence_daily_count: float = 0.0
     confidence_last_reset: str = ""
 
 # @link:block FnModulesMemoryCausalGraphToDict_d73a20 = Structure
@@ -241,8 +241,9 @@ class CausalGraph:
             self._metrics["node_count"] = row[0] if row else 0
             row = conn.execute("SELECT COUNT(*) FROM edges").fetchone()
             self._metrics["edge_count"] = row[0] if row else 0
-        except Exception as _swallowed_err:
-            logger.debug(f"[_update_metrics] ignored Exception: {_swallowed_err}")
+        except Exception as e:
+            # 指标重算失败会让 get_metrics() 返回陈旧值，属静默失真，按 §130-5 至少告警
+            logger.warning(f"[因果图] 指标重算失败: {e}")
 
 # @link:block FnModulesMemoryCausalGraphGetMetrics_d19cc2 = Structure
     def get_metrics(self) -> Dict[str, Any]:
@@ -256,6 +257,9 @@ class CausalGraph:
             - causal_graph_avg_query_time_seconds: 平均查询时间
             - causal_graph_last_query_time_seconds: 最后一次查询时间
         """
+        # 生产写路径只维护 query_count/edge_count，node_count/edge_count 只有本方法
+        # 会按表重算；不调它则管理 API 看到的总数恒为初始值 0（实测 bug）。
+        self._update_metrics()
         return {
             "causal_graph_nodes_total": self._metrics["node_count"],
             "causal_graph_edges_total": self._metrics["edge_count"],
@@ -382,18 +386,18 @@ class CausalGraph:
                 node.id = f"cn_{uuid.uuid4().hex[:12]}"
             conn = self._get_conn()
             conn.execute(
-            """INSERT OR REPLACE INTO nodes
-               (id, label, node_type, description, keywords, importance, confidence, event_count,
-                confidence_daily_count, confidence_last_reset, updated_at, version)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (node.id, node.label, node.node_type, node.description,
-             json.dumps(node.keywords, ensure_ascii=False),
-             node.importance, node.confidence, node.event_count,
-             node.confidence_daily_count, node.confidence_last_reset,
-             node.updated_at, node.version),
-        )
-        conn.commit()
-        return node.id
+                """INSERT OR REPLACE INTO nodes
+                   (id, label, node_type, description, keywords, importance, confidence, event_count,
+                    confidence_daily_count, confidence_last_reset, updated_at, version)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (node.id, node.label, node.node_type, node.description,
+                 json.dumps(node.keywords, ensure_ascii=False),
+                 node.importance, node.confidence, node.event_count,
+                 node.confidence_daily_count, node.confidence_last_reset,
+                 node.updated_at, node.version),
+            )
+            conn.commit()
+            return node.id
 
 # @link:block FnModulesMemoryCausalGraphGetNode_b948ba = Structure
     def get_node(self, node_id: str) -> Optional[CausalNode]:
@@ -404,11 +408,12 @@ class CausalGraph:
 
 # @link:block FnModulesMemoryCausalGraphDeleteNode_f51b3d = Structure
     def delete_node(self, node_id: str) -> bool:
-        conn = self._get_conn()
-        conn.execute("DELETE FROM edges WHERE from_id=? OR to_id=?", (node_id, node_id))
-        cur = conn.execute("DELETE FROM nodes WHERE id=?", (node_id,))
-        conn.commit()
-        return cur.rowcount > 0
+        with self._write_lock:
+            conn = self._get_conn()
+            conn.execute("DELETE FROM edges WHERE from_id=? OR to_id=?", (node_id, node_id))
+            cur = conn.execute("DELETE FROM nodes WHERE id=?", (node_id,))
+            conn.commit()
+            return cur.rowcount > 0
 
 # @link:block FnModulesMemoryCausalGraphFindNodesByLabel_f8723f = Structure
     def find_nodes_by_label(self, label: str) -> List[CausalNode]:
@@ -486,16 +491,16 @@ class CausalGraph:
 
             conn = self._get_conn()
             conn.execute(
-            """INSERT OR REPLACE INTO edges
-               (id, from_id, to_id, relation, edge_type, confidence, label, created_at,
-                version, confidence_daily_count, confidence_last_reset)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (edge.id, edge.from_id, edge.to_id, edge.relation,
-             edge.edge_type, edge.confidence, edge.label, edge.created_at,
-             edge.version, edge.confidence_daily_count, edge.confidence_last_reset),
-        )
-        conn.commit()
-        return edge.id
+                """INSERT OR REPLACE INTO edges
+                   (id, from_id, to_id, relation, edge_type, confidence, label, created_at,
+                    version, confidence_daily_count, confidence_last_reset)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (edge.id, edge.from_id, edge.to_id, edge.relation,
+                 edge.edge_type, edge.confidence, edge.label, edge.created_at,
+                 edge.version, edge.confidence_daily_count, edge.confidence_last_reset),
+            )
+            conn.commit()
+            return edge.id
 
 # @link:block FnModulesMemoryCausalGraphGetEdge_ad97a8 = Structure
     def get_edge(self, edge_id: str) -> Optional[CausalEdge]:
@@ -506,9 +511,11 @@ class CausalGraph:
 
 # @link:block FnModulesMemoryCausalGraphDeleteEdge_00ff9f = Structure
     def delete_edge(self, edge_id: str) -> bool:
-        cur = self._get_conn().execute("DELETE FROM edges WHERE id=?", (edge_id,))
-        self._get_conn().commit()
-        return cur.rowcount > 0
+        with self._write_lock:
+            conn = self._get_conn()
+            cur = conn.execute("DELETE FROM edges WHERE id=?", (edge_id,))
+            conn.commit()
+            return cur.rowcount > 0
 
     # ── 邻域扩散 ──
 
@@ -837,33 +844,29 @@ class CausalGraph:
             CausalEdge 列表
         """
         conn = self._get_conn()
-        
-        # 构建时间窗口条件
-        time_cond = ""
-        time_params = []
+        clauses: List[str] = []
+        params: List[Any] = []
+
+        if node_ids:
+            placeholders = ",".join("?" for _ in node_ids)
+            clauses.append(f"(from_id IN ({placeholders}) OR to_id IN ({placeholders}))")
+            params.extend(node_ids)
+            params.extend(node_ids)
+
         if time_window:
             import re
-            match = re.match(r'(\d+)(d|h|m)', time_window)
+            from datetime import datetime, timedelta, timezone
+            match = re.match(r'^(\d+)(d|h|m)$', str(time_window).strip())
             if match:
                 val, unit = int(match.group(1)), match.group(2)
                 seconds = val * (3600 * 24 if unit == 'd' else (3600 if unit == 'h' else 60))
-                time_cond = " AND created_at >= datetime('now', ?)"
-                time_params = [f"-{seconds} seconds"]
-        
-        # 构建节点过滤条件
-        node_cond = ""
-        node_params = []
-        if node_ids:
-            node_cond = " WHERE from_id IN ({}) OR to_id IN ({})".format(
-                ",".join("?" for _ in node_ids),
-                ",".join("?" for _ in node_ids)
-            )
-            node_params = node_ids + node_ids
-        
-        # 单次查询获取所有边（O(1) 索引查询）
-        query = f"SELECT * FROM edges{node_cond}{time_cond} ORDER BY created_at DESC"
-        params = node_params + time_params
-        
+                # 与 save_edge 的 ISO-8601 UTC 字符串格式保持一致（避免 'T' vs ' ' 字典序偏差）
+                cutoff_iso = (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat()
+                clauses.append("created_at >= ?")
+                params.append(cutoff_iso)
+
+        where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        query = f"SELECT * FROM edges{where_sql} ORDER BY created_at DESC"
         rows = conn.execute(query, params).fetchall()
         return [CausalEdge.from_dict(dict(r)) for r in rows]
 

@@ -93,7 +93,8 @@ class EventStore:
 
 # @link:block FnModulesMemoryEventStoreInit_8ce5d4 = Structure
     def __init__(self, db_path: str = None, faiss_index_path: str = None, id_map_path: str = None):
-        self._write_lock = threading.Lock()  # 写操作互斥锁
+        # 必须用可重入 RLock：add_embedding -> _load_faiss -> _rebuild_faiss_if_needed -> list_events 会重入
+        self._write_lock = threading.RLock()
         self._pending_embeddings: List[str] = []  # 待向量化的事件 ID
         self._embedding_worker_started = False
         db_path = db_path or cast(str, getattr(settings, "MEMORY_DB_PATH", "data/memory.db"))
@@ -332,15 +333,20 @@ class EventStore:
                 pending = list(self._pending_embeddings)
                 self._pending_embeddings.clear()
                 for eid in pending:
-                    ev = self.get_event(eid)
-                    if ev and ev.embedding is None:
-                        text = f"{ev.fact} {ev.thought} {ev.lesson} {' '.join(ev.keywords)}".strip()
-                        if text:
-                            vec = eng.embed(text)
-                            if vec:
-                                self.add_embedding(eid, vec)
+                    try:
+                        ev = self.get_event(eid)
+                        if ev and ev.embedding is None:
+                            text = f"{ev.fact} {ev.thought} {ev.lesson} {' '.join(ev.keywords)}".strip()
+                            if text:
+                                vec = eng.embed(text)
+                                if vec:
+                                    self.add_embedding(eid, vec)
+                    except Exception as e:
+                        # 整批 clear 后单条失败会让剩余事件永久缺向量；失败的重回队列
+                        self.logger.warning(f"[EventStore] 后台向量化事件 {eid} 失败，稍后重试: {e}", exc_info=True)
+                        self._pending_embeddings.append(eid)
             except Exception as e:
-                self.logger.debug(f"[EventStore] 后台向量化失败: {e}")
+                self.logger.warning(f"[EventStore] 后台向量化失败: {e}", exc_info=True)
             finally:
                 self._embedding_worker_started = False
 
@@ -350,27 +356,29 @@ class EventStore:
 # @link:block FnModulesMemoryEventStoreTouchEvent_cfdc3c = Structure
     def touch_event(self, event_id: str) -> bool:
         """标记事件被成功召回——更新 last_accessed 和递增 access_count"""
-        conn = self._get_conn()
-        now = datetime.now(timezone.utc).isoformat()
-        cur = conn.execute(
-            "UPDATE events SET last_accessed = ?, access_count = access_count + 1 WHERE id = ?",
-            (now, event_id),
-        )
-        conn.commit()
-        if cur.rowcount:
-            self.logger.debug(f"[EventStore] touch {event_id} at {now}")
-        return cur.rowcount > 0
+        with self._write_lock:
+            conn = self._get_conn()
+            now = datetime.now(timezone.utc).isoformat()
+            cur = conn.execute(
+                "UPDATE events SET last_accessed = ?, access_count = access_count + 1 WHERE id = ?",
+                (now, event_id),
+            )
+            conn.commit()
+            if cur.rowcount:
+                self.logger.debug(f"[EventStore] touch {event_id} at {now}")
+            return cur.rowcount > 0
 
 # @link:block FnModulesMemoryEventStoreIncrementMention_233487 = Structure
     def increment_mention(self, event_id: str) -> bool:
         """递增话题提及次数（EventReducer 合并时调用）"""
-        conn = self._get_conn()
-        cur = conn.execute(
-            "UPDATE events SET mention_count = mention_count + 1 WHERE id = ?",
-            (event_id,),
-        )
-        conn.commit()
-        return cur.rowcount > 0
+        with self._write_lock:
+            conn = self._get_conn()
+            cur = conn.execute(
+                "UPDATE events SET mention_count = mention_count + 1 WHERE id = ?",
+                (event_id,),
+            )
+            conn.commit()
+            return cur.rowcount > 0
 
 # @link:block FnModulesMemoryEventStoreGetEvent_b2bab7 = Structure
     def get_event(self, event_id: str) -> Optional[MemoryEvent]:
@@ -387,7 +395,13 @@ class EventStore:
             conn = self._get_conn()
             cur = conn.execute("DELETE FROM events WHERE id = ?", (event_id,))
             conn.commit()
-            return cur.rowcount > 0
+            deleted = cur.rowcount > 0
+            if deleted:
+                try:
+                    self.remove_embedding(event_id)
+                except Exception as e:
+                    logger.warning(f"[EventStore] 删除事件 {event_id} 的 FAISS 向量失败: {e}")
+            return deleted
 
 # @link:block FnModulesMemoryEventStoreListEvents_34ffe9 = Structure
     def list_events(self, limit: int = 50, offset: int = 0) -> List[MemoryEvent]:

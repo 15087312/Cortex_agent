@@ -79,7 +79,12 @@ class WsClient {
       if (rec.timeoutId) { clearTimeout(rec.timeoutId); rec.timeoutId = null }
     }
     conn.onmessage = (e) => {
-      try { const d = JSON.parse(e.data); this._emit(d.type || d.event, d) } catch {}
+      try {
+        const d = JSON.parse(e.data)
+        // 真实送达确认：后端发 require_ack 帧时，经 WS（或 SSE 会话走 HTTP）回执
+        if (d && d.require_ack && d.ack_id) this._ack(sid, d)
+        this._emit(d.type || d.event, d)
+      } catch {}
     }
     conn.onclose = () => { if (rec.shouldReconnect) this._scheduleRetry(sid, rec) }
     conn.onerror = (e) => { console.error('WS error:', e) }
@@ -109,6 +114,20 @@ class WsClient {
 
   disconnectAll() {
     Object.keys(this._conns).forEach(sid => this.disconnect(sid))
+  }
+
+  // 对 require_ack 帧回执：优先 WS，SSE/无 WS 会话走 HTTP /stream/ack
+  _ack(sid, frame) {
+    const body = { session_id: frame.session_id || sid, ack_id: frame.ack_id }
+    if (this.send(sid, { type: 'ack', ...body })) return true
+    try {
+      fetch('http://' + this._host() + '/stream/ack', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-API-Key': getApiKey() },
+        body: JSON.stringify(body),
+      }).catch(() => {})
+    } catch {}
+    return false
   }
 
   send(sid, data) {

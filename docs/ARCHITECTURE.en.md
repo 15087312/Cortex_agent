@@ -632,7 +632,7 @@ MCPServerManager
 └── _refresh_tools(name)            # refresh the tool index after successful reconnection (model-visible list updates immediately)
 ```
 
-- **Independent hot-plugging**: `remove_server` cleans up in reverse order (detaches tools first so models stop seeing them immediately → disconnects → clears the index) without affecting other servers; `replace_server` hot-swaps with updated configuration
+- **Independent hot-plugging**: `remove_server` cleans up in reverse order (detaches tools first so models stop seeing them immediately → disconnects → clears the index) without affecting other servers; `replace_server` hot-swaps with updated configuration (all 14 config fields preserved; new connection established before switching; failures keep the old connection; in-flight calls drained); exposed to models via the `mcp_replace_server` tool (large whitelist)
 - **Auto-reconnect**: enabled via the `MCPServerConfig.reconnect` setting; after disconnection it self-heals with exponential backoff and re-runs list_tools once reconnected
 - **No leftover tasks**: `remove_server`/`shutdown` stops all monitoring tasks (asyncio task cancel + stop events), eliminating background task leaks
 
@@ -874,7 +874,7 @@ Automatically restores the original execution mode (plan/edit/yolo/control)
 - Concurrency protection: an `asyncio.Lock` ensures only one learn pipeline runs at a time
 - Timeout protection: 120-second overall timeout
 - Precision degradation detection: recognizes OCR-only low-precision mode and errors out early
-- Semantic actions: `click_element("Save button")` re-detects coordinates via OmniParser at runtime, without relying on fixed pixel positions
+- Semantic actions: `click_element("Save button")` re-detects coordinates via OmniParser at runtime, without relying on fixed pixel positions (the historical Learn Mode pipeline was removed; today the equivalent is the five element-level tools `ui_find_and_click` / `ui_type_at_element` / `ui_hover_element` / `ui_scroll_at_element` / `ui_find_image` in `infra/tool_manager/tools/ui_semantic_tools.py`)
 
 ---
 
@@ -926,7 +926,7 @@ infra/tool_manager/tool_registry.py          # process-wide registry; knows noth
 ├── @ToolRegistry.register / register(replace=False)  # "the core owns this slot" → duplicate raises DuplicateToolError
 ├── ToolRegistry.provide(name, func, plugin_name=…)   # "a plugin deliberately takes over" → shadowing allowed, returns undo
 ├── ToolRegistry.register_tool(…)                     # legacy overwrite path (management relies on source="dynamic"); skips the duplicate check
-└── get_plugins() / list_by_source() / unregister_by_plugin()   # fed by the source/plugin_name that provide writes
+└── get_plugins() / list_by_source()                       # fed by source/plugin_name; teardown uses identity-guarded undo
 
 modules/shared/plugin_api.py                 # contract layer: adds timeliness only, never touches dependency direction
 ├── Ctx                    named service slots (resolved up the parent chain) + LIFO effect stack + child scopes

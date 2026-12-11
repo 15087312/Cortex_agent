@@ -14,6 +14,9 @@ from typing import Any, List
 
 logger = logging.getLogger(__name__)
 
+# 按 owner 维度防并发重入（同一 owner 正在总结时跳过重复触发，避免双倍 LLM 账单与重复事件）
+_in_flight_owners: set = set()
+
 
 # @link:block FnModulesMemoryThresholdExtractGetThreshold_9e2bcd = Structure
 def get_threshold() -> int:
@@ -68,6 +71,8 @@ async def check_and_extract(session_id: str) -> int:
     done = 0
     try:
         for owner_id in _list_owners(repo):
+            if owner_id in _in_flight_owners:
+                continue
             state = repo.get_memory_extract_state(owner_id)
             if state.get("pending_count", 0) < threshold:
                 continue
@@ -84,9 +89,14 @@ async def check_and_extract(session_id: str) -> int:
                     parts.append(f"{role}: {content}")
             text = "\n".join(parts)
             if len(text.strip()) < 50:
-                repo.reset_memory_extract_count(owner_id)
+                last_id = msgs[-1].get("id", "") if msgs else ""
+                repo.reset_memory_extract_count(owner_id, last_message_id=last_id)
                 continue
-            ok = await _summarize(session_id, text, owner_id)
+            _in_flight_owners.add(owner_id)
+            try:
+                ok = await _summarize(session_id, text, owner_id)
+            finally:
+                _in_flight_owners.discard(owner_id)
             if ok:
                 last_id = msgs[-1].get("id", "") if msgs else ""
                 repo.reset_memory_extract_count(owner_id, last_message_id=last_id)
@@ -95,7 +105,8 @@ async def check_and_extract(session_id: str) -> int:
                     f"[事件记忆] owner={owner_id} 达阈值({threshold})，总结 {len(msgs)} 条消息完成"
                 )
     except Exception as e:
-        logger.debug(f"[threshold_extract] 检查失败: {e}")
+        # fire-and-forget 任务：失败后既无记忆摘要，水位也不推进，且成功路径会打 info
+        logger.warning(f"[事件记忆] check_and_extract 失败: {e}", exc_info=True)
     return done
 
 
@@ -156,8 +167,12 @@ async def _summarize(session_id: str, conversation_text: str, owner_id: str) -> 
             except Exception:
                 pass
 
-        events = await reducer.reduce(session_id, conversation_text, owner_id=owner_id)
-        return bool(events)
+        if model_client is None:
+            return False
+        await reducer.reduce(session_id, conversation_text, owner_id=owner_id)
+        # 只要 reduce 成功执行（即使本批对话无值得记忆的新事件），也应推进水位，
+        # 避免下一轮重复把同一批无效对话反复喂给 LLM。
+        return True
     except Exception as e:
         logger.warning(f"[threshold_extract] 总结失败: {e}", exc_info=True)
         return False

@@ -251,16 +251,6 @@ def test_chat_empty_text_proactive_think(app, monkeypatch, _pet_db):
             assert "done" in body
 
 
-def test_chat_with_action_id(app, monkeypatch):
-    """动作（如 cake）走状态注入路径，仍由 custom 循环输出"""
-    _setup_custom(monkeypatch)
-    PetEngine.get_instance()._client.outputs = ["谢谢你的蛋糕！"]
-    with TestClient(app) as c:
-        with c.stream("POST", "/stream/pet/chat", json={"action_id": "cake"}) as r:
-            body = r.read().decode()
-            assert _tokens_of(body) == "谢谢你的蛋糕！"
-
-
 def test_chat_sse_direct_loop_default(app, monkeypatch, _pet_db):
     """默认 direct 循环流式：token + done + 历史落库
     （回归：DirectLoop.run 不接受 on_reasoning/on_message kwargs → 流式必 TypeError）"""

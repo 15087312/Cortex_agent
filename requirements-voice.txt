@@ -6,3 +6,16 @@ pyaudio>=0.2.14
 pynput>=1.7.6
 pyautogui>=0.9.54
 pyserial>=3.5
+
+# 本地 TTS 合成后端（Kokoro → Piper → macOS say → edge-tts）。
+# 权重不随 pip 发布，需放到 data/models/（见 modules/desktop_pet/voice/tts.py）；
+# 缺失时自动回退到下一个后端，不影响核心功能。
+kokoro>=0.7.4
+piper-tts>=1.8.0
+misaki[zh]>=0.7.4
+phonemizer>=3.2.1
+spacy>=3.8,<4          # 4.0 dev 在 Python 3.13 上需 Cython 3 编译 blis，装不上
+cn2an>=0.5.8
+pypinyin>=0.50.0
+ordered-set>=4.1.0
+num2words>=0.5.13

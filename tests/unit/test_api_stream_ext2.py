@@ -15,7 +15,6 @@ from modules.thinking.api_stream import (
     ConnectionManager,
     _build_event,
     _safe_think,
-    _post_task_extraction_helper,
     _stream_sse,
     initialize_system,
 )
@@ -32,9 +31,10 @@ def _system():
 
 
 def _patch_think_deps(monkeypatch, s):
-    """think 外部依赖全部 mock"""
-    monkeypatch.setattr(stream, "connection_manager", MagicMock())
-    stream.connection_manager.send_json = AsyncMock()
+    """think 外部依赖：连接层用真 ConnectionManager + SSE 队列，其它仍是协作者替身。"""
+    cm = ConnectionManager()
+    s._test_frames = cm.subscribe_stream("s1")
+    monkeypatch.setattr(stream, "connection_manager", cm)
     monkeypatch.setattr("modules.thinking.communication.get_message_bus", lambda: MagicMock())
     monkeypatch.setattr("infra.security_gate.set_security_event_callback", lambda cb, session_id="": None)
     monkeypatch.setattr("modules.thinking.frontend_channel.confirm_frontend_connection", lambda sid: True)
@@ -45,8 +45,13 @@ def _patch_think_deps(monkeypatch, s):
 
 
 def _emitted(s):
-    """从 _emit.call_args_list 提取 envelope（args[1]）"""
-    return [c.args[1] for c in s._emit.call_args_list if len(c.args) >= 2]
+    """从真 ConnectionManager 的 SSE 订阅队列取真发出的帧。"""
+    q = getattr(s, "_test_frames", None)
+    frames = []
+    if q is not None:
+        while not q.empty():
+            frames.append(q.get_nowait())
+    return frames
 
 
 # ── ConnectionManager 边界 ─────────────────────────────────────────────
@@ -309,7 +314,6 @@ async def test_think_starts_new_session(monkeypatch):
     s.start = AsyncMock()
     s._is_processing = AsyncMock(return_value=True)
     s._append_message = AsyncMock(return_value="m")
-    s._emit = AsyncMock()
     assert await s.think("new_sid", "输入") == ""
     s.start.assert_awaited_once()
 
@@ -319,7 +323,6 @@ async def test_think_busy_append_error(monkeypatch):
     s.sessions["s1"] = {"processing": True, "messages": []}
     s._is_processing = AsyncMock(return_value=True)
     s._append_message = AsyncMock(side_effect=RuntimeError("save fail"))
-    s._emit = AsyncMock()
     assert await s.think("s1", "输入") == ""
 
 
@@ -328,7 +331,6 @@ async def test_think_handshake_exception(monkeypatch):
     s.sessions["s1"] = {"processing": False, "messages": [], "started_at": 0}
     s._is_processing = AsyncMock(return_value=False)
     s._append_message = AsyncMock(return_value="uid")
-    s._emit = AsyncMock()
     _patch_think_deps(monkeypatch, s)
 
     def boom(sid):
@@ -344,7 +346,6 @@ async def test_think_connection_lost(monkeypatch):
     s.sessions["s1"] = {"processing": False, "messages": [], "started_at": 0}
     s._is_processing = AsyncMock(return_value=False)
     s._append_message = AsyncMock(return_value="uid")
-    s._emit = AsyncMock()
     _patch_think_deps(monkeypatch, s)
     monkeypatch.setattr("modules.thinking.frontend_channel.confirm_frontend_connection", lambda sid: False)
     out = await s.think("s1", "你好")
@@ -358,7 +359,6 @@ async def test_think_message_bus_error(monkeypatch):
     s.sessions["s1"] = {"processing": False, "messages": [], "started_at": 0}
     s._is_processing = AsyncMock(return_value=False)
     s._append_message = AsyncMock(return_value="uid")
-    s._emit = AsyncMock()
     s.get_context = MagicMock(return_value=[])
     s._post_task_extraction = AsyncMock()
     _patch_think_deps(monkeypatch, s)
@@ -378,7 +378,6 @@ async def test_think_module_results_thinking_history(monkeypatch):
     s._is_processing = AsyncMock(return_value=False)
     s._append_message = AsyncMock(return_value="uid")
     s._proactive_context_trim = AsyncMock()
-    s._emit = AsyncMock()
     s._post_task_extraction = AsyncMock()
     s.get_context = MagicMock(return_value=[{"role": "user", "content": "你好"}])
     s._persist_thought = AsyncMock()
@@ -427,7 +426,6 @@ async def test_think_output_mode_silent(monkeypatch):
     s._is_processing = AsyncMock(return_value=False)
     s._append_message = AsyncMock(return_value="uid")
     s._proactive_context_trim = AsyncMock()
-    s._emit = AsyncMock()
     s._post_task_extraction = AsyncMock()
     s.get_context = MagicMock(return_value=[])
     s._persist_thought = AsyncMock()
@@ -445,7 +443,6 @@ async def test_think_cancelled(monkeypatch):
     s.sessions["s1"] = {"processing": False, "messages": [], "started_at": 0}
     s._is_processing = AsyncMock(return_value=False)
     s._append_message = AsyncMock(return_value="uid")
-    s._emit = AsyncMock()
     s._post_task_extraction = AsyncMock()
     s.get_context = MagicMock(return_value=[])
     _patch_think_deps(monkeypatch, s)
@@ -471,7 +468,6 @@ async def test_think_streams_stage_events(monkeypatch):
     s._is_processing = AsyncMock(return_value=False)
     s._append_message = AsyncMock(return_value="uid")
     s._proactive_context_trim = AsyncMock()
-    s._emit = AsyncMock()
     s._post_task_extraction = AsyncMock()
     s.get_context = MagicMock(return_value=[])
     s._persist_thought = AsyncMock()
@@ -507,7 +503,6 @@ async def test_think_runner_status_collection(monkeypatch):
     s._is_processing = AsyncMock(return_value=False)
     s._append_message = AsyncMock(return_value="uid")
     s._proactive_context_trim = AsyncMock()
-    s._emit = AsyncMock()
     s._post_task_extraction = AsyncMock()
     s.get_context = MagicMock(return_value=[])
     s._persist_thought = AsyncMock()
@@ -568,7 +563,7 @@ async def test_safe_think_error_append_fail(monkeypatch):
 
     s.think = boom
     s._append_message = AsyncMock(side_effect=RuntimeError("save fail"))
-    s._emit = AsyncMock()
+    s._emit = AsyncMock()  # 这里故意让兜底 emit 失败/可观测，保留替身
     await _safe_think(s, "s1", "输入")  # 兜底也失败 → 静默
 
 
@@ -674,14 +669,6 @@ async def test_initialize_system_sets_loop(monkeypatch):
     sys = await initialize_system()
     assert sys is not None
     assert stream._main_event_loop is not None
-
-
-async def test_post_task_extraction_helper(monkeypatch):
-    s = _system()
-    s._post_task_extraction = AsyncMock()
-    monkeypatch.setattr(stream, "get_thinking_system", lambda: s)
-    await _post_task_extraction_helper("s1", "u", "r", "owner")
-    s._post_task_extraction.assert_awaited_once()
 
 
 # ── SSE 流 ─────────────────────────────────────────────────────────────

@@ -146,6 +146,7 @@ export const endpoints = {
   doctor: (signal) => request('GET', '/system/doctor', undefined, signal),
   licenses: (signal) => request('GET', '/system/licenses', undefined, signal),
   legal: (signal) => request('GET', '/system/legal', undefined, signal),
+  clearTodos: (sessionId) => request('DELETE', '/management/todos?session_id=' + encodeURIComponent(sessionId || '')),
   dashboard: (signal) => request('GET', '/management/dashboard', undefined, signal),
   modules: (signal) => request('GET', '/management/modules', undefined, signal),
   refreshModule: (n, signal) => request('POST', '/management/modules/' + encodeURIComponent(n) + '/refresh', undefined, signal),
@@ -169,8 +170,40 @@ export const endpoints = {
   },
   deleteMemoryEvent: (id, signal) => request('DELETE', '/management/memory/events/' + encodeURIComponent(id), undefined, signal),
   installVoiceDeps: () => request('POST', '/management/install-voice-deps'),
-  installComponent: (component) => request('POST', '/management/install-component', { component }),
-  installAllComponents: () => request('POST', '/management/install-all-components'),
+  startInstallTask: (components) => request('POST', '/management/install-tasks', { components }),
+  listInstallTasks: (signal) => request('GET', '/management/install-tasks', undefined, signal),
+  getInstallTask: (taskId, signal) => request('GET', '/management/install-tasks/' + encodeURIComponent(taskId), undefined, signal),
+  cancelInstallTask: (taskId) => request('POST', '/management/install-tasks/' + encodeURIComponent(taskId) + '/cancel', {}),
+  streamInstallTask: async (taskId, onProgress, signal) => {
+    const r = await fetch(BASE + '/management/install-tasks/' + encodeURIComponent(taskId) + '/stream', {
+      method: 'GET',
+      headers: {
+        Accept: 'text/event-stream',
+        ...(_memKey ? { 'X-API-Key': _memKey } : {}),
+      },
+      signal,
+    })
+    if (!r.ok || !r.body) throw new Error('HTTP ' + r.status)
+    const reader = r.body.getReader()
+    const decoder = new TextDecoder()
+    let buf = ''
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buf += decoder.decode(value, { stream: true })
+      const frames = buf.split('\n\n')
+      buf = frames.pop() || ''
+      for (const frame of frames) {
+        for (const line of frame.split('\n')) {
+          if (line.startsWith('data:')) {
+            const payload = line.slice(5).trim()
+            if (!payload) continue
+            try { onProgress(JSON.parse(payload)) } catch {}
+          }
+        }
+      }
+    }
+  },
   visionModels: (signal) => request('GET', '/management/vision-models', undefined, signal),
   pickFolder: (initialDir = '', prompt = '', signal) => request('POST', '/management/pick-folder', { initial_dir: initialDir, prompt }, signal),
   clearMemory: (signal) => request('POST', '/management/memory/clear', undefined, signal),
@@ -195,8 +228,6 @@ export const endpoints = {
   config: (signal) => request('GET', '/config', undefined, signal),
   updateConfig: (k, v, signal) => request('PUT', '/config/' + encodeURIComponent(k), { value: v }, signal),
 
-  personas: (signal) => request('GET', '/config/personas', undefined, signal),
-  updatePersona: (role, prompt, systemOverride, signal) => request('PUT', '/config/persona/' + encodeURIComponent(role), { value: prompt, system_override: systemOverride ?? null }, signal),
   memoryLibs: (signal) => request('GET', '/config/memory-libs', undefined, signal),
   createMemoryLib: (name) => request('POST', '/config/memory-libs', { name }),
   switchMemoryLib: (name) => request('PUT', '/config/memory-libs/current', { name }),
@@ -214,14 +245,13 @@ export const endpoints = {
   sessionEvents: (id, afterSeq, limit, signal) => request('GET', '/stream/sessions/' + encodeURIComponent(id) + '/events?after_seq=' + (afterSeq || 0) + '&limit=' + (limit || 500), undefined, signal),
   // 会话投影（Phase 4）：{key, value, seq} 整值快照，刷新/切换会话时一次读回
   sessionProjections: (id, signal) => request('GET', '/stream/sessions/' + encodeURIComponent(id) + '/projections', undefined, signal),
-  managementSessions: (signal) => request('GET', '/management/sessions', undefined, signal),
+  // 下一轮上下文预览：只读重建将发给模型的 messages，供容量检查与内容查看
+  sessionContextPreview: (id, signal) => request('GET', '/stream/sessions/' + encodeURIComponent(id) + '/context-preview', undefined, signal),
   sessionDialog: (id, limit, signal) => request('GET', '/management/sessions/' + encodeURIComponent(id) + '/dialog?limit=' + (limit || 100), undefined, signal),
 
   thinkingStatus: (signal) => request('GET', '/management/thinking', undefined, signal),
   database: (signal) => request('GET', '/management/database', undefined, signal),
   systemInfo: (signal) => request('GET', '/', undefined, signal),
-  infoProcess: (signal) => request('GET', '/management/info-process', undefined, signal),
-  models: (signal) => request('GET', '/management/models', undefined, signal),
   createSession: (signal) => request('POST', '/stream/session', undefined, signal),
 
   // ── 桌宠页（独立页面形态：人设/API/记忆/历史独立）──
@@ -236,13 +266,74 @@ export const endpoints = {
   deletePetHistoryMessage: (mid, signal) => request('DELETE', '/stream/pet/history/' + encodeURIComponent(mid), undefined, signal),
   clearPetHistory: (signal) => request('DELETE', '/stream/pet/history', undefined, signal),
   petMemory: (limit, signal) => request('GET', '/stream/pet/memory?limit=' + (limit || 50), undefined, signal),
-  petMemoryStats: (signal) => request('GET', '/stream/pet/memory/stats', undefined, signal),
-  petMemoryEvents: (limit, signal) => request('GET', '/stream/pet/memory/events?limit=' + (limit || 50), undefined, signal),
   addPetMemory: (kind, text, signal) => request('POST', '/stream/pet/memory', { kind, text }, signal),
   deletePetMemory: (mid, signal) => request('DELETE', '/stream/pet/memory/' + encodeURIComponent(mid), undefined, signal),
   petWindowStatus: (signal) => request('GET', '/stream/pet/window', undefined, signal),
   petWindowStart: (signal) => request('POST', '/stream/pet/window/start', {}, signal),
   petWindowStop: (signal) => request('POST', '/stream/pet/window/stop', {}, signal),
+  petVoiceStatus: (signal) => request('GET', '/stream/pet/voice/status', undefined, signal),
+  petManualTranscribe: async (audioBlob, language = 'zh') => {
+    const formData = new FormData()
+    const _type = String(audioBlob?.type || 'audio/webm')
+    const _ext = _type.includes('ogg') ? 'ogg' : (_type.includes('mp4') ? 'm4a' : (_type.includes('wav') ? 'wav' : 'webm'))
+    formData.append('file', audioBlob, 'recording.' + _ext)
+    formData.append('language', language || 'zh')
+    const r = await fetch(BASE + '/stream/pet/voice/transcribe', {
+      method: 'POST',
+      headers: _memKey ? { 'X-API-Key': _memKey } : {},
+      body: formData,
+    })
+    if (!r.ok) {
+      const e = { status: r.status }
+      try { e.body = await r.json() } catch { e.body = await r.text() }
+      throw e
+    }
+    return await r.json()
+  },
+
+  // ── 统一敏感配置与系统权限出口 ──
+  sensitiveSetupStatus: (signal) => request('GET', '/setup/sensitive/status', undefined, signal),
+  applySensitiveSetup: async (payload, ownerSamples = [], idempotencyKey = '') => {
+    const formData = new FormData()
+    formData.append('payload', JSON.stringify(payload || {}))
+    if (idempotencyKey) formData.append('idempotency_key', idempotencyKey)
+    for (let i = 0; i < (ownerSamples || []).length; i++) {
+      const blob = ownerSamples[i]
+      if (!blob) continue
+      const _type = String(blob?.type || 'audio/webm')
+      const _ext = _type.includes('wav') ? 'wav' : (_type.includes('ogg') ? 'ogg' : (_type.includes('mp4') ? 'm4a' : 'webm'))
+      formData.append('owner_samples', blob, `owner_sample_${i + 1}.${_ext}`)
+    }
+    const r = await fetch(BASE + '/setup/sensitive/apply', {
+      method: 'POST',
+      headers: _memKey ? { 'X-API-Key': _memKey } : {},
+      body: formData,
+    })
+    if (!r.ok) {
+      const e = { status: r.status }
+      try { e.body = await r.json() } catch { e.body = await r.text() }
+      throw e
+    }
+    return await r.json()
+  },
+  testOwnerVoice: async (audioBlob) => {
+    const formData = new FormData()
+    const _type = String(audioBlob?.type || 'audio/webm')
+    const _ext = _type.includes('wav') ? 'wav' : (_type.includes('ogg') ? 'ogg' : (_type.includes('mp4') ? 'm4a' : 'webm'))
+    formData.append('file', audioBlob, 'owner_test.' + _ext)
+    const r = await fetch(BASE + '/setup/sensitive/test-owner', {
+      method: 'POST',
+      headers: _memKey ? { 'X-API-Key': _memKey } : {},
+      body: formData,
+    })
+    if (!r.ok) {
+      const e = { status: r.status }
+      try { e.body = await r.json() } catch { e.body = await r.text() }
+      throw e
+    }
+    return await r.json()
+  },
+  openSystemSettings: (permission) => request('POST', '/setup/sensitive/open-settings', { permission }),
 
   // ── 语音识别 ──
   recognizeSpeech: async (audioBlob) => {

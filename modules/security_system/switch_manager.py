@@ -19,10 +19,6 @@ class SecuritySwitchManager:
         }
         logger.info("安全开关管理器初始化完成")
 
-# @link:block FnModulesSecuritySystemSwitchManagerGetSwitchState_8a5faa = Structure
-    def get_switch_state(self, level: SecurityLevel) -> bool:
-        return self._switch_state.get(level, False)
-
 # @link:block FnModulesSecuritySystemSwitchManagerSetSwitch_3cb4eb = Structure
     def set_switch(self, level: SecurityLevel, enable: bool, user_auth: bool = False) -> bool:
         if level == SecurityLevel.CORE:

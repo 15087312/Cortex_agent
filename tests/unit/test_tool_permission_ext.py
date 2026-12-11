@@ -188,29 +188,59 @@ def test_get_base_whitelist_identity_fallback(monkeypatch):
 
 # ── get_visible_tools 主流程 / _identity_whitelist / _get_caller_permissions ──
 
+def _seed_registry(monkeypatch, specs):
+    """用真实 ToolInfo 填充进程内注册表（只替换单例内容，不替换过滤逻辑）。"""
+    import infra.tool_manager.tool_registry as tr
+
+    tools = {
+        name: tr.ToolInfo(
+            name=name, func=lambda: None, risk_level=risk,
+            category=cat, tags=tags,
+        )
+        for name, (risk, cat, tags) in specs.items()
+    }
+    monkeypatch.setattr(tr.ToolRegistry, "_tools", tools)
+    # 隔离 data/tool_settings.json 的运行时禁用状态
+    monkeypatch.setattr(tr.ToolRegistry, "_disabled_tools", set())
+    monkeypatch.setattr(tr.ToolRegistry, "_disabled_loaded", True)
+    return tools
+
+
 def test_get_visible_tools_full(monkeypatch):
-    """主流程：基础白名单 → tag 展开 → tier 过滤 → skill rules"""
+    """主流程真跑：tag 展开 → tier 过滤 → skill rules → 可用性过滤。
+
+    旧版把四步全换成 MagicMock，回滚任何一步过滤逻辑测试仍绿。
+    """
     c = _ctrl()
-    c._get_base_whitelist = MagicMock(return_value=["tag:web", "exec_cmd", "calc"])
-    c._expand_tags = MagicMock(return_value=["web_fetch", "exec_cmd", "calc"])
-    c._apply_tier_filter = MagicMock(return_value=["web_fetch", "calc"])
-    c._apply_skill_rules = MagicMock(return_value=["calc"])
-    out = c.get_visible_tools("expert", "edit", "code_writer", skill_tool_rules={"restrict_to": False})
-    assert out == ["calc"]
-    c._apply_tier_filter.assert_called_once()
-    c._apply_skill_rules.assert_called_once()
+    _seed_registry(monkeypatch, {
+        "web_fetch": ("HIGH", "query", ["web"]),
+        "exec_command": ("CRITICAL", "mutation", []),
+        "calc": ("LOW", "query", []),
+        "git_status": ("LOW", "query", []),
+    })
+    # 只有身份/配置来源需要固定；过滤链本身走真实实现
+    c._get_base_whitelist = MagicMock(
+        return_value=["tag:web", "exec_command", "calc", "git_status"]
+    )
+    out = c.get_visible_tools(
+        "expert", "edit", "code_writer",
+        skill_tool_rules={"restrict_to": True, "allow_tools": ["git_status"]},
+    )
+    assert set(out) == {"calc", "git_status"}
+    assert "web_fetch" not in out, "HIGH 风险工具必须被真 tier 过滤掉"
+    assert "exec_command" not in out, "必须被真 skill restrict_to 排除"
 
 
 def test_get_visible_tools_no_skill(monkeypatch):
-    """无技能规则时不调用 _apply_skill_rules"""
+    """无技能规则时不调用 _apply_skill_rules，且真过滤结果正确。"""
     c = _ctrl()
+    _seed_registry(monkeypatch, {"calc": ("LOW", "query", [])})
     c._get_base_whitelist = MagicMock(return_value=["calc"])
-    c._expand_tags = MagicMock(return_value=["calc"])
-    c._apply_tier_filter = MagicMock(return_value=["calc"])
-    c._apply_skill_rules = MagicMock()
+    spy = MagicMock()
+    c._apply_skill_rules = spy
     out = c.get_visible_tools("expert", "edit", "code_writer")
     assert out == ["calc"]
-    c._apply_skill_rules.assert_not_called()
+    spy.assert_not_called()
 
 
 def test_get_base_whitelist_star(monkeypatch):
@@ -316,10 +346,10 @@ def test_get_base_whitelist_role_tools_exception(monkeypatch):
     monkeypatch.setattr(cfg, "settings", types.SimpleNamespace(
         get_role_tools=lambda role: (_ for _ in ()).throw(RuntimeError("cfg down"))
     ))
-    import modules.thinking.identity as ident
-    monkeypatch.setattr(ident, "DEFAULT_TOOL_WHITELISTS", {"expert": ["calc"]})
+    # 新版 _identity_whitelist 要求身份 role 与传入 role 匹配（不再按 tier 盲取），
+    # 用真实角色名触发身份白名单回退路径。
     monkeypatch.setattr(sg, "get_identities", lambda: {
         "code_writer": {"tier": "expert", "tool_whitelist": ["calc"]},
     })
-    out = c._get_base_whitelist("expert", "x")
+    out = c._get_base_whitelist("expert", "code_writer")
     assert out == ["calc"]

@@ -125,11 +125,13 @@ class OpenAIProvider(ProviderBase):
 
     # @link:block OpenAI_ChatUrl = Think
     def chat_url(self) -> str:
+        import re
         base = self.base_url.rstrip("/")
         if base.endswith("/chat/completions"):
             return base
-        if "/v1" in base:
-            return f"{base.rstrip('/')}/chat/completions"
+        # 兼容 /v1、/v2（百度）、/v3（火山/Novita）、/v4（智谱）等已含版本号的基址，避免拼出 /v4/v1/chat/completions
+        if re.search(r"/v\d+(?:/|$)", base):
+            return f"{base}/chat/completions"
         return f"{base}/v1/chat/completions"
 
     # @link:block OpenAI_ParseStreamLine = Emit

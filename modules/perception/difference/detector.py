@@ -180,8 +180,8 @@ class DifferenceDetector:
             },
         )
 
-        self.intensity_assigner.assign(diff)
-        diff.intensity = max(intensity, diff.intensity)
+        assigned = self.intensity_assigner.assign(diff)
+        diff.intensity = min(100.0, max(float(intensity), float(assigned or 0.0)))
 
         with self._lock:
             try:

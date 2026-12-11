@@ -12,6 +12,7 @@ MCP 工具系统 — 完整单元测试
 - server_manager.py: MCPServerManager
 - mcp_tools.py: mcp_discover, mcp_call_tool, mcp_server_status
 """
+import asyncio
 import pytest
 import json
 from unittest.mock import MagicMock, patch, AsyncMock, PropertyMock
@@ -183,21 +184,58 @@ class TestAllowAllToolPermission:
         assert isinstance(result["reason"], str)
 
 
+class _StubToolProvider:
+    def __init__(self):
+        self._tools = {}
+
+    def register(self, tool):
+        self._tools[tool.name] = tool
+
+    def list_tools(self, source=None):
+        if source is None:
+            return dict(self._tools)
+        return {k: v for k, v in self._tools.items() if v.source == source}
+
+    def get_tool(self, tool_name):
+        return self._tools.get(tool_name)
+
+    def get_tools_for_api(self, tool_whitelist=None, core_only=False):
+        tools = self.list_tools()
+        if tool_whitelist and "*" not in tool_whitelist:
+            allowed = set(tool_whitelist)
+            tools = {k: v for k, v in tools.items() if k in allowed}
+        return [t.to_api_tool() for t in tools.values()]
+
+
+class _StubToolExecutor:
+    def __init__(self, funcs):
+        self._funcs = dict(funcs)
+
+    def execute(self, request):
+        from infra.mcp.types import ToolCallResult
+        fn = self._funcs.get(request.tool_name)
+        if not fn:
+            return ToolCallResult(success=False, result=None, error=f"工具不存在: {request.tool_name}", tool_name=request.tool_name)
+        try:
+            return ToolCallResult(success=True, result=fn(**(request.params or {})), error=None, tool_name=request.tool_name)
+        except Exception as e:
+            return ToolCallResult(success=False, result=None, error=str(e), tool_name=request.tool_name)
+
+
 class TestMCPToolService:
     """MCPToolService 门面"""
 
     @pytest.fixture
     def make_service(self):
         from infra.mcp.tool_service import MCPToolService, AllowAllToolPermission
-        from infra.mcp.in_memory import InMemoryMCPToolProvider, InMemoryMCPToolExecutor
         from infra.mcp.types import ToolSpec
 
-        provider = InMemoryMCPToolProvider()
+        provider = _StubToolProvider()
         provider.register(ToolSpec(
             name="ping", description="ping tool",
             parameters={"type": "object", "properties": {}},
         ))
-        executor = InMemoryMCPToolExecutor({"ping": lambda: "pong"})
+        executor = _StubToolExecutor({"ping": lambda: "pong"})
         permission = AllowAllToolPermission()
         return MCPToolService(provider=provider, executor=executor, permission=permission)
 
@@ -296,63 +334,8 @@ class TestMCPToolService:
 
 
 # ====================================================================
-# server_registry.py — MCP Server 配置注册
+# server_registry.py — MCP Server 配置解析
 # ====================================================================
-
-class TestMCPServerRegistry:
-    """MCPServerRegistry"""
-
-    def test_empty_registry(self):
-        from infra.mcp.server_registry import MCPServerRegistry
-        r = MCPServerRegistry()
-        assert r.list() == []
-        assert r.get("nonexistent") is None
-
-    def test_register_and_get(self):
-        from infra.mcp.server_registry import MCPServerRegistry
-        from infra.mcp.types import MCPServerConfig
-        r = MCPServerRegistry()
-        cfg = MCPServerConfig(name="my_server", command="python")
-        r.register(cfg)
-        assert r.get("my_server") is cfg
-
-    def test_register_empty_name_raises(self):
-        from infra.mcp.server_registry import MCPServerRegistry
-        from infra.mcp.types import MCPServerConfig
-        r = MCPServerRegistry()
-        with pytest.raises(ValueError, match="MCP server name is required"):
-            r.register(MCPServerConfig(name=""))
-
-    def test_register_duplicate_overwrites(self):
-        from infra.mcp.server_registry import MCPServerRegistry
-        from infra.mcp.types import MCPServerConfig
-        r = MCPServerRegistry()
-        r.register(MCPServerConfig(name="s", command="v1"))
-        r.register(MCPServerConfig(name="s", command="v2"))
-        assert r.get("s").command == "v2"
-
-    def test_list_enabled_only(self):
-        from infra.mcp.server_registry import MCPServerRegistry
-        from infra.mcp.types import MCPServerConfig
-        r = MCPServerRegistry([
-            MCPServerConfig(name="enabled_server", enabled=True),
-            MCPServerConfig(name="disabled_server", enabled=False),
-        ])
-        all_servers = r.list()
-        assert len(all_servers) == 2
-        enabled = r.list(enabled_only=True)
-        assert len(enabled) == 1
-        assert enabled[0].name == "enabled_server"
-
-    def test_status_format(self):
-        from infra.mcp.server_registry import MCPServerRegistry
-        from infra.mcp.types import MCPServerConfig
-        r = MCPServerRegistry([MCPServerConfig(name="s1", command="cmd", args=["a"], timeout_seconds=60.0)])
-        status = r.status()
-        assert "s1" in status
-        assert status["s1"]["command"] == "cmd"
-        assert status["s1"]["args"] == ["a"]
-        assert status["s1"]["timeout_seconds"] == 60.0
 
 
 class TestParseMCPServers:
@@ -413,132 +396,6 @@ class TestParseMCPServers:
         from infra.mcp.server_registry import parse_mcp_servers
         result = parse_mcp_servers('{"s": {"command": "echo", "timeout_seconds": 60}}')
         assert result[0].timeout_seconds == 60.0
-
-
-# ====================================================================
-# in_memory.py — 内存 Adapter（测试用）
-# ====================================================================
-
-class TestInMemoryMCPToolProvider:
-    """InMemoryMCPToolProvider"""
-
-    @pytest.fixture
-    def provider(self):
-        from infra.mcp.in_memory import InMemoryMCPToolProvider
-        from infra.mcp.types import ToolSpec
-        p = InMemoryMCPToolProvider()
-        p.register(ToolSpec(name="a", source="builtin"))
-        p.register(ToolSpec(name="b", source="builtin"))
-        p.register(ToolSpec(name="c", source="plugin"))
-        return p
-
-    def test_list_all(self, provider):
-        tools = provider.list_tools()
-        assert len(tools) == 3
-
-    def test_list_by_source(self, provider):
-        builtin = provider.list_tools(source="builtin")
-        assert len(builtin) == 2
-        plugin = provider.list_tools(source="plugin")
-        assert len(plugin) == 1
-
-    def test_get_tool(self, provider):
-        t = provider.get_tool("a")
-        assert t is not None
-        assert t.name == "a"
-
-    def test_get_tool_not_found(self, provider):
-        assert provider.get_tool("z") is None
-
-    def test_empty_provider(self):
-        from infra.mcp.in_memory import InMemoryMCPToolProvider
-        p = InMemoryMCPToolProvider()
-        assert p.list_tools() == {}
-
-    def test_get_tools_for_api(self, provider):
-        api = provider.get_tools_for_api()
-        assert len(api) == 3
-
-    def test_get_tools_for_api_with_whitelist(self, provider):
-        api = provider.get_tools_for_api(tool_whitelist=["a"])
-        assert len(api) == 1
-        assert api[0]["function"]["name"] == "a"
-
-    def test_get_tools_for_api_wildcard(self, provider):
-        api = provider.get_tools_for_api(tool_whitelist=["*"])
-        assert len(api) == 3
-
-
-class TestInMemoryMCPToolExecutor:
-    """InMemoryMCPToolExecutor"""
-
-    @pytest.fixture
-    def executor(self):
-        from infra.mcp.in_memory import InMemoryMCPToolExecutor
-        e = InMemoryMCPToolExecutor()
-        e.register("ping", lambda: "pong")
-        e.register("echo", lambda msg: f"echo: {msg}")
-        return e
-
-    def test_execute_sync(self, executor):
-        from infra.mcp.types import ToolCallRequest
-        r = executor.execute(ToolCallRequest(tool_name="ping"))
-        assert r.success is True
-        assert r.result == "pong"
-
-    def test_execute_with_args(self, executor):
-        from infra.mcp.types import ToolCallRequest
-        r = executor.execute(ToolCallRequest(tool_name="echo", params={"msg": "hello"}))
-        assert r.success is True
-        assert r.result == "echo: hello"
-
-    def test_execute_not_found(self, executor):
-        from infra.mcp.types import ToolCallRequest
-        r = executor.execute(ToolCallRequest(tool_name="ghost"))
-        assert r.success is False
-        assert "不存在" in r.error
-
-    def test_execute_type_error(self, executor):
-        from infra.mcp.types import ToolCallRequest
-        r = executor.execute(ToolCallRequest(tool_name="echo", params={"wrong_arg": "x"}))
-        assert r.success is False
-        assert "参数错误" in r.error
-
-    def test_execute_generic_exception(self, executor):
-        from infra.mcp.in_memory import InMemoryMCPToolExecutor
-        from infra.mcp.types import ToolCallRequest
-
-        def broken():
-            raise ValueError("boom")
-
-        e = InMemoryMCPToolExecutor({"broken": broken})
-        r = e.execute(ToolCallRequest(tool_name="broken"))
-        assert r.success is False
-        assert "boom" in r.error
-
-    def test_execute_tracks_latency(self, executor):
-        from infra.mcp.types import ToolCallRequest
-        r = executor.execute(ToolCallRequest(tool_name="ping"))
-        assert r.latency_ms >= 0
-
-    def test_empty_executor(self):
-        from infra.mcp.in_memory import InMemoryMCPToolExecutor
-        from infra.mcp.types import ToolCallRequest
-        e = InMemoryMCPToolExecutor()
-        r = e.execute(ToolCallRequest(tool_name="x"))
-        assert r.success is False
-
-    def test_execute_async_function(self):
-        from infra.mcp.in_memory import InMemoryMCPToolExecutor
-        from infra.mcp.types import ToolCallRequest
-
-        async def afunc(x):
-            return x * 2
-
-        e = InMemoryMCPToolExecutor({"afunc": afunc})
-        r = e.execute(ToolCallRequest(tool_name="afunc", params={"x": 21}))
-        assert r.success is True
-        assert r.result == 42
 
 
 # ====================================================================
@@ -683,18 +540,18 @@ class TestMCPFactory:
         assert s.permission is not None
 
     def test_shutdown_mcp_clears_globals(self):
-        from infra.mcp.factory import get_mcp_tool_service, shutdown_mcp
+        from infra.mcp.factory import get_mcp_tool_service, shutdown_mcp_async
         get_mcp_tool_service()
-        shutdown_mcp()
+        asyncio.run(shutdown_mcp_async())
         from infra.mcp.factory import get_mcp_tool_service
         # 重置后应创建新实例
         s = get_mcp_tool_service()
         assert s is not None
 
     def test_shutdown_mcp_twice(self):
-        from infra.mcp.factory import shutdown_mcp
-        shutdown_mcp()
-        shutdown_mcp()  # 不应报错
+        from infra.mcp.factory import shutdown_mcp_async
+        asyncio.run(shutdown_mcp_async())
+        asyncio.run(shutdown_mcp_async())  # 不应报错
 
 
 # ====================================================================
@@ -772,12 +629,12 @@ class TestMCPCallTool:
 
     def test_empty_tool_name(self):
         from infra.tool_manager.tools.mcp_tools import mcp_call_tool
-        r = mcp_call_tool(tool="")
+        r = asyncio.run(mcp_call_tool(tool=""))
         assert r["success"] is False
 
     def test_bad_json_params(self):
         from infra.tool_manager.tools.mcp_tools import mcp_call_tool
-        r = mcp_call_tool(tool="test", params="not-json")
+        r = asyncio.run(mcp_call_tool(tool="test", params="not-json"))
         assert r["success"] is False
         assert "JSON" in r["error"]
 

@@ -1,4 +1,4 @@
-"""modules/management/core/error_bus 补充测试：publish/subscribe/失败降级/钩子"""
+"""infra/error_bus 补充测试：publish/subscribe/失败降级/钩子"""
 import asyncio
 import sys
 import threading
@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import infra.error_bus as eb
-from modules.management.core.error_bus import (
+from infra.error_bus import (
     ErrorContext,
     ErrorReport,
     GlobalErrorBus,

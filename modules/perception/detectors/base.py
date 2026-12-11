@@ -11,6 +11,24 @@ import numpy as np
 from modules.perception.events.types import PerceptionEvent
 
 
+def dependency_available(module_name: str) -> bool:
+    """只探测模块是否安装，不执行 import。
+
+    whisper / torch / pyaudio 这类重依赖启动时 import 会拖慢后端（实测数秒到
+    十余秒）。检测器构造阶段只需要知道“能不能用”，真正调用时再按需 import。
+    已在 sys.modules 中的模块直接看是否被显式禁用（测试用 None 模拟缺失）。
+    """
+    import importlib.util
+    import sys
+
+    if module_name in sys.modules:
+        return sys.modules[module_name] is not None
+    try:
+        return importlib.util.find_spec(module_name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
 class PerceptionDetector(ABC):
     """感知检测器抽象基类
 

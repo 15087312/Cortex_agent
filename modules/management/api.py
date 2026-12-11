@@ -40,6 +40,7 @@ _collector = StatusCollector(_registry)
 # 1. 仪表盘总览 (Dashboard Overview)
 # ==============================================================================
 
+# @link:block FnModulesManagementApiGetDashboard_7f1a39 = Structure
 @router.get("/dashboard")
 async def get_dashboard():
     """
@@ -68,16 +69,19 @@ async def get_dashboard():
     }
 
 
+# @link:block FnModulesManagementApiRecentApiRequests_7bcd33 = Structure
 def _recent_api_requests(limit: int = 50) -> list:
     try:
         from modules.management.api_log_store import ApiLogStore
         store = ApiLogStore.get_instance()
         store.flush()
         return store.query(limit=limit, include_body=False)
-    except Exception:
+    except Exception as e:
+        logger.warning(f"读取 API 请求日志失败，仪表盘将显示空列表: {e}")
         return []
 
 
+# @link:block FnModulesManagementApiGetApiRequests_cd37cc = Structure
 @router.get("/api-requests")
 async def get_api_requests(method: str = "", path: str = "", status: int = 0,
                            limit: int = 50, offset: int = 0, since_hours: float = 0):
@@ -94,6 +98,7 @@ async def get_api_requests(method: str = "", path: str = "", status: int = 0,
     }
 
 
+# @link:block FnModulesManagementApiGetApiRequestsStats_67d278 = Structure
 @router.get("/api-requests/stats")
 async def get_api_requests_stats(since_hours: float = 0):
     """API 请求统计：总量/平均耗时/按方法/按状态"""
@@ -107,6 +112,7 @@ async def get_api_requests_stats(since_hours: float = 0):
 # 3. 模块管理 (Module Management)
 # ==============================================================================
 
+# @link:block FnModulesManagementApiGetAllModules_510413 = Structure
 @router.get("/modules")
 async def get_all_modules():
     """获取所有模块列表"""
@@ -131,6 +137,7 @@ async def get_all_modules():
     }
 
 
+# @link:block FnModulesManagementApiGetModulesStatus_2743c7 = Structure
 @router.get("/modules/status")
 async def get_modules_status():
     """获取所有模块状态详情"""
@@ -140,6 +147,7 @@ async def get_modules_status():
     }
 
 
+# @link:block FnModulesManagementApiGetModuleDetail_e9ffba = Structure
 @router.get("/modules/{module_name}")
 async def get_module_detail(
     module_name: str = Path(..., description="模块名称")
@@ -165,6 +173,7 @@ async def get_module_detail(
     }
 
 
+# @link:block FnModulesManagementApiGetOrchestration_d880bf = Structure
 @router.get("/orchestration")
 async def get_orchestration():
     """编排界面数据：Agent 定义（人设/模型/工具/覆盖）——合并内置 + 自定义 agent"""
@@ -204,6 +213,7 @@ async def get_orchestration():
     return {"success": True, "data": {"agents": agents}}
 
 
+# @link:block FnModulesManagementApiGetTodos_a9d3f3 = Structure
 @router.get("/todos")
 async def get_todos(session_id: str = ""):
     """读取指定会话的任务列表（todo 工具数据，按会话隔离）"""
@@ -211,6 +221,16 @@ async def get_todos(session_id: str = ""):
     return {"success": True, "data": {"todos": _load_todos(session_id)}}
 
 
+# @link:block FnModulesManagementApiClearTodos_f3b17c = Structure
+@router.delete("/todos")
+async def clear_todos_api(session_id: str = ""):
+    """清空指定会话的全部任务（前端"清空待办"按钮）"""
+    from infra.tool_manager.tools.todo import clear_todos
+    deleted = clear_todos(session_id)
+    return {"success": True, "data": {"deleted": deleted}}
+
+
+# @link:block FnModulesManagementApiSetTodoStatus_418284 = Structure
 @router.put("/todos/{task_id}/status")
 async def set_todo_status(task_id: str, body: dict = None, session_id: str = ""):
     """更新任务状态（前端勾选/取消完成）"""
@@ -230,6 +250,7 @@ async def set_todo_status(task_id: str, body: dict = None, session_id: str = "")
     return {"success": False, "error": {"code": "NOT_FOUND", "message": f"任务不存在: {task_id}"}}
 
 
+# @link:block FnModulesManagementApiListSkills_54193d = Structure
 @router.get("/skills")
 async def list_skills():
     """技能管理列表（含 enabled/source/metadata）"""
@@ -237,6 +258,7 @@ async def list_skills():
     return {"success": True, "data": {"skills": get_skill_manager().to_listing()}}
 
 
+# @link:block FnModulesManagementApiGetForcedSkill_86108d = Structure
 @router.get("/skills/forced")
 async def get_forced_skill():
     """获取全局强制技能配置（非空时所有对话必须使用该技能，不可切换/停用）"""
@@ -251,6 +273,7 @@ async def get_forced_skill():
     return {"success": True, "data": {"forced_skill": skill_id, "skill": skill}}
 
 
+# @link:block FnModulesManagementApiSetForcedSkill_0ad203 = Structure
 @router.put("/skills/forced")
 async def set_forced_skill(body: dict = None):
     """设置/清除全局强制技能（body: {"skill_id": "xxx"} 或 {"skill_id": ""} 清除）"""
@@ -276,6 +299,7 @@ async def set_forced_skill(body: dict = None):
     return {"success": True, "data": {"forced_skill": skill_id, "skill": skill}}
 
 
+# @link:block FnModulesManagementApiGetSkillDetail_184338 = Structure
 @router.get("/skills/{skill_id}")
 async def get_skill_detail(skill_id: str):
     """技能详情（含原文 raw_content 供编辑回填）"""
@@ -292,6 +316,7 @@ async def get_skill_detail(skill_id: str):
     }}
 
 
+# @link:block FnModulesManagementApiCreateSkill_99ab25 = Structure
 @router.post("/skills")
 async def create_skill(body: dict = None):
     """创建新技能（写 skills/<id>/SKILL.md）"""
@@ -310,6 +335,7 @@ async def create_skill(body: dict = None):
     return {"success": True, "data": {"message": msg}}
 
 
+# @link:block FnModulesManagementApiUpdateSkill_bddbd1 = Structure
 @router.put("/skills/{skill_id}")
 async def update_skill(skill_id: str, body: dict = None):
     """更新技能（改 frontmatter/正文并重载）"""
@@ -328,6 +354,7 @@ async def update_skill(skill_id: str, body: dict = None):
     return {"success": True, "data": {"message": msg}}
 
 
+# @link:block FnModulesManagementApiSetSkillEnabled_d7748a = Structure
 @router.put("/skills/{skill_id}/enabled")
 async def set_skill_enabled(skill_id: str, body: dict = None):
     """启用/禁用技能"""
@@ -339,6 +366,7 @@ async def set_skill_enabled(skill_id: str, body: dict = None):
     return {"success": True, "data": {"id": skill_id, "enabled": bool(body.get("enabled", True))}}
 
 
+# @link:block FnModulesManagementApiDeleteSkill_9a11b3 = Structure
 @router.delete("/skills/{skill_id}")
 async def delete_skill(skill_id: str):
     """删除技能（内置技能受保护）"""
@@ -349,6 +377,7 @@ async def delete_skill(skill_id: str):
     return {"success": True, "data": {"message": msg}}
 
 
+# @link:block FnModulesManagementApiReloadSkills_65666f = Structure
 @router.post("/skills/reload")
 async def reload_skills():
     """重载全部技能"""
@@ -357,6 +386,7 @@ async def reload_skills():
     return {"success": True, "data": {"count": n}}
 
 
+# @link:block FnModulesManagementApiGetRoleSkills_6f08ae = Structure
 @router.get("/config/role-skills/{role}")
 async def get_role_skills(role: str):
     """读取角色可见技能白名单"""
@@ -364,6 +394,7 @@ async def get_role_skills(role: str):
     return {"success": True, "data": {"role": role, "skills": settings.get_role_skills(role)}}
 
 
+# @link:block FnModulesManagementApiUpdateRoleSkills_3bc306 = Structure
 @router.put("/config/role-skills/{role}")
 async def update_role_skills(role: str, body: dict = None):
     """写入角色可见技能白名单（[] 或含 * 表示全部）"""
@@ -379,6 +410,7 @@ async def update_role_skills(role: str, body: dict = None):
     return {"success": True, "data": {"role": role, "skills": settings.get_role_skills(role)}}
 
 
+# @link:block FnModulesManagementApiOrchestrationPreview_835844 = Structure
 @router.post("/orchestration/preview")
 async def orchestration_preview(body: dict = None):
     """预览指定角色的实际 system prompt（应用人设/system_override 覆盖）"""
@@ -399,6 +431,7 @@ async def orchestration_preview(body: dict = None):
         return {"success": False, "error": {"code": "PREVIEW_ERROR", "message": str(e)}}
 
 
+# @link:block FnModulesManagementApiOpenFolder_b870e7 = Structure
 @router.post("/open-folder")
 async def open_folder(body: dict = None):
     """打开模型/数据文件夹（Finder）——桌宠模型 / 语音模型 等（与设置项一一对应）"""
@@ -423,6 +456,7 @@ async def open_folder(body: dict = None):
         return {"success": False, "error": {"code": "OPEN_FAILED", "message": str(e)}}
 
 
+# @link:block FnModulesManagementApiPickFolderNative_86fe23 = Structure
 def _pick_folder_native(initial_dir: str = "", prompt: str = "选择工作区文件夹") -> tuple[str, bool]:
     """跨平台呼出系统原生文件夹选择器；返回 (path, cancelled)。"""
     import subprocess
@@ -439,27 +473,44 @@ def _pick_folder_native(initial_dir: str = "", prompt: str = "选择工作区文
             init_path = ""
 
     if _sys.platform == "darwin":
-        safe_prompt = prompt.replace('"', '\\"')
+        # 通过 osascript argv 传参而非字符串拼接，彻底阻断 AppleScript 注入（含反斜杠/引号逃逸）
         if init_path:
-            safe_init = init_path.replace('"', '\\"')
-            script = f'POSIX path of (choose folder with prompt "{safe_prompt}" default location (POSIX file "{safe_init}"))'
+            script = (
+                'on run argv\n'
+                '  set p to item 1 of argv\n'
+                '  set d to item 2 of argv\n'
+                '  return POSIX path of (choose folder with prompt p default location (POSIX file d))\n'
+                'end run'
+            )
+            cmd = ["osascript", "-e", script, "--", prompt, init_path]
         else:
-            script = f'POSIX path of (choose folder with prompt "{safe_prompt}")'
-        res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=180)
+            script = (
+                'on run argv\n'
+                '  set p to item 1 of argv\n'
+                '  return POSIX path of (choose folder with prompt p)\n'
+                'end run'
+            )
+            cmd = ["osascript", "-e", script, "--", prompt]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
         if res.returncode != 0:
             return "", True
         picked = (res.stdout or "").strip().rstrip("/") or "/"
         return picked, False
 
     if _sys.platform.startswith("win"):
+        # 通过环境变量传入 prompt / init_path，彻底阻断 PowerShell 单引号注入
+        import os as _os
+        env = _os.environ.copy()
+        env["CORTEX_PICK_PROMPT"] = prompt
+        env["CORTEX_PICK_INIT"] = init_path
         ps = (
             "Add-Type -AssemblyName System.Windows.Forms; "
             "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
-            f"$d.Description = '{prompt}'; "
-            + (f"$d.SelectedPath = '{init_path}'; " if init_path else "")
-            + "if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }"
+            "$d.Description = $env:CORTEX_PICK_PROMPT; "
+            "if ($env:CORTEX_PICK_INIT) { $d.SelectedPath = $env:CORTEX_PICK_INIT }; "
+            "if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }"
         )
-        res = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=180)
+        res = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=180, env=env)
         picked = (res.stdout or "").strip()
         if not picked:
             return "", True
@@ -480,6 +531,7 @@ def _pick_folder_native(initial_dir: str = "", prompt: str = "选择工作区文
     raise RuntimeError("当前系统未检测到可用的文件夹选择对话框工具（osascript/powershell/zenity/kdialog）")
 
 
+# @link:block FnModulesManagementApiPickFolder_a6130d = Structure
 @router.post("/pick-folder")
 async def pick_folder(body: dict = None):
     """呼出系统原生文件夹选择器，供前端选择工作区目录。"""
@@ -493,6 +545,7 @@ async def pick_folder(body: dict = None):
         return {"success": False, "error": {"code": "PICK_FOLDER_FAILED", "message": str(e)}}
 
 
+# @link:block FnModulesManagementApiListVisionModels_9a768b = Structure
 @router.get("/vision-models")
 async def list_vision_models():
     """扫描本地视觉模型文件夹，返回可用模型列表"""
@@ -517,8 +570,8 @@ async def list_vision_models():
                     with open(cfg) as f:
                         c = json.load(f)
                     model_type = c.get("model_type", "")
-                except Exception as _swallowed_err:
-                    logger.debug(f"[list_vision_models] ignored Exception: {_swallowed_err}")
+                except Exception as e:
+                    logger.warning(f"[list_vision_models] 读取模型类型失败 path={cfg}: {e}")
             models.append({
                 "name": item.name,
                 "path": str(item),
@@ -528,6 +581,7 @@ async def list_vision_models():
     return {"success": True, "data": {"models": models, "dir": str(vision_dir)}}
 
 
+# @link:block FnModulesManagementApiInstallVoiceDeps_04326e = Structure
 @router.post("/install-voice-deps")
 async def install_voice_deps():
     """一键安装语音识别依赖
@@ -589,266 +643,44 @@ async def install_voice_deps():
     }
 
 
-# ── 前置组件安装（系统体检卡片用）──────────────────────────────
-# doctor 体检发现缺失后，前端按组件名调用此端点安装/下载。
-# pip 类：pyaudio/pynput/pyautogui/pyserial/openai-whisper
-# 系统二进制：flac（brew/apt/winget）、ffmpeg（brew 或下载到用户工具目录/vendor/ffmpeg）
-# 模型权重：whisper_weights（触发 whisper.load_model 下载到 ~/.cache/whisper）
-# embedding_models：由后端启动时联网下载，不适合命令行触发 → 返回提示
+# ── 前置组件安装（系统体检卡片 + 实时进度条）──────────────────────────────
+# 具体下载/安装与实时进度追踪逻辑收敛在 modules.management.component_installer。
+from modules.management.component_installer import (
+    ALL_INSTALLABLE as _ALL_INSTALLABLE,
+    ComponentInstallManager,
+    run_component_installer,
+)
 
-import shutil as _shutil
-import platform as _platform
-
-from infra.component_paths import ensure_components_on_path, tools_dir
-
-# 组件 → (安装类型, pip 包名或系统包名)
-_PIP_COMPONENTS = {
-    "pyaudio": "pyaudio",
-    "pynput": "pynput",
-    "pyautogui": "pyautogui",
-    "pyserial": "pyserial",
-    "whisper": "openai-whisper",
-}
-_PIP_IMPORTS = {
-    "pyaudio": "pyaudio",
-    "pynput": "pynput",
-    "pyautogui": "pyautogui",
-    "pyserial": "serial",
-    "whisper": "whisper",
-}
-
-# 全部可安装组件（含非 pip 类）
-_ALL_INSTALLABLE = set(_PIP_COMPONENTS.keys()) | {"flac", "ffmpeg", "whisper_weights", "embedding_models"}
+_install_manager = ComponentInstallManager()
 
 
-def _pip_install(pkg_name: str):
-    """安装 pip 包，返回 (ok, detail)。
-
-    打包态（PyInstaller）没有可用的 `python -m pip`；改用内置 pip 以 --target
-    装到 ~/.cortex/components（启动时已注入 sys.path）。开发态装进当前环境。
-    """
-    import io
-    import contextlib
-    import subprocess
-    import sys
-
-    if getattr(sys, "frozen", False):
-        target = ensure_components_on_path()
-        try:
-            from pip._internal.cli.main import main as _pip_main
-        except ImportError:
-            return False, "打包版未内置 pip，无法自动安装；请使用源码版或手动安装"
-        buf = io.StringIO()
-        try:
-            # windowed 打包版 sys.stdout/stderr 为 None，pip 直接写会崩，重定向兜住。
-            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-                _pip_main([
-                    "install", "--target", target, "--upgrade", "--no-input",
-                    "--disable-pip-version-check", pkg_name,
-                ])
-            return True, ""
-        except SystemExit as e:
-            code = e.code or 0
-            return code == 0, (buf.getvalue() or f"pip 退出码 {code}")[-300:]
-        except Exception as e:
-            return False, str(e)
-
-    proc = subprocess.run(
-        [sys.executable, "-m", "pip", "install", pkg_name, "-q"],
-        capture_output=True, text=True, timeout=180,
-    )
-    if proc.returncode == 0:
-        return True, ""
-    return False, (proc.stderr or "")[:300]
-
-
-def _install_pip_pkg(pkg_name: str, import_name: str) -> dict:
-    """安装单个 pip 包，返回 {ok, status, detail}。"""
-    import importlib
-
-    # 先检查是否已安装
-    try:
-        __import__(import_name)
-        return {"ok": True, "status": "already_installed", "detail": f"{pkg_name} 已安装"}
-    except ImportError:
-        pass
-    try:
-        ok, detail = _pip_install(pkg_name)
-    except Exception as e:
-        return {"ok": False, "status": "error", "detail": str(e)}
-    if not ok:
-        return {"ok": False, "status": "install_failed", "detail": detail}
-    importlib.invalidate_caches()
-    try:
-        __import__(import_name)
-        return {"ok": True, "status": "installed", "detail": f"{pkg_name} 安装成功"}
-    except ImportError:
-        return {"ok": False, "status": "install_failed", "detail": f"{pkg_name} 安装后 import 失败"}
-
-
-def _install_flac() -> dict:
-    """安装系统 flac 二进制。"""
-    import subprocess
-    if _shutil.which("flac"):
-        return {"ok": True, "status": "already_installed", "detail": "flac 已安装"}
-    system = _platform.system()
-    try:
-        if system == "Darwin":
-            proc = subprocess.run(["brew", "install", "flac"], capture_output=True, text=True, timeout=300)
-        elif system == "Windows":
-            proc = subprocess.run(["winget", "install", "Xiph.FLAC", "--accept-package-agreements", "--accept-source-agreements"],
-                                  capture_output=True, text=True, timeout=300)
-        else:
-            proc = subprocess.run(["sudo", "apt-get", "install", "-y", "flac"], capture_output=True, text=True, timeout=300)
-        if proc.returncode == 0 and _shutil.which("flac"):
-            return {"ok": True, "status": "installed", "detail": "flac 安装成功"}
-        return {"ok": False, "status": "install_failed", "detail": (proc.stderr or proc.stdout or "")[:300]}
-    except Exception as e:
-        return {"ok": False, "status": "error", "detail": str(e)}
-
-
-def _ffmpeg_install_dir():
-    """ffmpeg 安装目录：打包态写用户目录（应用包内只读），开发态写 vendor/ffmpeg。"""
-    import sys
-    if getattr(sys, "frozen", False):
-        return tools_dir() / "ffmpeg"
-    return PROJECT_ROOT / "vendor" / "ffmpeg"
-
-
-def _download_zip_binaries(url: str, names, dest) -> None:
-    """下载 zip 并只提取指定文件名到 dest，POSIX 下补可执行权限。"""
-    import os
-    import tempfile
-    import urllib.request
-    import zipfile
-
-    dest.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(suffix=".zip")
-    os.close(fd)
-    try:
-        urllib.request.urlretrieve(url, tmp)
-        with zipfile.ZipFile(tmp) as zf:
-            for member in zf.namelist():
-                base = os.path.basename(member)
-                if base in names:
-                    with zf.open(member) as src, open(dest / base, "wb") as dst:
-                        dst.write(src.read())
-                    os.chmod(dest / base, 0o755)
-    finally:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-
-
-def _install_ffmpeg() -> dict:
-    """安装 ffmpeg/ffprobe：macOS 优先 brew、失败则下载静态二进制；Windows 下载 zip。"""
-    import shutil as sh
-    import subprocess
-    from api.doctor import _check_ffmpeg
-
-    # 先检查是否已可用
-    if _check_ffmpeg()["ok"]:
-        return {"ok": True, "status": "already_installed", "detail": "ffmpeg 已可用"}
-    system = _platform.system()
-    dest = _ffmpeg_install_dir()
-    try:
-        if system == "Darwin":
-            if sh.which("brew"):
-                proc = subprocess.run(["brew", "install", "ffmpeg"], capture_output=True, text=True, timeout=600)
-                if proc.returncode == 0 and _check_ffmpeg()["ok"]:
-                    return {"ok": True, "status": "installed", "detail": "ffmpeg 安装成功"}
-            # 无 brew 或 brew 失败：下载静态二进制到用户目录（不依赖 Homebrew）
-            try:
-                _download_zip_binaries("https://evermeet.cx/ffmpeg/getrelease/zip", {"ffmpeg"}, dest)
-                _download_zip_binaries("https://evermeet.cx/ffmpeg/getrelease/ffprobe/zip", {"ffprobe"}, dest)
-            except Exception as e:
-                return {"ok": False, "status": "error", "detail": f"静态下载失败: {e}"}
-            if _check_ffmpeg()["ok"]:
-                return {"ok": True, "status": "installed", "detail": f"ffmpeg 下载到 {dest}"}
-            return {"ok": False, "status": "install_failed", "detail": "下载完成但 ffmpeg 未被识别"}
-        elif system == "Windows":
-            url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
-            _download_zip_binaries(url, {"ffmpeg.exe", "ffprobe.exe"}, dest)
-            if _check_ffmpeg()["ok"]:
-                return {"ok": True, "status": "installed", "detail": f"ffmpeg 下载到 {dest}"}
-            return {"ok": False, "status": "install_failed", "detail": "下载完成但 ffmpeg 未被识别"}
-        else:
-            proc = subprocess.run(["sudo", "apt-get", "install", "-y", "ffmpeg"], capture_output=True, text=True, timeout=600)
-            if proc.returncode == 0 and _check_ffmpeg()["ok"]:
-                return {"ok": True, "status": "installed", "detail": "ffmpeg 安装成功"}
-            return {"ok": False, "status": "install_failed", "detail": (proc.stderr or proc.stdout or "")[:300]}
-    except Exception as e:
-        return {"ok": False, "status": "error", "detail": str(e)}
-
-
-def _install_whisper_weights() -> dict:
-    """下载 whisper 模型权重到 ~/.cache/whisper。
-
-    打包态 whisper 已内置（spec collect_all），直接进程内 load_model 触发下载；
-    开发态同样适用（未安装 whisper 时提示先安装该组件）。
-    """
-    from pathlib import Path
-    cache_dir = Path.home() / ".cache" / "whisper"
-    if cache_dir.is_dir() and any(cache_dir.glob("*.pt")):
-        return {"ok": True, "status": "already_installed", "detail": f"Whisper 权重已缓存: {cache_dir}"}
-    try:
-        import whisper
-    except ImportError:
-        return {"ok": False, "status": "manual", "detail": "whisper 未安装，请先下载 whisper 组件"}
-    try:
-        whisper.load_model("tiny")
-        return {"ok": True, "status": "installed", "detail": "Whisper tiny 权重下载成功"}
-    except Exception as e:
-        return {"ok": False, "status": "error", "detail": str(e)}
-
-
-def _install_embedding_models() -> dict:
-    """embedding 模型由后端启动时联网下载（sentence-transformers），不适合命令行触发。"""
-    return {
-        "ok": False,
-        "status": "manual",
-        "detail": "Embedding 模型由后端启动时联网自动下载，请重启后端（联网模式）；或从发布包 data/memory/embeddings/models 目录恢复",
-    }
-
-
-_INSTALLERS = {
-    "flac": _install_flac,
-    "ffmpeg": _install_ffmpeg,
-    "whisper_weights": _install_whisper_weights,
-    "embedding_models": _install_embedding_models,
-}
-
-
+# @link:block FnModulesManagementApiInstallComponent_67afbb = Structure
 @router.post("/install-component")
 async def install_component(body: dict = None):
-    """安装单个前置组件（系统体检卡片用）。
+    """同步安装单个前置组件（兼容旧调用方）。
 
-    body: { "component": "pyaudio" | "pynput" | ... }
+    body: { "component": "pyaudio" | "pynput" | "resemblyzer" | "vision_local_deps" | ... }
     返回 { success, data: { ok, status, detail } }
     """
+    import asyncio as _asyncio
+
     component = (body or {}).get("component", "").strip()
     if not component:
         raise AppError(ErrorCode.VALIDATION_ERROR, "缺少 component 参数")
-
-    if component in _PIP_COMPONENTS:
-        result = _install_pip_pkg(_PIP_COMPONENTS[component], _PIP_IMPORTS[component])
-    elif component in _INSTALLERS:
-        result = _INSTALLERS[component]()
-    else:
+    if component not in _ALL_INSTALLABLE:
         raise AppError(ErrorCode.NOT_FOUND, f"不支持的组件: {component}")
 
+    result = await _asyncio.to_thread(run_component_installer, component)
     return {"success": result["ok"], "data": result}
 
 
+# @link:block FnModulesManagementApiInstallAllComponents_1cb8f4 = Structure
 @router.post("/install-all-components")
 async def install_all_components():
-    """一键安装全部缺失的前置组件。
-
-    先运行 doctor 体检判断缺失项，跳过已就绪的，逐个安装并聚合结果。
-    返回 { success, data: { results: [...], message } }
-    """
+    """一键安装缺失的常规前置组件（默认跳过需 4GB+ 内存的本地视觉依赖）。"""
+    import asyncio as _asyncio
     from api.doctor import run_doctor
+
     doc = run_doctor()
     checks = doc.get("data", {}).get("checks", [])
 
@@ -856,14 +688,9 @@ async def install_all_components():
     all_ok = True
     for c in checks:
         name = c.get("name", "")
-        if c.get("ok") or name not in _ALL_INSTALLABLE:
+        if c.get("ok") or name not in _ALL_INSTALLABLE or c.get("heavy_memory"):
             continue
-        if name in _PIP_COMPONENTS:
-            r = _install_pip_pkg(_PIP_COMPONENTS[name], _PIP_IMPORTS[name])
-        elif name in _INSTALLERS:
-            r = _INSTALLERS[name]()
-        else:
-            continue
+        r = await _asyncio.to_thread(run_component_installer, name)
         results.append({"component": name, **r})
         if not r["ok"]:
             all_ok = False
@@ -877,6 +704,95 @@ async def install_all_components():
     }
 
 
+# @link:block FnModulesManagementApiCreateInstallTask_4a12c8 = Structure
+@router.post("/install-tasks")
+async def create_install_task(body: dict = None):
+    """创建可观测进度的后台组件下载/安装任务（支持单选或多选）。
+
+    body: { "components": ["resemblyzer", "ffmpeg", ...] }
+    """
+    raw = (body or {}).get("components")
+    if isinstance(raw, str):
+        components = [raw]
+    elif isinstance(raw, list):
+        components = [str(x).strip() for x in raw if str(x).strip()]
+    else:
+        components = []
+
+    if not components:
+        raise AppError(ErrorCode.VALIDATION_ERROR, "缺少 components 参数，请至少选择一个组件")
+
+    mgr = _install_manager
+    try:
+        task = mgr.start_task(components)
+    except ValueError as e:
+        raise AppError(ErrorCode.VALIDATION_ERROR, str(e))
+    return {"success": True, "data": task}
+
+
+# @link:block FnModulesManagementApiListInstallTasks_91c2ef = Structure
+@router.get("/install-tasks")
+async def list_install_tasks():
+    """列出进行中及最近的组件下载任务（用于刷新页面后恢复进度条显示）。"""
+    return {"success": True, "data": {"tasks": _install_manager.list_tasks()}}
+
+
+# @link:block FnModulesManagementApiGetInstallTask_3b9d01 = Structure
+@router.get("/install-tasks/{task_id}")
+async def get_install_task(task_id: str = Path(..., description="安装任务 ID")):
+    """轮询单个组件下载/安装任务的实时进度快照。"""
+    task = _install_manager.get_task(task_id)
+    if task is None:
+        raise AppError(ErrorCode.NOT_FOUND, f"安装任务不存在: {task_id}")
+    return {"success": True, "data": task}
+
+
+# @link:block FnModulesManagementApiCancelInstallTask_8e77c0 = Structure
+@router.post("/install-tasks/{task_id}/cancel")
+async def cancel_install_task(task_id: str = Path(..., description="安装任务 ID")):
+    """取消正在进行的组件下载/安装任务。"""
+    task = _install_manager.cancel_task(task_id)
+    if task is None:
+        raise AppError(ErrorCode.NOT_FOUND, f"安装任务不存在: {task_id}")
+    return {"success": True, "data": task}
+
+
+# @link:block FnModulesManagementApiStreamInstallTask_1f5a99 = Structure
+@router.get("/install-tasks/{task_id}/stream")
+async def stream_install_task(task_id: str = Path(..., description="安装任务 ID")):
+    """SSE 实时推送组件下载/安装进度帧，直到任务进入终态。"""
+    import asyncio as _asyncio
+    import json as _json
+    from fastapi.responses import StreamingResponse
+
+    mgr = _install_manager
+    initial = mgr.get_task(task_id)
+    if initial is None:
+        raise AppError(ErrorCode.NOT_FOUND, f"安装任务不存在: {task_id}")
+
+    async def _gen():
+        snap = initial
+        last_ver = -1
+        while snap is not None:
+            if snap.get("version") != last_ver:
+                last_ver = snap.get("version", last_ver)
+                yield f"event: progress\ndata: {_json.dumps(snap, ensure_ascii=False)}\n\n"
+            if snap.get("status") not in ("pending", "running"):
+                break
+            snap = await _asyncio.to_thread(mgr.wait_for_update, task_id, last_ver, 0.8)
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+# @link:block FnModulesManagementApiRefreshModule_cc37db = Structure
 @router.post("/modules/{module_name}/refresh")
 async def refresh_module(
     module_name: str = Path(..., description="模块名称")
@@ -898,6 +814,7 @@ async def refresh_module(
 # 4. 记忆模块 (Memory Module)
 # ==============================================================================
 
+# @link:block FnModulesManagementApiGetMemoryFull_9727d3 = Structure
 @router.get("/memory")
 async def get_memory_full():
     """获取记忆模块完整信息"""
@@ -916,6 +833,7 @@ async def get_memory_full():
     }
 
 
+# @link:block FnModulesManagementApiListEvents_1c5e0b = Structure
 @router.get("/memory/events")
 async def list_events(
     limit: int = Query(50, description="返回条数"),
@@ -959,6 +877,7 @@ async def list_events(
     }
 
 
+# @link:block FnModulesManagementApiCreateEvent_26ba3e = Structure
 @router.post("/memory/events")
 async def create_event(
     fact: str = Query(..., description="事件事实"),
@@ -980,6 +899,7 @@ async def create_event(
     return {"success": True, "data": {"id": eid, "fact": fact[:100]}}
 
 
+# @link:block FnModulesManagementApiGetEvent_962e32 = Structure
 @router.get("/memory/events/{event_id}")
 async def get_event(event_id: str = Path(...)):
     """获取单个事件详情"""
@@ -1001,6 +921,7 @@ async def get_event(event_id: str = Path(...)):
     }
 
 
+# @link:block FnModulesManagementApiUpdateEvent_05a78d = Structure
 @router.put("/memory/events/{event_id}")
 async def update_event(
     event_id: str = Path(...),
@@ -1023,6 +944,7 @@ async def update_event(
     return {"success": True, "data": {"id": event_id}}
 
 
+# @link:block FnModulesManagementApiDeleteEvent_b01536 = Structure
 @router.delete("/memory/events/{event_id}")
 async def delete_event(event_id: str = Path(...)):
     """删除事件"""
@@ -1034,6 +956,7 @@ async def delete_event(event_id: str = Path(...)):
     return {"success": True, "data": {"deleted": event_id}}
 
 
+# @link:block FnModulesManagementApiGetToolSkills_cf54f0 = Structure
 @router.get("/memory/tool-skills")
 async def get_tool_skills():
     """获取工具熟练度（旧版 MemoryManager 已废弃）"""
@@ -1047,6 +970,7 @@ async def get_tool_skills():
     }
 
 
+# @link:block FnModulesManagementApiRecordToolSuccess_604fc3 = Structure
 @router.post("/memory/tool-skills/{tool_name}/success")
 async def record_tool_success(
     tool_name: str = Path(..., description="工具名称")
@@ -1058,6 +982,7 @@ async def record_tool_success(
     }
 
 
+# @link:block FnModulesManagementApiRecordToolFailure_9d4468 = Structure
 @router.post("/memory/tool-skills/{tool_name}/failure")
 async def record_tool_failure(
     tool_name: str = Path(..., description="工具名称")
@@ -1069,6 +994,7 @@ async def record_tool_failure(
     }
 
 
+# @link:block FnModulesManagementApiClearMemory_d0226c = Structure
 @router.post("/memory/clear")
 async def clear_memory(
     scope: str = Query("short_term", description="清理范围: short_term / long_term / all")
@@ -1083,6 +1009,7 @@ async def clear_memory(
     }
 
 
+# @link:block FnModulesManagementApiGetCausalGraph_ab754e = Structure
 @router.get("/causal-graph")
 async def get_causal_graph(
     time_window: str = Query("", description="时间窗口过滤，如 30d/7d/24h"),
@@ -1125,7 +1052,7 @@ async def get_causal_graph(
         events = event_store.list_events(limit=500)
         linked_events = sum(1 for e in events if e.causal_node_ids)
     except Exception as _swallowed_err:
-        logger.debug(f"[get_causal_graph] ignored Exception: {_swallowed_err}")
+        logger.warning(f"[get_causal_graph] 关联事件统计失败，仪表盘将显示 0: {_swallowed_err}")
 
     # 使用优化的统计查询
     edge_stats = graph.get_edge_stats()
@@ -1149,6 +1076,7 @@ async def get_causal_graph(
     }
 
 
+# @link:block FnModulesManagementApiGetCausalGraphMetrics_bb2985 = Structure
 @router.get("/causal-graph/metrics")
 async def get_causal_graph_metrics():
     """获取因果图监控指标（Prometheus 格式）"""
@@ -1163,6 +1091,7 @@ async def get_causal_graph_metrics():
     }
 
 
+# @link:block FnModulesManagementApiGetCausalNodeDetail_69991c = Structure
 @router.get("/causal-graph/{node_id}")
 async def get_causal_node_detail(node_id: str = Path(..., description="节点 ID")):
     """获取单个因果节点的详情（包括关联事件和因果链）"""
@@ -1178,18 +1107,17 @@ async def get_causal_node_detail(node_id: str = Path(..., description="节点 ID
     predecessors = graph.get_predecessors(node_id)
     successors = graph.get_successors(node_id)
 
-    # 关联事件
+    # 关联事件：统一走 CausalGraph.get_related_events，避免与图模块的内联重复实现
     store = EventStore.get_instance()
-    linked_events = []
-    events = store.list_events(limit=200)
-    for ev in events:
-        if node_id in (ev.causal_node_ids or []):
-            linked_events.append({
-                "id": ev.id,
-                "fact": ev.fact[:100],
-                "importance": ev.importance,
-                "type": ev.type,
-            })
+    linked_events = [
+        {
+            "id": ev.id,
+            "fact": ev.fact[:100],
+            "importance": ev.importance,
+            "type": ev.type,
+        }
+        for ev in graph.get_related_events(node_id, limit=200, store=store)
+    ]
 
     return {
         "success": True,
@@ -1209,6 +1137,7 @@ async def get_causal_node_detail(node_id: str = Path(..., description="节点 ID
     }
 
 
+# @link:block FnModulesManagementApiGetCausalTreeFromNode_61c3c8 = Structure
 @router.get("/causal-graph/tree/{node_id}")
 async def get_causal_tree_from_node(
     node_id: str = Path(..., description="锚点节点 ID"),
@@ -1230,6 +1159,7 @@ async def get_causal_tree_from_node(
     # 下钻（预测链）
     down_chains = tree.trace_down(node_id, max_depth=depth)
 
+# @link:block FnModulesManagementApiChainToDict_098776 = Structure
     def chain_to_dict(chain):
         # 过滤掉只包含锚点自身的自环链
         if len(chain.nodes) <= 1 and chain.nodes[0].id == node_id:
@@ -1251,6 +1181,7 @@ async def get_causal_tree_from_node(
     }
 
 
+# @link:block FnModulesManagementApiGetCausalWhatIf_fcc40b = Structure
 @router.get("/causal-graph/what-if/{node_id}")
 async def get_causal_what_if(
     node_id: str = Path(..., description="锚点节点 ID"),
@@ -1284,6 +1215,7 @@ async def get_causal_what_if(
         max_depth=depth,
     )
 
+# @link:block FnModulesManagementApiChainToDict_33c377 = Structure
     def chain_to_dict(chain):
         return {
             "nodes": [{"id": n.id, "label": n.label, "type": n.node_type} for n in chain.nodes],
@@ -1310,6 +1242,7 @@ async def get_causal_what_if(
 # 5. 感知模块 (Perception Module)
 # ==============================================================================
 
+# @link:block FnModulesManagementApiGetPerceptionFull_2fb23e = Structure
 @router.get("/perception")
 async def get_perception_full():
     """获取感知模块完整信息"""
@@ -1344,6 +1277,7 @@ async def get_perception_full():
         raise AppError(ErrorCode.INTERNAL_ERROR, "管理操作失败")
 
 
+# @link:block FnModulesManagementApiStartPerception_eacd5e = Structure
 @router.post("/perception/start")
 async def start_perception():
     """启动感知监控"""
@@ -1363,6 +1297,7 @@ async def start_perception():
         raise AppError(ErrorCode.INTERNAL_ERROR, "管理操作失败")
 
 
+# @link:block FnModulesManagementApiStopPerception_1a6b53 = Structure
 @router.post("/perception/stop")
 async def stop_perception():
     """停止感知监控"""
@@ -1382,6 +1317,7 @@ async def stop_perception():
         raise AppError(ErrorCode.INTERNAL_ERROR, "管理操作失败")
 
 
+# @link:block FnModulesManagementApiClearPerception_13a21d = Structure
 @router.post("/perception/clear")
 async def clear_perception():
     """清空调知池（已迁移：新架构无独立注意力池）"""
@@ -1398,6 +1334,7 @@ async def clear_perception():
 # 6. 数据库 (Database)
 # ==============================================================================
 
+# @link:block FnModulesManagementApiGetDatabaseInfo_7f487a = Structure
 @router.get("/database")
 async def get_database_info():
     """获取数据库信息"""
@@ -1431,7 +1368,7 @@ async def get_database_info():
                         "columns": columns
                     })
                 except Exception as e:
-                    logger.debug(f"读取表 {table} 信息失败: {e}")
+                    logger.warning(f"读取表 {table} 信息失败: {e}")
             conn.close()
         except Exception as e:
             logger.warning(f"读取数据库信息失败: {e}")
@@ -1460,6 +1397,7 @@ async def get_database_info():
 # 8. 信息处理 (Info Process)
 # ==============================================================================
 
+# @link:block FnModulesManagementApiGetInfoProcessStatus_cce86f = Structure
 @router.get("/info-process")
 async def get_info_process_status():
     """获取信息处理模块状态"""
@@ -1492,6 +1430,7 @@ async def get_info_process_status():
 # 9. 思维模块 (Thinking)
 # ==============================================================================
 
+# @link:block FnModulesManagementApiGetThinkingStatus_78644e = Structure
 @router.get("/thinking")
 async def get_thinking_status():
     """获取思维模块状态"""
@@ -1533,6 +1472,7 @@ async def get_thinking_status():
 # 11. 安全模块 (Security)
 # ==============================================================================
 
+# @link:block FnModulesManagementApiGetSecurityStatus_0d83c6 = Structure
 @router.get("/security")
 async def get_security_status():
     """获取安全模块状态"""
@@ -1567,6 +1507,7 @@ async def get_security_status():
 # 12. 状态检查 (Health Check)
 # ==============================================================================
 
+# @link:block FnModulesManagementApiHealthCheck_fadcb0 = Structure
 @router.get("/health")
 async def health_check():
     """健康检查"""
@@ -1585,6 +1526,7 @@ async def health_check():
     }
 
 
+# @link:block FnModulesManagementApiRoot_3c0108 = Structure
 @router.get("/")
 async def root():
     """管理API根路径"""
@@ -1609,42 +1551,11 @@ async def root():
     }
 
 
-
-
-
-# ==============================================================================
-# 14. 全局上下文管理 API
-# ==============================================================================
-
-
-@router.get("/context")
-async def get_context_status():
-    """获取全局上下文池状态 — GCM 已移除"""
-    return {"success": True, "data": {"status": "removed", "note": "GCM 已移除，此端点不再提供服务"}}
-
-
-@router.get("/context/stats")
-async def get_context_stats():
-    """获取上下文简略统计 — GCM 已移除"""
-    return {"success": True, "data": {"status": "removed"}}
-
-
-@router.get("/context/warnings")
-async def get_context_warnings(limit: int = Query(20, ge=1, le=100)):
-    """获取上下文审计警告 — GCM 已移除"""
-    return {"success": True, "data": {"warnings": [], "note": "GCM 已移除"}}
-
-
-@router.post("/context/clear-warnings")
-async def clear_context_warnings():
-    """清除上下文审计警告 — GCM 已移除"""
-    return {"success": True, "data": {"message": "GCM 已移除，无警告"}}
-
-
 # ==============================================================================
 # 13. 多模型会话监控 (Multi-Model Session Monitor)
 # ==============================================================================
 
+# @link:block FnModulesManagementApiGetSessions_fb547d = Structure
 @router.get("/sessions")
 async def get_sessions(dialog_limit: int = Query(50, ge=1, le=500)):
     """
@@ -1677,6 +1588,7 @@ async def get_sessions(dialog_limit: int = Query(50, ge=1, le=500)):
 # 14. 模型实例监控 (Model Runner Status)
 # ==============================================================================
 
+# @link:block FnModulesManagementApiGetModelRunners_491f90 = Structure
 @router.get("/models")
 async def get_model_runners():
     """
@@ -1688,7 +1600,10 @@ async def get_model_runners():
 
         all_runners = []
         for lifecycle in get_active_sessions():
-            rm = get_runner_manager(lifecycle.session_id)
+            sid = lifecycle.get("session_id") if isinstance(lifecycle, dict) else getattr(lifecycle, "session_id", "")
+            if not sid:
+                continue
+            rm = get_runner_manager(sid)
             if rm:
                 runners = rm.list_runners()
                 all_runners.extend(runners)
@@ -1712,6 +1627,7 @@ async def get_model_runners():
         return {"success": True, "data": {"runners": [], "summary": {}}}
 
 
+# @link:block FnModulesManagementApiGetSessionDialog_2f1635 = Structure
 @router.get("/sessions/{session_id}/dialog")
 async def get_session_dialog(
     session_id: str,
@@ -1725,8 +1641,9 @@ async def get_session_dialog(
 
         bb = None
         for lifecycle in get_active_sessions():
-            if lifecycle.session_id == session_id:  # type: ignore[attr-defined]
-                bb = lifecycle.blackboard  # type: ignore[attr-defined]
+            sid = lifecycle.get("session_id") if isinstance(lifecycle, dict) else getattr(lifecycle, "session_id", "")
+            if sid == session_id:
+                bb = lifecycle.get("blackboard") if isinstance(lifecycle, dict) else getattr(lifecycle, "blackboard", None)
                 break
 
         if not bb:
@@ -1749,6 +1666,7 @@ async def get_session_dialog(
         raise AppError(ErrorCode.INTERNAL_ERROR, f"获取会话对话框失败: {e}")
 
 
+# @link:block FnModulesManagementApiGetRunners_07f035 = Structure
 @router.get("/runners")
 async def get_runners():
     """
@@ -1760,7 +1678,15 @@ async def get_runners():
 
         runners = []
         for lifecycle in get_active_sessions():
-            rm = get_runner_manager(lifecycle.session_id)
+            # get_active_sessions() 实际返回 dict 列表；兼容旧版对象形式，避免
+            # 'dict' object has no attribute 'session_id' 导致整个接口 500。
+            if isinstance(lifecycle, dict):
+                lifecycle_session_id = str(lifecycle.get("session_id") or "")
+            else:
+                lifecycle_session_id = str(getattr(lifecycle, "session_id", "") or "")
+            if not lifecycle_session_id:
+                continue
+            rm = get_runner_manager(lifecycle_session_id)
             if rm:
                 try:
                     runner_list = rm.list_runners() if hasattr(rm, 'list_runners') else []
@@ -1772,10 +1698,10 @@ async def get_runners():
                                 "tier": r.get("tier", ""),
                                 "role": r.get("role", ""),
                                 "status": r.get("status", "active"),
-                                "session_id": lifecycle.session_id,
+                                "session_id": lifecycle_session_id,
                             })
                 except Exception as e:
-                    logger.debug(f"读取 runner 信息失败: {e}")
+                    logger.warning(f"读取 runner 信息失败: {e}")
 
         return {"success": True, "data": {"count": len(runners), "runners": runners}}
 
@@ -1784,6 +1710,7 @@ async def get_runners():
         raise AppError(ErrorCode.INTERNAL_ERROR, f"获取 runner 失败: {e}")
 
 
+# @link:block FnModulesManagementApiGetBusStats_bad7e5 = Structure
 @router.get("/bus")
 async def get_bus_stats(peek: bool = Query(False), peek_all: bool = Query(False)):
     """

@@ -30,6 +30,9 @@ def test_get_control_tools_large():
     assert ct.RESUME_DELEGATION_TOOL["function"]["name"] in names
     assert ct.CREATE_AGENT_TOOL["function"]["name"] in names
     assert ct.UPDATE_PERSONA_TOOL["function"]["name"] in names
+    # §139：焦点工具现在对 large 可见（此前既不在 schema 表也不在白名单）
+    assert ct.SET_MEMORY_FOCUS_TOOL["function"]["name"] in names
+    assert "set_memory_focus" in ct._CONTROL_TOOL_SCHEMAS
 
 
 def test_get_control_tools_supervisor_has_delegation_tools():
@@ -102,3 +105,12 @@ def test_inspect_delegation_schema_requires_id():
     assert "delegation_id" in props["required"]
     assert "limit" in props["properties"]
     assert "max_len" in props["properties"]
+
+
+def test_set_memory_focus_only_visible_to_large():
+    """§139：记忆焦点会改变每轮自动注入，仅 large 可见"""
+    ctrl = get_tool_permission_controller()
+    for tier in ("expert", "code_writer", "supervisor"):
+        tools = ctrl.get_control_tools(tier=tier, mode="edit", delegation_available=True)
+        names = [t["function"]["name"] for t in tools]
+        assert "set_memory_focus" not in names, tier

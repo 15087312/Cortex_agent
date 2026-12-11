@@ -79,3 +79,11 @@ def test_todo_repeated_load_returns_same_shape(iso):
     last = todo_mod._load_todos("sess_x")
     assert len(last) == len(first) == 1
     assert last[0]["content"] == "任务"
+
+
+def test_todo_file_deleted_on_clear(iso):
+    """清理会话后不再残留任务文件（磁盘无界增长回归）"""
+    todo_mod._save_todos([{"id": "t", "content": "x", "status": "pending"}], "sess_clear")
+    assert (iso / ".cortex" / "todos" / "sess_clear.json").exists()
+    assert todo_mod.clear_todos("sess_clear") == 1
+    assert not (iso / ".cortex" / "todos" / "sess_clear.json").exists()

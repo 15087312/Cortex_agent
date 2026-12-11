@@ -55,7 +55,7 @@ def generate_audit_report(limit: int = 50) -> Dict[str, Any]:
                     line = line.strip()
                     if line:
                         try: logs.append(json.loads(line))
-                        except Exception as e: logger.debug(f"审计日志行解析失败，跳过: {e}")
+                        except Exception as e: logger.warning(f"审计日志行解析失败，跳过: {e}")
         recent = logs[-limit:]
         roles: Dict[str, int] = {}
         tools: Dict[str, int] = {}
@@ -95,9 +95,9 @@ def track_changes(action: str = "history", file_path: Optional[str] = None, cont
                                 entry = json.loads(line)
                                 if not file_path or entry.get("file") == file_path:
                                     changes.append(entry)
-                            except Exception as e: logger.debug(f"变更记录行解析失败，跳过: {e}")
+                            except Exception as e: logger.warning(f"变更记录行解析失败，跳过: {e}")
         except Exception as e:
-            logger.debug(f"变更历史读取失败: {e}")
+            logger.warning(f"变更历史读取失败: {e}")
         return {"success": True, "total_changes": len(changes), "changes": changes[-30:]}
     elif action == "rollback":
         return {"error": "自动回滚需要结合 git 使用。请使用 git 相关工具。"}

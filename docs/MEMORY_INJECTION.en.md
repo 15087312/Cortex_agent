@@ -97,18 +97,16 @@ Creates TurnContext(pool)
 
 ### 4.2 Memory block logic (session-first)
 ```python
-# 1. Session memory = 【对话历史】 (injected via system prompt); event memory gated by owner_id + gating:
-#    _memory_focus always recalls / retrieve only when the session already has prior conversation turns
-#    (core/continuous_thinker._build_prompt)
-events = await retrieval.retrieve(query, owner_id=f"{tier}::{model_id}", threshold=0.10)
-
-# 2. Supplement with event memory
-events = session_events
-if self._memory_focus:            # explicit focus: always recall
-    events += retrieve_mixed(mix=self._memory_focus)
-elif session_events:              # has session memory → supplement with globally relevant events
-    events += retrieve(query=initial_question)
-# no session memory and no focus → events is empty → nothing injected
+# 1. Session memory = 【对话历史】 (injected via system prompt); event memory gated by owner_id
+#    Current implementation: core/workflow_thinker.py:513-523 (core/continuous_thinker subclasses it)
+# 2. Event memory: the selected branch REPLACES the event set (it is not appended)
+if self._memory_focus:            # explicit focus: always recall; weights allocate RESULT SLOTS per topic (>=1 each)
+    events = await retrieval.retrieve_mixed(mix=self._memory_focus, max_results=5,
+                                             threshold=0.10, owner_id=owner_id)
+elif has_conversation:            # session already has prior turns → retrieve by current question
+    events = await retrieval.retrieve(query=initial_question, owner_id=owner_id, threshold=0.10)
+else:                             # new session, no focus → nothing injected
+    events = []
 
 # 3. Formatting annotations
 【当前会话记忆】     ← session events (no dates)
@@ -220,7 +218,7 @@ The two are mutually independent and stored separately.
 - **Event memory = global memory**: events extracted by the global `EventStore`, injected into the user message as `【曾经发生的事】` (with dates + note "not the current session, for reference only, prioritize the current session's conversation").
 - **AI knows the current time**: `_build_time_context()` (model_runner.py:1334) injects `【当前时间】` + `【对话对象】` + `【上次对话】` into the system prompt.
 
-**Event memory injection gate** (`continuous_thinker._build_prompt` + `modules/thinking/chat_light/continuous_thinker._recall_memories`):
+**Event memory injection gate** (`core/workflow_thinker.py:513-523`; inherited by `core/continuous_thinker`; the lightweight `chat_light` path has no memory focus):
 ```
 if _memory_focus:               # explicit memory focus → always inject
     events = retrieve_mixed(...)
@@ -231,6 +229,7 @@ else:                           # new session (e.g. just sent "1") → no event 
 ```
 - New session, first turn (no prior conversation) → no event memory injected, avoiding pollution from irrelevant history
 - Multi-turn session (has prior conversation) → inject globally relevant event memory related to the current question (`【曾经发生的事】` + dates)
+- `SET_MEMORY_FOCUS_TOOL` is visible only to `large` (`tool_permission_controller.get_control_tools`); weights are validated (0~1, sum≈1, max 5 topics) and acknowledged; `reset=true` or empty `mix` clears focus, as do `reset_for_continuation()` / `clear_memory()` (§139).
 
 **Verified**: New session "1" → not injected; multi-turn session → globally relevant events injected; explicit focus → always injected.
 

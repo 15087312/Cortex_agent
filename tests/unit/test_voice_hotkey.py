@@ -72,9 +72,8 @@ class TestHotkeyVoiceDetector:
     def _isolate_voice_deps(self):
         """隔离语音原生依赖（pyaudio/whisper/pynput）。
 
-        构造 HotkeyVoiceDetector 会 _check_availability() → import 这些原生库，
-        在完整测试套件中 portaudio 已被其他测试初始化，二次 import 会触发原生
-        Abort（Fatal Python error）。这里 patch 掉让依赖不可用。
+        构造 HotkeyVoiceDetector 只做依赖存在性探测，不会 import 这些原生库；
+        这里仍 patch 掉，确保测试不依赖本机是否安装 portaudio/whisper。
         """
         with patch.dict("sys.modules", {
             "speech_recognition": None, "pyaudio": None, "whisper": None, "pynput": None,

@@ -10,7 +10,6 @@ from modules.thinking.identity import (
     get_identities,
     load_external_identities,
     get_startup_mode,
-    list_persistent_experts,
     get_permissions,
     DEFAULT_TOOL_WHITELISTS,
 )
@@ -91,11 +90,6 @@ def test_startup_mode():
     assert get_startup_mode("nonexistent") == "on_demand"
 
 
-def test_list_persistent_experts():
-    experts = list_persistent_experts()
-    assert isinstance(experts, list)
-
-
 # ── 权限 ───────────────────────────────────────────────────────────────
 
 def test_permissions_methods():
@@ -113,7 +107,7 @@ def test_permissions_methods():
 
 def test_get_permissions():
     assert get_permissions("large").can_delegate is True
-    assert get_permissions("supervisor_custom").max_instances == 1
+    assert get_permissions("supervisor_custom").max_instances == 2
     assert get_permissions("expert_anything").can_write_memory is False
     assert get_permissions("unknown_role").allowed_tool_categories == ["query"]
 

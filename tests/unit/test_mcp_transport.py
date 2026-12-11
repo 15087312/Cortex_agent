@@ -13,7 +13,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from infra.mcp.transport import MCPSseTransport, MCPStdioTransport, MCPToolDef
+from infra.mcp.transport import (
+    MCPSseTransport, MCPStdioTransport, MCPToolDef, _tool_input_schema,
+)
 
 
 class _LoopRunner:
@@ -66,6 +68,27 @@ class TestMCPToolDef:
         assert d.description == "desc"
         assert d.input_schema == {"a": 1}
         assert d.server_name == "s"
+
+
+class TestToolInputSchemaCompat:
+    """MCP SDK 1.x 用 inputSchema、2.x 用 input_schema；两种都要能解析。"""
+
+    def test_sdk_v1_camel_case(self):
+        schema = {"type": "object", "properties": {"a": {"type": "string"}}}
+        assert _tool_input_schema(SimpleNamespace(inputSchema=schema)) == schema
+
+    def test_sdk_v2_snake_case(self):
+        schema = {"type": "object", "properties": {"b": {"type": "number"}}}
+        assert _tool_input_schema(SimpleNamespace(input_schema=schema)) == schema
+
+    def test_dict_form(self):
+        schema = {"type": "object"}
+        assert _tool_input_schema({"inputSchema": schema}) == schema
+        assert _tool_input_schema({"input_schema": schema}) == schema
+
+    def test_missing_schema_returns_empty_dict(self):
+        assert _tool_input_schema(SimpleNamespace(name="x")) == {}
+        assert _tool_input_schema(None) == {}
 
 
 class TestMCPStdioTransport:

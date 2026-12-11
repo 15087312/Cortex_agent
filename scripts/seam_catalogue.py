@@ -58,7 +58,7 @@ import argparse
 import ast
 import json
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -451,10 +451,15 @@ class Scanner:
                 top_names.add(node.target.id)
         for node in tree.body:
             if isinstance(node, ast.FunctionDef):
+                literals = _capability_literals(node) | self._port_literals(node)
                 acc = self._module_accessor(node, module, here, top_names)
                 if acc:
+                    # 端口优先优先于 module_singleton：有些访问器（如 get_security_port）
+                    # 为了测试接管保留了一个模块级 override 变量的提前 return，
+                    # 只看"是否交出模块级名字"会误判成单例入口，掩盖它真查端口的事实。
+                    if len(literals) == 1:
+                        acc = replace(acc, kind="port_first")
                     self._add(acc)
-                literals = _capability_literals(node) | self._port_literals(node)
                 if len(literals) == 1:
                     # 只经一个端口取用才算「端口优先访问器」；经多个的分不清属于哪条，
                     # 宁可不归类（它们照旧进 port_consumers，所以端口不会显示成死的）。

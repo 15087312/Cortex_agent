@@ -1018,6 +1018,10 @@ export const useChatStore = defineStore('chat', () => {
     return true
   }
 
+  function clearTodos() {
+    todos.value = []
+  }
+
   function resetProjections() {
     Object.keys(_projSeq).forEach(k => { delete _projSeq[k] })
     projections.value = {}
@@ -1120,7 +1124,7 @@ export const useChatStore = defineStore('chat', () => {
     messages, processing, currentModel, streamingIdx, hint, elapsed,
     stopped: _stopped, processingSid, runners, traces, streamTail, processFlow, processSnapshot, trajectory,
     projections, todos, tokenUsage, contextTokens, contextWindowSize,
-    applyProjection, applyRunnerSnapshot, loadProjections, resetProjections,
+    applyProjection, applyRunnerSnapshot, loadProjections, resetProjections, clearTodos,
     pendingRequests, hasPendingRequest, applyPendingRequests, resetPending,
     init, switchToSession, loadOlderHistory, hasMoreHistory, historyLoading, historyExhausted,
     addMessage, addThinkingStep, addProcessStep,

@@ -98,11 +98,13 @@ class CausalTree:
     """因果树：抽象节点 → 具体事件的桥梁"""
 
 # @link:block FnModulesMemoryCausalTreeInit_7e0257 = Structure
-    def __init__(self, graph: CausalGraph = None):
+    def __init__(self, graph: CausalGraph = None, store=None):
         self._graph = graph or CausalGraph.get_instance()
+        self._store = store
         # 缓存：key → CacheEntry(value, version, expires_at)
         self._cache: Dict[str, CacheEntry] = {}
         self._cache_ttl = 300.0  # 5 分钟 TTL
+        self._max_cache_size = 512
 
 # @link:block FnModulesMemoryCausalTreeGetCacheKey_9a7a56 = Structure
     def _get_cache_key(self, method: str, **kwargs) -> str:
@@ -131,11 +133,19 @@ class CausalTree:
 
 # @link:block FnModulesMemoryCausalTreeSetCache_95cbde = Structure
     def _set_cache(self, key: str, value: Any, version: int):
-        """设置缓存"""
+        """设置缓存（带容量上限与过期清理）"""
+        now = time.time()
+        if len(self._cache) >= self._max_cache_size:
+            expired = [k for k, v in self._cache.items() if now > v.expires_at]
+            for k in expired:
+                self._cache.pop(k, None)
+            while len(self._cache) >= self._max_cache_size:
+                oldest = next(iter(self._cache))
+                self._cache.pop(oldest, None)
         self._cache[key] = CacheEntry(
             value=value,
             version=version,
-            expires_at=time.time() + self._cache_ttl,
+            expires_at=now + self._cache_ttl,
         )
 
 # @link:block FnModulesMemoryCausalTreeInvalidateCache_89e218 = Structure
@@ -207,8 +217,11 @@ class CausalTree:
 # @link:block FnModulesMemoryCausalTreeCollectEvidence_22f39b = Structure
     def _collect_evidence(self, node_id: str, limit: int) -> List[EvidenceItem]:
         """收集节点关联的所有具体事件"""
-        from modules.memory.event_store import EventStore
-        store = EventStore.get_instance()
+        if self._store is not None:
+            store = self._store
+        else:
+            from modules.memory.event_store import EventStore
+            store = EventStore.get_instance()
 
         all_events = store.list_events(limit=500)
         evidence = []
@@ -316,13 +329,22 @@ class CausalTree:
             time_window: 可选，时间窗口（如"30d", "7d"）— 只遍历该时间范围内的边
         """
         # 检查缓存
-        cache_key = self._get_cache_key("trace_up", node_id=node_id, max_depth=max_depth, time_window=time_window)
+        cache_key = self._get_cache_key(
+            "trace_up",
+            node_id=node_id,
+            max_depth=max_depth,
+            min_confidence=min_confidence,
+            time_window=time_window,
+        )
         node = self._graph.get_node(node_id)
         if node:
             cached = self._get_cached(cache_key, node.version)
-            if cached:
+            if cached is not None:
                 logger.debug(f"[CausalTree] 命中 trace_up 缓存：{node_id}")
-                return cached
+                return [
+                    CausalChain(nodes=list(c.nodes), edges=list(c.edges), confidence=c.confidence, direction=c.direction)
+                    for c in cached
+                ]
 
         chains: List[CausalChain] = []
         self._dfs_up(node_id, [], [], max_depth, min_confidence, chains, set(), time_window)
@@ -330,7 +352,10 @@ class CausalTree:
         # 写入缓存
         if node:
             self._set_cache(cache_key, chains, node.version)
-        return chains
+        return [
+            CausalChain(nodes=list(c.nodes), edges=list(c.edges), confidence=c.confidence, direction=c.direction)
+            for c in chains
+        ]
 
 # @link:block FnModulesMemoryCausalTreeTraceDown_ebdb44 = Structure
     def trace_down(
@@ -349,13 +374,22 @@ class CausalTree:
             time_window: 可选，时间窗口（如"30d", "7d"）— 只遍历该时间范围内的边
         """
         # 检查缓存
-        cache_key = self._get_cache_key("trace_down", node_id=node_id, max_depth=max_depth, time_window=time_window)
+        cache_key = self._get_cache_key(
+            "trace_down",
+            node_id=node_id,
+            max_depth=max_depth,
+            min_confidence=min_confidence,
+            time_window=time_window,
+        )
         node = self._graph.get_node(node_id)
         if node:
             cached = self._get_cached(cache_key, node.version)
-            if cached:
+            if cached is not None:
                 logger.debug(f"[CausalTree] 命中 trace_down 缓存：{node_id}")
-                return cached
+                return [
+                    CausalChain(nodes=list(c.nodes), edges=list(c.edges), confidence=c.confidence, direction=c.direction)
+                    for c in cached
+                ]
 
         chains: List[CausalChain] = []
         self._dfs_down_legacy(node_id, [], [], max_depth, min_confidence, chains, set(), time_window)
@@ -363,7 +397,10 @@ class CausalTree:
         # 写入缓存
         if node:
             self._set_cache(cache_key, chains, node.version)
-        return chains
+        return [
+            CausalChain(nodes=list(c.nodes), edges=list(c.edges), confidence=c.confidence, direction=c.direction)
+            for c in chains
+        ]
 
 # @link:block FnModulesMemoryCausalTreeDfsUp_6c4b4a = Structure
     def _dfs_up(self, node_id, path_nodes, path_edges, max_depth, min_confidence, results, visited, time_window=None):
@@ -484,27 +521,31 @@ class CausalTree:
             node_id=node_id,
             hypothetical_edge=hypothetical_edge.to_dict() if hypothetical_edge else None,
             max_depth=max_depth,
+            min_confidence=min_confidence,
             time_window=time_window,
         )
         node = self._graph.get_node(node_id)
         if node:
             cached = self._get_cached(cache_key, node.version)
-            if cached:
+            if cached is not None:
                 logger.debug(f"[CausalTree] 命中 what_if 缓存：{node_id}")
-                return cached
+                return [
+                    CausalChain(nodes=list(c.nodes), edges=list(c.edges), confidence=c.confidence, direction=c.direction)
+                    for c in cached
+                ]
 
         chains = []
         # 先处理假设边（起点在锚点）
         if hypothetical_edge and hypothetical_edge.from_id == node_id:
             target = self._graph.get_node(hypothetical_edge.to_id)
-            if target:
+            if target and node:
                 chains.append(CausalChain(
-                    nodes=[node, target],  # type: ignore[list-item]
+                    nodes=[node, target],
                     edges=[hypothetical_edge],
                     direction="forward",
                     confidence=hypothetical_edge.confidence,
                 ))
-                # 从目标节点继续向下遍历
+                # 从目标节点继续向下遍历（不原地修改子链，防止污染缓存）
                 sub_chains = self.trace_down(
                     hypothetical_edge.to_id,
                     max_depth=max_depth - 1,
@@ -512,9 +553,12 @@ class CausalTree:
                     time_window=time_window,
                 )
                 for sc in sub_chains:
-                    sc.nodes.insert(0, node)  # type: ignore[arg-type]
-                    sc.edges.insert(0, hypothetical_edge)
-                    chains.append(sc)
+                    chains.append(CausalChain(
+                        nodes=[node, *sc.nodes],
+                        edges=[hypothetical_edge, *sc.edges],
+                        direction=sc.direction,
+                        confidence=sc.confidence,
+                    ))
 
         # 处理锚点的现有下游边
         existing = self.trace_down(
@@ -535,10 +579,13 @@ class CausalTree:
                 unique_chains.append(c)
         unique_chains.sort(key=lambda c: c.confidence, reverse=True)
 
-        # 写入缓存
+        # 写入缓存并返回去重排序后的结果
         if node:
-            self._set_cache(cache_key, chains, node.version)
-        return chains
+            self._set_cache(cache_key, unique_chains, node.version)
+        return [
+            CausalChain(nodes=list(c.nodes), edges=list(c.edges), confidence=c.confidence, direction=c.direction)
+            for c in unique_chains
+        ]
 
 # @link:block FnModulesMemoryCausalTreeDfsWhatIf_b5dcd5 = Structure
     def _dfs_what_if(

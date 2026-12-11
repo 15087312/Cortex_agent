@@ -4,7 +4,14 @@
 使用 OpenAI 兼容 API（DeepSeek）调用云端 7B 级模型。
 """
 from typing import Dict, List, Optional, Any
-from .base_model import BaseModelClient, ToolCall, ChatMessage, ChatResponse
+from .base_model import (
+    BaseModelClient,
+    ToolCall,
+    ChatMessage,
+    ChatResponse,
+    attach_turn_images_to_api_messages,
+    consume_turn_images_for_tier,
+)
 from config.settings import settings
 from utils.logger import setup_logger
 from utils.error_reporter import report_api_error, report_exception
@@ -58,7 +65,7 @@ class SmallModelClient(BaseModelClient):
             self._api_format = tier_cfg["api_format"]
         # 接线 config.providers 格式层（headers/请求体/URL 归一化统一由 Provider 负责）
         from config.providers.registry import get_provider
-        self._provider = get_provider(self.model_name, key, url, self._api_format, settings.SMALL_MODEL_PROVIDER)
+        self._provider = get_provider(self.model_name, self.api_key, self.api_url, self._api_format, settings.SMALL_MODEL_PROVIDER)
         # 注入 OpenRouter 路由的上游供应商偏好（设置页「OpenRouter 供应商」，仅 openrouter 生效）
         self._provider.openrouter_supplier = settings.SMALL_MODEL_OPENROUTER_SUPPLIER
         self._chat_url = self._provider.chat_url()
@@ -66,13 +73,11 @@ class SmallModelClient(BaseModelClient):
 # @link:block FnInfraModelSmallModelClientFromConfig_7a72be = Structure
     @classmethod
     def from_config(cls) -> 'SmallModelClient':
-        """从配置创建实例"""
+        """从配置创建实例（不提前注入 LARGE_MODEL_* 覆盖，保证 SMALL_MODEL_PROVIDER 生效）"""
         return cls(
             model_name=settings.SMALL_MODEL_NAME,
             max_tokens=512,
             temperature=0.3,
-            api_key=settings.SMALL_MODEL_API_KEY or settings.LARGE_MODEL_API_KEY,
-            api_url=settings.SMALL_MODEL_API_URL or settings.LARGE_MODEL_API_URL,
         )
 
     # @link:block SMALL_Chat_Emit = Loop(Guard · Throttle) · Emit
@@ -105,6 +110,11 @@ class SmallModelClient(BaseModelClient):
                 # thinking 模型工具循环需要把推理回传；OpenRouter 也接受该字段别名
                 d["reasoning_content"] = msg.reasoning_content
             api_messages.append(d)
+
+        # 小模型（expert 档）直连多模态图片：受 SMALL_MODEL_ENABLE_IMAGE 开关控制
+        turn_images = consume_turn_images_for_tier("expert")
+        if turn_images:
+            attach_turn_images_to_api_messages(api_messages, self._api_format, turn_images)
 
         if model != self._provider.model_name:
             self._provider.model_name = model
@@ -219,12 +229,11 @@ class SmallModelClient(BaseModelClient):
                             return "\n".join(texts).strip() if texts else ""
                         choices = data.get("choices", [])
                         if choices:
-                            message = choices[0].get("message", {})
-                            content = message.get("content", "").strip()
-                            # 处理 Reasoner 模型响应：content 为空时用 reasoning_content 兜底
-                            #（需正式输出的场景调用方可传 fallback_to_reasoning=False，避免思维链当结果）
+                            message = choices[0].get("message") or {}
+                            content = (message.get("content") or "").strip()
+                            # 处理 Reasoner 模型响应：content 为空/null 时用 reasoning_content 兜底
                             if not content and fallback_to_reasoning and "reasoning_content" in message:
-                                reasoning = message.get("reasoning_content", "")
+                                reasoning = message.get("reasoning_content") or ""
                                 if reasoning:
                                     content = reasoning.strip()
                             return content

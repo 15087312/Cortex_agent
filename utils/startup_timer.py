@@ -24,11 +24,6 @@ def mark(label: str) -> None:
         pass
 
 
-# @link:block FnUtilsStartupTimerElapsedSinceT0_1a3e46 = Structure
-def elapsed_since_t0() -> float:
-    return time.perf_counter() - _T0
-
-
 # @link:block FnUtilsStartupTimerReport_61f85d = Structure
 def report(title: str = "启动耗时") -> None:
     """打印阶段耗时汇总表到 stderr（不干扰正常 stdout 输出）。"""

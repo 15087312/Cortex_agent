@@ -16,6 +16,7 @@
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -95,14 +96,31 @@ def _check_llm_keys() -> Dict[str, Any]:
 def _check_vision_keys() -> Dict[str, Any]:
     from config.settings import settings
 
-    if getattr(settings, "VISION_API_KEY", "") and getattr(settings, "VISION_API_URL", ""):
-        return {"ok": True, "severity": "required", "detail": "视觉模型密钥已配置（图片/视频识别依赖）"}
+    if getattr(settings, "effective_vision_api_key", "") and getattr(settings, "effective_vision_api_url", ""):
+        return {"ok": True, "severity": "required", "detail": "云端视觉模型密钥已配置（按需识图/视频理解依赖）"}
     return {
         "ok": False,
-        "severity": "required",
-        "detail": "未配置视觉密钥（图片/视频识别不可用）",
-        "fix": "设置页 → 视觉模型，填 VISION_API_KEY / VISION_API_URL",
+        "severity": "optional",
+        "detail": "未配置云端视觉密钥（按需识图/视频理解不可用）",
+        "fix": "设置页 → 感知 → 视觉模型，填 VISION_API_KEY / VISION_API_URL",
     }
+
+
+# @link:block FnApiDoctorCheckResemblyzer_7e91a2 = Structure
+def _check_resemblyzer() -> Dict[str, Any]:
+    """声纹识别神经编码器（可选；未安装时自动使用内置声学回退编码器）。"""
+    try:
+        import resemblyzer  # noqa: F401
+        ver = getattr(resemblyzer, "__version__", "")
+        return {"ok": True, "severity": "optional", "detail": f"神经声纹编码器已就绪: resemblyzer {ver}".strip()}
+    except Exception as e:
+        logger.debug("[doctor] resemblyzer 不可用: %s", e)
+        return {
+            "ok": False,
+            "severity": "optional",
+            "detail": "resemblyzer 未安装（当前使用内置轻量声学声纹回退，精度略低于神经模型）",
+            "fix": "可按需勾选下载 resemblyzer 升级神经 d-vector 声纹精度",
+        }
 
 
 # @link:block FnApiDoctorCheckWhisperWeights_b63c35 = Structure
@@ -121,8 +139,8 @@ def _check_whisper_weights() -> Dict[str, Any]:
 
 # @link:block FnApiDoctorEmbeddingRoots_07a830 = Structure
 def _embedding_roots() -> List[Path]:
-    """Embedding 模型的候选根目录：打包态用 _MEIPASS，开发态用项目根。"""
-    meipass = os.environ.get("_MEIPASS") or ""
+    """Embedding 模型的候选根目录：打包态用 sys._MEIPASS，开发态用项目根。"""
+    meipass = (getattr(sys, "_MEIPASS", "") or "").strip()
     if meipass:
         return [Path(meipass)]
     return [Path(__file__).resolve().parents[1]]
@@ -142,6 +160,23 @@ def _check_embedding_models() -> Dict[str, Any]:
     }
 
 
+# 每个检查项的静态元数据（供前端「设置 → 系统」展示可下载性、体积/内存提示与分类）
+_CHECK_META: Dict[str, Dict[str, Any]] = {
+    "ffmpeg": {"installable": True, "category": "core", "size_hint": "~60 MB", "heavy_memory": False},
+    "llm_keys": {"installable": False, "category": "config", "size_hint": "", "heavy_memory": False},
+    "vision_keys": {"installable": False, "category": "config", "size_hint": "", "heavy_memory": False},
+    "embedding_models": {"installable": True, "category": "model", "size_hint": "~470 MB", "heavy_memory": False},
+    "whisper": {"installable": True, "category": "voice", "size_hint": "~15 MB", "heavy_memory": False},
+    "pyaudio": {"installable": True, "category": "voice", "size_hint": "~5 MB", "heavy_memory": False},
+    "pynput": {"installable": True, "category": "desktop", "size_hint": "~2 MB", "heavy_memory": False},
+    "pyautogui": {"installable": True, "category": "desktop", "size_hint": "~5 MB", "heavy_memory": False},
+    "pyserial": {"installable": True, "category": "desktop", "size_hint": "~2 MB", "heavy_memory": False},
+    "flac": {"installable": True, "category": "voice", "size_hint": "~3 MB", "heavy_memory": False},
+    "whisper_weights": {"installable": True, "category": "voice", "size_hint": "~75 MB", "heavy_memory": False},
+    "resemblyzer": {"installable": True, "category": "voice", "size_hint": "~40 MB", "heavy_memory": False},
+}
+
+
 # @link:block FnApiDoctorRunDoctor_500fb1 = Structure
 def run_doctor() -> Dict[str, Any]:
     """执行全部体检，永不抛异常。"""
@@ -154,7 +189,15 @@ def run_doctor() -> Dict[str, Any]:
         except Exception as e:  # 单项异常不拖垮整体
             logger.debug("[doctor] %s 检查异常: %s", name, e)
             item = {"ok": False, "severity": "optional", "detail": f"检查失败: {e}"}
-        checks.append({"name": name, **item})
+        meta = _CHECK_META.get(name, {})
+        checks.append({
+            "name": name,
+            "installable": bool(meta.get("installable", False)),
+            "category": meta.get("category", "other"),
+            "size_hint": meta.get("size_hint", ""),
+            "heavy_memory": bool(meta.get("heavy_memory", False)),
+            **item,
+        })
 
     _add("ffmpeg", _check_ffmpeg)
     _add("llm_keys", _check_llm_keys)
@@ -167,6 +210,7 @@ def run_doctor() -> Dict[str, Any]:
     _add("pyserial", _check_import, import_name="serial", pkg_name="pyserial", capability="串口/硬件输入")
     _add("flac", _check_flac)
     _add("whisper_weights", _check_whisper_weights)
+    _add("resemblyzer", _check_resemblyzer)
 
     required_failed = [c for c in checks if not c["ok"] and c["severity"] == "required"]
     return {

@@ -126,7 +126,7 @@ class WSClient:
                         data = await resp.json()
                         return data.get("data", {}).get("session_id", str(uuid.uuid4()))
         except Exception as e:
-            logger.debug("Session creation failed, falling back to local UUID: %s", e)
+            logger.warning("后端会话创建失败，改用本地 UUID（后端可能无会话状态）: %s", e)
         return str(uuid.uuid4())
 
     # ── 接收循环（唯一对 _ws.receive() 的调用者）──

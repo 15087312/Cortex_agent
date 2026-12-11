@@ -96,24 +96,13 @@ class ContextController:
         if not text:
             return 0
         encoding = self._resolve_encoding(model)
-        return len(encoding.encode(text))
+        return len(encoding.encode(text, disallowed_special=()))
 
 # @link:block FnModulesThinkingContextControllerEstimateTokens_a1ae15 = Structure
     def estimate_tokens(self, text: str) -> int:
         """count_tokens 的便捷别名（与 CompressionEngine.estimate_tokens 同名，
         便于新旧调用方平滑迁移）。默认编码，不区分模型。"""
         return self.count_tokens(text)
-
-# @link:block FnModulesThinkingContextControllerTokenize_4a9e2e = Structure
-    def tokenize(self, text: str, model: str = "") -> List[int]:
-        """返回 tokens 的整数 id 列表（供调试/更细粒度分析）。
-
-        基于 tiktoken 真实编码；未安装或失败时直接抛异常，不回退 UTF-8 字节。
-        """
-        if not text:
-            return []
-        encoding = self._resolve_encoding(model)
-        return encoding.encode(text)
 
 # @link:block FnModulesThinkingContextControllerCountMessagesTokens_386432 = Structure
     def count_messages_tokens(self, messages: List[Dict[str, Any]], model: str = "") -> int:
@@ -132,8 +121,8 @@ class ContextController:
             role = str(m.get("role", "user"))
             content = m.get("content", "") or ""
             total += self.TOKENS_PER_MESSAGE
-            total += len(encoding.encode(role))
-            total += len(encoding.encode(str(content)))
+            total += len(encoding.encode(role, disallowed_special=()))
+            total += len(encoding.encode(str(content), disallowed_special=()))
         return total
 
     # ── 向后兼容（原 ContextController 接口） ──────────────────────────

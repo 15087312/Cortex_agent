@@ -73,6 +73,43 @@ def _is_electron(app_name: str) -> bool:
     return False
 
 
+# @link:block FnInfraToolManagerToolsListWindowsMacosQuartzFallback_72a104 = Structure
+def _list_windows_macos_quartz(only_active: bool = False) -> Dict[str, Any]:
+    """macOS 无辅助功能权限时的 Quartz 回退：列出可见桌面窗口（无需 Accessibility 授权）。"""
+    import Quartz  # type: ignore[import-not-found]
+
+    raw = Quartz.CGWindowListCopyWindowInfo(
+        Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements,
+        Quartz.kCGNullWindowID,
+    )
+    result: List[Dict[str, Any]] = []
+    seen_apps: set = set()
+    for idx, w in enumerate(raw or []):
+        if int(w.get("kCGWindowLayer", 0) or 0) != 0:
+            continue
+        app_name = str(w.get("kCGWindowOwnerName") or "").strip()
+        if not app_name or app_name in seen_apps:
+            continue
+        seen_apps.add(app_name)
+        is_active = len(result) == 0  # CGWindowList 按前景 Z-order 排列，首个正常层窗口即前台应用
+        if only_active and not is_active:
+            continue
+        title = str(w.get("kCGWindowName") or "").strip()
+        result.append({
+            "app": app_name,
+            "title": title,
+            "active": is_active,
+            "type": "electron" if _is_electron(app_name) else "native",
+        })
+    return {
+        "success": True,
+        "windows": result,
+        "count": len(result),
+        "backend": "macos_quartz_fallback",
+        "hint": "当前未开启 macOS 辅助功能权限，已通过 Quartz 列出可见窗口（标题可能受屏幕录制权限限制）。",
+    }
+
+
 # @link:block FnInfraToolManagerToolsListWindowsListWindows_2e7469 = Structure
 @ToolRegistry.register(
     "list_windows",
@@ -105,15 +142,21 @@ def list_windows(only_active: bool = False) -> Dict[str, Any]:
     Returns:
         包含窗口列表的字典
     """
+    windows = None
+    tp_error = ""
     try:
         import touchpoint as tp
-    except ImportError:
-        return {"success": False, "error": "touchpoint 未安装"}
-
-    try:
         windows = tp.windows()
     except Exception as e:
-        return {"success": False, "error": f"获取窗口列表失败: {e}"}
+        tp_error = str(e)
+
+    if windows is None:
+        if sys.platform == "darwin":
+            try:
+                return _list_windows_macos_quartz(only_active=only_active)
+            except Exception as qe:
+                logger.debug(f"[list_windows] Quartz 回退失败: {qe}")
+        return {"success": False, "error": f"获取窗口列表失败: {tp_error}"}
 
     if not windows:
         return {"success": True, "windows": [], "message": "未检测到任何窗口"}

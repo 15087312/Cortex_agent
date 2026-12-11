@@ -336,7 +336,8 @@ class TestMain:
         monkeypatch.setattr(sms.sys, "stdin", iter(lines))
         sms.main()
         msgs = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
-        assert len(msgs) == 3  # initialize + tools/list + tools/call；invalid/unknown 跳过、initialized 无响应
+        assert len(msgs) == 4  # initialize + tools/list + tools/call + unknown(-32601)；invalid 跳过、initialized 无响应
         assert msgs[0]["result"]["serverInfo"]["name"] == "screen_monitor"
         assert {t["name"] for t in msgs[1]["result"]["tools"]} & {"analyze_ui_elements"}
         assert msgs[2]["result"]["isError"] is True
+        assert msgs[3]["error"]["code"] == -32601

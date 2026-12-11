@@ -35,7 +35,7 @@ def apply(enabled: bool) -> bool:
         logger.debug("[防休眠] 仅 macOS 支持")
         return False
     with _lock:
-        if enabled and _proc is None:
+        if enabled and (_proc is None or _proc.poll() is not None):
             try:
                 _proc = subprocess.Popen(
                     ["caffeinate", "-dimsu"],
@@ -53,8 +53,14 @@ def apply(enabled: bool) -> bool:
                     _proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     _proc.kill()
-            except Exception as _swallowed_err:
-                logger.debug(f"[apply] ignored Exception: {_swallowed_err}")
+                    try:
+                        _proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
+            except Exception as e:
+                # 进程可能仍在防休眠，_proc 置 None 会让状态查询误报"已关闭"
+                logger.warning(f"[防休眠] 停止 caffeinate 失败，进程可能仍在运行: {e}", exc_info=True)
+                return False
             _proc = None
             logger.info("[防休眠] 已关闭")
         return True

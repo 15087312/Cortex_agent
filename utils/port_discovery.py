@@ -9,6 +9,7 @@
 import json
 import os
 import socket
+import tempfile
 import urllib.request
 from utils.logger import setup_logger
 
@@ -48,13 +49,32 @@ def pick_free_port(preferred: int = 8080) -> int:
 
 # @link:block FnUtilsPortDiscoverySaveBackendPort_eb9a10 = Structure
 def save_backend_port(port: int) -> None:
-    """把当前后端端口写入发现文件（供前端代理/WS/pet 读取）"""
+    """把当前后端端口原子写入发现文件（供前端代理/WS/pet 读取）"""
+    tmp_path = None
     try:
-        os.makedirs(os.path.dirname(_PORT_FILE), exist_ok=True)
-        with open(_PORT_FILE, "w", encoding="utf-8") as f:
-            json.dump({"port": int(port)}, f)
-    except Exception as _swallowed_err:
-        logger.debug(f"[save_backend_port] ignored Exception: {_swallowed_err}")
+        parent_dir = os.path.dirname(_PORT_FILE)
+        os.makedirs(parent_dir, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".backend_port_", suffix=".tmp", dir=parent_dir)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"port": int(port)}, f)
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        os.replace(tmp_path, _PORT_FILE)
+        tmp_path = None
+    except Exception as e:
+        # 端口文件写不进去 → 前端代理/WS/桌宠会静默连默认 8080（实际端口可能已回退）
+        logger.warning(f"[save_backend_port] 端口发现文件写入失败，前端可能连错端口 {_PORT_FILE} -> {port}: {e}", exc_info=True)
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 # @link:block FnUtilsPortDiscoveryReadBackendPort_c85ebd = Structure

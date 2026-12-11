@@ -37,15 +37,19 @@ def _is_private_ip(hostname: str) -> bool:
                 ip = ipaddress.ip_address(sockaddr[0])
             except ValueError:
                 continue
-            # IPv4：内网/环回/链路本地（含云元数据 169.254.169.254）
+            # IPv6 映射 IPv4（如 ::ffff:127.0.0.1 / ::ffff:169.254.169.254）先解包再按 IPv4 校验
+            mapped = getattr(ip, "ipv4_mapped", None)
+            if ip.version == 6 and mapped is not None:
+                ip = mapped
+            # IPv4：内网/环回/链路本地/未指定（含云元数据 169.254.169.254 与 0.0.0.0）
             if ip.version == 4:
-                if ip.is_private or ip.is_loopback or ip.is_link_local:
+                if ip.is_private or ip.is_loopback or ip.is_link_local or getattr(ip, "is_unspecified", False):
                     return True
                 if str(ip) == "169.254.169.254":
                     return True
-            # IPv6：只认 ULA（fc00::/7）与 link-local（fe80::/10）——排除 is_private 误报的 2001::/32
+            # IPv6：只认环回/链路本地/未指定(::)/ULA（fc00::/7）——排除 is_private 误报的 2001::/32
             else:
-                if ip.is_loopback or ip.is_link_local:
+                if ip.is_loopback or ip.is_link_local or getattr(ip, "is_unspecified", False):
                     return True
                 if ip in ipaddress.ip_network("fc00::/7"):
                     return True
@@ -83,10 +87,10 @@ async def web_fetch(
     if not url or not url.startswith(("http://", "https://")):
         return {"error": "URL 必须以 http:// 或 https:// 开头"}
 
-    # SEC: SSRF 防护 — 检查目标是否为内网地址
+    # SEC: SSRF 防护 — 检查目标是否为内网地址（空主机名 fail-closed）
     parsed = urlparse(url)
-    if parsed.hostname and _is_private_ip(parsed.hostname):
-        return {"error": f"禁止访问内网地址: {parsed.hostname}"}
+    if not parsed.hostname or _is_private_ip(parsed.hostname):
+        return {"error": f"禁止访问内网地址: {parsed.hostname or url}"}
 
     method = method.upper().strip()
     if method not in ("GET", "POST"):
@@ -94,6 +98,8 @@ async def web_fetch(
 
 # @link:block FnInfraToolManagerToolsWebFetchDoFetch_9c0947 = Structure
     def _do_fetch():
+        from urllib.parse import urljoin
+
         parsed_headers = {}
         if headers:
             import json
@@ -102,17 +108,55 @@ async def web_fetch(
             except json.JSONDecodeError:
                 return {"error": "headers 参数必须是有效的 JSON 字典字符串"}
 
-        resp = requests.request(
-            method=method,
-            url=url,
-            data=data if method == "POST" else None,
-            headers=parsed_headers,
-            timeout=REQUEST_TIMEOUT,
-            allow_redirects=True,
-        )
+        current_url = url
+        current_method = method
+        current_data = data if method == "POST" else None
+        resp = None
+        for _ in range(6):
+            resp = requests.request(
+                method=current_method,
+                url=current_url,
+                data=current_data,
+                headers=parsed_headers,
+                timeout=REQUEST_TIMEOUT,
+                allow_redirects=False,
+                stream=True,
+            )
+            if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+                next_url = urljoin(current_url, resp.headers["location"])
+                resp.close()
+                np = urlparse(next_url)
+                if np.scheme not in ("http", "https") or not np.hostname or _is_private_ip(np.hostname):
+                    return {"error": f"禁止重定向到内网或非法地址: {next_url}"}
+                current_url = next_url
+                if resp.status_code in (301, 302, 303):
+                    current_method = "GET"
+                    current_data = None
+                continue
+            break
 
-        content = resp.text
-        truncated = False
+        try:
+            max_bytes = MAX_CONTENT_LENGTH * 4
+            truncated = False
+            if callable(getattr(resp, "iter_content", None)):
+                buf = bytearray()
+                for chunk in resp.iter_content(chunk_size=16384):
+                    if not chunk:
+                        continue
+                    if len(buf) + len(chunk) > max_bytes:
+                        buf.extend(chunk[: max(0, max_bytes - len(buf))])
+                        truncated = True
+                        break
+                    buf.extend(chunk)
+                encoding = getattr(resp, "encoding", None) or getattr(resp, "apparent_encoding", None) or "utf-8"
+                raw_text = bytes(buf).decode(encoding, errors="replace")
+            else:
+                raw_text = str(getattr(resp, "text", "") or "")
+        finally:
+            if callable(getattr(resp, "close", None)):
+                resp.close()
+
+        content = raw_text
         if len(content) > MAX_CONTENT_LENGTH:
             content = content[:MAX_CONTENT_LENGTH]
             truncated = True
@@ -125,7 +169,7 @@ async def web_fetch(
             "status_code": resp.status_code,
             "content": content,
             "content_type": resp.headers.get("content-type", ""),
-            "content_length": len(resp.text),
+            "content_length": len(raw_text),
             "truncated": truncated,
         }
 

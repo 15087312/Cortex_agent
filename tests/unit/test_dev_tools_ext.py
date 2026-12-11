@@ -13,35 +13,6 @@ def _run_result(returncode=0, stdout="", stderr=""):
     return SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
 
 
-class TestPyRun:
-    def test_success(self, monkeypatch):
-        monkeypatch.setattr(dt.subprocess, "run",
-                            lambda *a, **k: _run_result(0, "out", ""))
-        r = dt._py_run(["compileall", "."])
-        assert r["success"] is True
-        assert r["stdout"] == "out"
-
-    def test_timeout(self, monkeypatch):
-        monkeypatch.setattr(dt.subprocess, "run",
-                            MagicMock(side_effect=subprocess.TimeoutExpired("x", 1)))
-        r = dt._py_run(["x"], timeout=1)
-        assert r["success"] is False
-        assert "超时" in r["error"]
-
-    def test_file_not_found(self, monkeypatch):
-        monkeypatch.setattr(dt.subprocess, "run",
-                            MagicMock(side_effect=FileNotFoundError()))
-        r = dt._py_run(["x"])
-        assert r["success"] is False
-        assert "未安装" in r["error"]
-
-    def test_generic_exception(self, monkeypatch):
-        monkeypatch.setattr(dt.subprocess, "run", MagicMock(side_effect=RuntimeError("boom")))
-        r = dt._py_run(["x"])
-        assert r["success"] is False
-        assert "boom" in r["error"]
-
-
 _EXT_SRC = '''import os
 from typing import List
 

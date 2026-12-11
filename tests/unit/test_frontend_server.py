@@ -146,17 +146,18 @@ def test_proxy_passes_through_error_status():
 
 # ── 静态页面 / 后端端口端点 ──
 
-def test_serve_backend_port_endpoint():
+def test_serve_backend_port_endpoint(monkeypatch):
+    """端点每次实时读发现文件，旧前端进程也能跟随后端换端口。"""
     import frontend.server as srv
+    monkeypatch.setattr(srv, "_resolve_backend_port", lambda: 18082)
     handler = _make_handler("/backend-port")
-    written = {}
     handler.send_response = lambda *a, **k: None
     handler.send_header = lambda *a, **k: None
     handler.end_headers = lambda: None
     handler.wfile = io.BytesIO()
     handler._serve_backend_port()
     body = handler.wfile.getvalue().decode()
-    assert json.loads(body)["port"] == srv.BACKEND_PORT
+    assert json.loads(body)["port"] == 18082
 
 
 def test_create_server_uses_port():

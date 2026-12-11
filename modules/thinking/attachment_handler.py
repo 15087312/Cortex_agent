@@ -6,24 +6,9 @@ import base64
 import re
 from typing import List
 
-from pydantic import BaseModel
-
 from utils.logger import setup_logger
 
 logger = setup_logger("attachment_handler")
-
-
-class ChatAttachment(BaseModel):
-    """聊天附件元素契约（WS input.attachments 每项：{type, name, data}）
-
-    - type:  MIME 类型（image/png、text/plain …）
-    - name:  原始文件名
-    - data:  base64 dataURL（data:image/png;base64,…）
-    """
-
-    type: str = ""
-    name: str = ""
-    data: str = ""
 
 
 ALLOWED_VIDEO_EXT = {
@@ -150,6 +135,29 @@ async def parse_attachments(attachments) -> str:
 
 
 # @link:block FnModulesThinkingAttachmentHandlerExtractImages_467ccc = Structure
+def is_image_attachment(att) -> bool:
+    """判断单个附件是否为图片（兼容 dict 与带 is_image 属性的对象）。"""
+    if isinstance(att, dict):
+        return str(att.get("type") or "").lower().startswith("image/")
+    return bool(getattr(att, "is_image", False))
+
+
+def is_image_enabled_for_tier(tier: str) -> bool:
+    """按模型层级查询是否启用原生多模态图片输入。
+
+    - large → LARGE_MODEL_ENABLE_IMAGE
+    - supervisor / medium → MEDIUM_MODEL_ENABLE_IMAGE
+    - expert / small → SMALL_MODEL_ENABLE_IMAGE
+    """
+    from config.settings import settings
+    t = str(tier or "large").lower()
+    if t in ("supervisor", "medium"):
+        return bool(getattr(settings, "MEDIUM_MODEL_ENABLE_IMAGE", True))
+    if t in ("expert", "small"):
+        return bool(getattr(settings, "SMALL_MODEL_ENABLE_IMAGE", True))
+    return bool(getattr(settings, "LARGE_MODEL_ENABLE_IMAGE", True))
+
+
 def extract_images(attachments) -> List[str]:
     """提取图片附件为 dataURL 列表（直连多模态模式用，不调用视觉模型）"""
     if not attachments:

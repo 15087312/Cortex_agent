@@ -27,7 +27,11 @@ class TestReasoningContent:
 
     def test_parse_openai_response_with_reasoning_content(self):
         """解析OpenAI响应时应该保存reasoning_content"""
-        client = LargeModelClient(api_key="test", api_url="http://test.com", api_format="openai")
+        # 显式指定 provider，避免用户把大模型配成 Gemini 后请求被 Gemini provider 解析
+        client = LargeModelClient(
+            api_key="test", api_url="http://test.com",
+            api_format="openai", api_provider="openai",
+        )
 
         data = {
             "choices": [{

@@ -296,3 +296,53 @@ def test_collect_process_snapshot_delegates_to_projections(db, monkeypatch):
     monkeypatch.setattr(projections, "build_runners", lambda sid: {"large_model": "X", "context_tokens": 5})
     system = object.__new__(api_stream.StreamThinkingSystem)
     assert system._collect_process_snapshot("s1") == {"large_model": "X", "context_tokens": 5}
+
+
+def test_current_projections_refreshes_stale_128k_window(db, monkeypatch):
+    """历史会话持久化了旧窗口 128000 时，读取投影按当前最新模型窗口校正并重算占比"""
+    from modules.thinking import api_stream
+    repo = sp.get_projection_repo()
+    repo.upsert("s-old", "contextPressure", {"tokens": 10000, "window": 128000, "ratio": 0.0781})
+    repo.upsert("s-old", "runners", {
+        "context_tokens": 10000,
+        "context_window_size": 128000,
+        "large_model": {"model_id": "large_1", "context_window_size": 128000},
+    })
+    monkeypatch.setattr(api_stream, "_resolve_context_window", lambda tier="large": 1048576)
+
+    frames = {f["key"]: f["value"] for f in projections.current_projections("s-old")}
+    assert frames["contextPressure"]["window"] == 1048576
+    assert frames["contextPressure"]["tokens"] == 10000
+    assert frames["contextPressure"]["ratio"] == round(10000 / 1048576, 4)
+    assert frames["runners"]["context_window_size"] == 1048576
+    assert frames["runners"]["large_model"]["context_window_size"] == 1048576
+
+
+def test_sync_active_context_window_updates_runner_and_pushes(db, pushed, monkeypatch):
+    """运行时修改模型上下文窗口后，同步刷新在线 runner 并推送新 contextPressure"""
+    import types
+    from config.settings import settings
+    from modules.thinking import api_stream
+    from modules.thinking.core import model_runner
+
+    sp.get_projection_repo().upsert("s-live", "contextPressure", {"tokens": 2000, "window": 128000, "ratio": 0.0156})
+    monkeypatch.setattr(settings, "LARGE_MODEL_CONTEXT_LENGTH", 200000)
+    monkeypatch.setattr(api_stream.connection_manager, "push_sessions", lambda: ["s-live"])
+
+    fake_identity = types.SimpleNamespace(context_length=128000)
+    fake_thinker = types.SimpleNamespace(_context_window_size=128000)
+    fake_runner = types.SimpleNamespace(
+        tier="large",
+        instance=types.SimpleNamespace(identity=fake_identity),
+        _thinker=fake_thinker,
+    )
+    fake_rm = types.SimpleNamespace(_runners={"large_1": fake_runner})
+    monkeypatch.setattr(model_runner, "_runner_managers", {"s-live": fake_rm})
+
+    count = projections.sync_active_context_window()
+    assert count == 1
+    assert fake_identity.context_length == 200000
+    assert fake_thinker._context_window_size == 200000
+    assert pushed[-1][0] == "s-live"
+    assert pushed[-1][1]["key"] == "contextPressure"
+    assert pushed[-1][1]["value"] == {"tokens": 2000, "window": 200000, "ratio": 0.01}

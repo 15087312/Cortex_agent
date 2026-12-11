@@ -47,10 +47,11 @@ class VoiceWebSocketHandler:
 
 # @link:block FnModulesDesktopPetVoiceWsHandlerSyncSend_493753 = Structure
             def _sync_send(data: dict):
-                asyncio.run_coroutine_threadsafe(
+                fut = asyncio.run_coroutine_threadsafe(
                     self._ws.send_text(json.dumps(data, ensure_ascii=False)),
                     loop,
                 )
+                fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
 
             pipeline.start(ws_send=_sync_send)
 
@@ -61,14 +62,15 @@ class VoiceWebSocketHandler:
                         break
 
                     if "bytes" in message and message["bytes"]:
-                        pipeline.feed_audio(message["bytes"])
+                        # VAD/Whisper/声纹属于 CPU 密集同步操作，放到线程池避免阻塞 FastAPI 主事件循环
+                        await asyncio.to_thread(pipeline.feed_audio, message["bytes"])
                     elif "text" in message and message["text"]:
                         await self._handle_text(message["text"])
 
                 except WebSocketDisconnect:
                     break
                 except Exception as e:
-                    logger.debug(f"WS 接收异常: {e}")
+                    logger.warning(f"WS 接收异常，语音连接终止: {e}")
                     break
 
         except Exception as e:
@@ -87,8 +89,11 @@ class VoiceWebSocketHandler:
 
             if cmd == "reset":
                 if self._pipeline:
-                    self._pipeline._asr.reset()
-                    self._pipeline._turn_manager.reset()
+                    self._pipeline.reset()
+            elif cmd == "tts_done":
+                # 前端播放完 TTS → 状态机回到 IDLE
+                if self._pipeline:
+                    self._pipeline.notify_tts_finished()
             elif cmd == "stop":
                 self._running = False
 

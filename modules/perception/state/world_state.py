@@ -158,9 +158,3 @@ def get_world_state_manager() -> WorldStateManager:
             if _world_state_manager is None:
                 _world_state_manager = WorldStateManager()
     return _world_state_manager
-
-
-# @link:block FnModulesPerceptionStateWorldStateGetWorldState_1435ed = Structure
-def get_world_state() -> WorldState:
-    """获取当前世界状态快照（便捷函数）"""
-    return get_world_state_manager().get_state()

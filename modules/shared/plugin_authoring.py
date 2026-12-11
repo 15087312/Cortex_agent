@@ -446,7 +446,7 @@ class AuthoredPluginStore:
         return self._path
 
 # @link:block FnModulesSharedPluginAuthoringRead_40e470 = Structure
-    def _read(self) -> Dict[str, Any]:
+    def _read(self, *, raise_on_corrupt: bool = False) -> Dict[str, Any]:
         if not self._path.exists():
             return {}
         try:
@@ -454,33 +454,50 @@ class AuthoredPluginStore:
                 data = json.loads(self._path.read_text(encoding="utf-8"))
         except Exception as e:
             logger.warning(f"[plugin] 自制插件存储读取失败: {e}")
+            if raise_on_corrupt:
+                raise
             return {}
         return data if isinstance(data, dict) else {}
 
 # @link:block FnModulesSharedPluginAuthoringWrite_3b5163 = Structure
     def _write(self, rows: Dict[str, Any]) -> None:
+        import os as _os
+        import tempfile as _tempfile
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             with self._lock:
-                self._path.write_text(
-                    json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8"
+                fd, tmp_path = _tempfile.mkstemp(
+                    prefix=".authored_plugins_", suffix=".tmp", dir=str(self._path.parent)
                 )
+                try:
+                    with _os.fdopen(fd, "w", encoding="utf-8") as f:
+                        json.dump(rows, f, ensure_ascii=False, indent=2)
+                        f.flush()
+                        _os.fsync(f.fileno())
+                    _os.replace(tmp_path, self._path)
+                except Exception:
+                    try:
+                        _os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                    raise
         except Exception as e:
             logger.warning(f"[plugin] 自制插件存储写入失败: {e}")
 
 # @link:block FnModulesSharedPluginAuthoringUpsert_bf296e = Structure
     def upsert(self, name: str, source: str) -> None:
-        rows = self._read()
-        old = rows.get(name) or {}
-        # 状态不继承：重新提交意味着「这一版还没被验证过」，而 ok 只在挂载成功后写
-        rows[name] = {
-            "source": source,
-            "status": "ok",
-            "error": "",
-            "created": old.get("created") or _now(),
-            "updated": _now(),
-        }
-        self._write(rows)
+        with self._lock:
+            rows = self._read(raise_on_corrupt=True)
+            old = rows.get(name) or {}
+            # 状态不继承：重新提交意味着「这一版还没被验证过」，而 ok 只在挂载成功后写
+            rows[name] = {
+                "source": source,
+                "status": "ok",
+                "error": "",
+                "created": old.get("created") or _now(),
+                "updated": _now(),
+            }
+            self._write(rows)
 
 # @link:block FnModulesSharedPluginAuthoringGet_ab2eb2 = Structure
     def get(self, name: str) -> Optional[Dict[str, Any]]:
@@ -493,20 +510,22 @@ class AuthoredPluginStore:
 
 # @link:block FnModulesSharedPluginAuthoringSetState_39dbb1 = Structure
     def set_state(self, name: str, *, status: str, error: str = "") -> None:
-        rows = self._read()
-        if name not in rows:
-            return
-        rows[name] = {**rows[name], "status": status, "error": error, "updated": _now()}
-        self._write(rows)
+        with self._lock:
+            rows = self._read(raise_on_corrupt=True)
+            if name not in rows:
+                return
+            rows[name] = {**rows[name], "status": status, "error": error, "updated": _now()}
+            self._write(rows)
 
 # @link:block FnModulesSharedPluginAuthoringRemove_957ce1 = Structure
     def remove(self, name: str) -> bool:
-        rows = self._read()
-        if name not in rows:
-            return False
-        del rows[name]
-        self._write(rows)
-        return True
+        with self._lock:
+            rows = self._read(raise_on_corrupt=True)
+            if name not in rows:
+                return False
+            del rows[name]
+            self._write(rows)
+            return True
 
 
 # @link:block FnModulesSharedPluginAuthoringNow_c5f4ba = Structure

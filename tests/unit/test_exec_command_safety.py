@@ -122,13 +122,19 @@ def test_run_command_not_whitelisted():
 
 
 def test_run_command_whitelisted(monkeypatch):
+    from types import SimpleNamespace
     captured = {}
-    def fake_exec(cmd, timeout=None, workdir=None):
+
+    def fake_subproc(cmd, shell=False, cwd=None, timeout=60):
         captured["cmd"] = cmd
-        return {"stdout": "ok", "exit_code": 0}
-    monkeypatch.setattr(ec, "exec_command", fake_exec)
+        captured["shell"] = shell
+        return SimpleNamespace(stdout="ok", stderr="", returncode=0)
+
+    monkeypatch.setattr(ec, "_run_subprocess", fake_subproc)
     r = ec.run_command("pytest -q", timeout=60)
     assert r["exit_code"] == 0
+    assert captured["shell"] is False
+    assert captured["cmd"] == ["pytest", "-q"]
 
 
 def test_run_command_bad_parse(monkeypatch):

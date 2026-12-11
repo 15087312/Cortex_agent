@@ -102,6 +102,17 @@ class SessionEventRepository:
         """
         return self._reserve_seq(session_id)
 
+    def bump_seq_at_least(self, session_id: str, min_seq: int) -> int:
+        """O(1) 分配一个 >= min_seq 的单调递增 seq（避免投影水位追赶时循环空转）。"""
+        target = max(1, int(min_seq))
+        with self._lock:
+            nxt = self._next.get(session_id)
+            if nxt is None:
+                nxt = self._max_seq(session_id) + 1
+            assigned = max(nxt, target)
+            self._next[session_id] = assigned + 1
+            return assigned
+
 # @link:block FnModulesDatabaseSessionEventsAppend_ee92fa = Structure
     def append(
         self,
@@ -118,10 +129,15 @@ class SessionEventRepository:
         """写入一条事件，返回其 seq（seq 冲突时按库内最大值重试一次）。"""
         try:
             payload = json.dumps(data or {}, ensure_ascii=False, default=str)
-        except Exception:
+        except Exception as e:
+            # 序列化失败会存占位符，回放时前端看到的是垃圾帧
+            logger.warning(f"[SessionEvent] data 无法序列化，已存占位符: {e}")
             payload = json.dumps({"_unserializable": str(data)[:500]}, ensure_ascii=False)
         if len(payload) > _MAX_DATA_CHARS:
-            payload = payload[:_MAX_DATA_CHARS]
+            payload = json.dumps(
+                {"_truncated": True, "_preview": payload[: max(0, _MAX_DATA_CHARS - 200)]},
+                ensure_ascii=False,
+            )
         text = content or ""
         if len(text) > _MAX_CONTENT_CHARS:
             text = text[:_MAX_CONTENT_CHARS]
@@ -144,9 +160,11 @@ class SessionEventRepository:
             except IntegrityError:
                 if attempt:
                     raise
-                # 其他写入者已占用该 seq → 对齐库内水位后重试
+                # 其他写入者已占用该 seq → 单调抬升水位后重试（不回退并发已分配值）
                 with self._lock:
-                    self._next[session_id] = self._max_seq(session_id) + 1
+                    db_next = self._max_seq(session_id) + 1
+                    if db_next > self._next.get(session_id, 0):
+                        self._next[session_id] = db_next
                 assigned = self._reserve_seq(session_id)
         return assigned
 
@@ -161,7 +179,7 @@ class SessionEventRepository:
         if durable:
             try:
                 data = envelope.get("data")
-                self.append(
+                persisted_seq = self.append(
                     session_id,
                     type=msg_type,
                     event=str(envelope.get("event") or ""),
@@ -170,6 +188,9 @@ class SessionEventRepository:
                     data=data if isinstance(data, dict) else {"value": data},
                     seq=seq,
                 )
+                if persisted_seq != seq:
+                    seq = persisted_seq
+                    envelope["_seq"] = seq
             except Exception as e:
                 # 落库失败不影响实时推送（刷新后少了这一条，但不阻塞对话）
                 logger.warning(f"[SessionEvent] 事件落库失败 (刷新回放会缺该帧): {e}")
@@ -195,6 +216,12 @@ class SessionEventRepository:
             ).order_by(SessionEvent.seq.asc()).limit(size).all()
             out: List[Dict[str, Any]] = []
             for row in rows:
+                ts = 0.0
+                if row.created_at is not None:
+                    dt = row.created_at
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    ts = dt.timestamp()
                 out.append({
                     "type": row.type,
                     "event": row.event,
@@ -203,7 +230,7 @@ class SessionEventRepository:
                     "content": row.content or "",
                     "data": _loads(row.data_json),
                     "_seq": row.seq,
-                    "timestamp": row.created_at.timestamp() if row.created_at else 0.0,
+                    "timestamp": ts,
                 })
         return out
 
@@ -218,7 +245,8 @@ class SessionEventRepository:
                     SessionEvent.session_id == session_id
                 ).delete(synchronize_session=False) or 0)
         except Exception as e:
-            logger.debug(f"[SessionEvent] 清理事件失败: {e}")
+            # 返回 0 与"本来就没事件"无法区分：会话重建后会回放旧工具卡片
+            logger.warning(f"[SessionEvent] 清理事件失败，旧事件可能被回放 session={session_id}: {e}", exc_info=True)
             return 0
 
 

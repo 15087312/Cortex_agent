@@ -15,7 +15,7 @@ import uuid
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 from datetime import datetime
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 
 from infra.errors import AppError, ErrorCode
 from sse_starlette.sse import EventSourceResponse
@@ -46,6 +46,40 @@ class ConnectionManager:
         self._streams: Dict[str, set] = {}
         self._lock = asyncio.Lock()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        # 前端 ack 往返：ack_id → Future。仅事件循环线程访问。
+        self._pending_acks: Dict[str, asyncio.Future] = {}
+
+    # ── 前端 ack 往返（真实送达确认） ───────────────────────────────
+
+    def create_ack(self) -> str:
+        """创建一个 ack 等待项，返回 ack_id（需在事件循环线程调用）。"""
+        ack_id = f"ack_{uuid.uuid4().hex[:16]}"
+        loop = asyncio.get_running_loop()
+        self._pending_acks[ack_id] = loop.create_future()
+        return ack_id
+
+    def resolve_ack(self, ack_id: str) -> bool:
+        """前端回执到达时调用：兑现对应 Future。"""
+        fut = self._pending_acks.get(ack_id)
+        if fut is None or fut.done():
+            return False
+        fut.set_result(True)
+        return True
+
+    def drop_ack(self, ack_id: str) -> None:
+        self._pending_acks.pop(ack_id, None)
+
+    async def wait_ack(self, ack_id: str, timeout: float = 2.0) -> bool:
+        """等待前端回执；超时/取消返回 False。"""
+        fut = self._pending_acks.get(ack_id)
+        if fut is None:
+            return False
+        try:
+            return bool(await asyncio.wait_for(asyncio.shield(fut), timeout=timeout))
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            return False
+        finally:
+            self._pending_acks.pop(ack_id, None)
 
     # ── SSE 订阅（与 WebSocket 并行，互不影响） ──
 
@@ -125,7 +159,7 @@ class ConnectionManager:
                 timeout=2.0,
             )
         except Exception as _swallowed_err:
-            logger.debug(f"[_close_old_connection] ignored Exception: {_swallowed_err}")
+            logger.warning(f"[_close_old_connection] 关闭被接管旧连接失败: {_swallowed_err}")
 
 # @link:block FnModulesThinkingApiStreamDisconnect_63e004 = Structure
     async def disconnect(self, session_id: str, websocket: WebSocket = None) -> bool:
@@ -151,14 +185,18 @@ class ConnectionManager:
     async def send_json(self, session_id: str, data: dict):
         # SSE 与 WebSocket 是两种出口，互不依赖：先扇出再发 WS
         self._fanout_streams(session_id, data)
+        # 锁内仅取引用，绝不持全局锁 await 网络 IO（防止单慢客户端阻塞全部会话）
         async with self._lock:
             websocket = self.active_connections.get(session_id)
-            if websocket:
-                try:
-                    await websocket.send_json(data)
-                except Exception:
-                    # 连接已关闭/客户端断开（如 voice 会话瞬时连接）→ 移除残留连接，避免重复报错
-                    self.active_connections.pop(session_id, None)
+        if websocket:
+            try:
+                await websocket.send_json(data)
+            except Exception as e:
+                # 连接已断开可正常移除；仅当仍指向同一 websocket 时 pop，避免误踢新连接
+                logger.warning(f"[WS] 发送失败，移除会话连接 session={session_id}: {type(e).__name__}: {e}")
+                async with self._lock:
+                    if self.active_connections.get(session_id) is websocket:
+                        self.active_connections.pop(session_id, None)
 
 # @link:block FnModulesThinkingApiStreamSendJsonFromThread_318589 = Structure
     def send_json_from_thread(self, session_id: str, data: dict, timeout: float = 5.0) -> bool:
@@ -180,15 +218,17 @@ class ConnectionManager:
             self._fanout_streams(session_id, data)
             async with self._lock:
                 ws = self.active_connections.get(session_id)
-                if ws:
-                    try:
-                        await ws.send_json(data)
-                        return True
-                    except Exception:
-                        # 连接已关闭 → 移除残留连接
-                        self.active_connections.pop(session_id, None)
-                # WS 没有/已断：只要还有 SSE 订阅者，这帧就算没白推
-                return self.has_stream(session_id)
+            if ws:
+                try:
+                    await ws.send_json(data)
+                    return True
+                except Exception as e:
+                    logger.warning(f"[WS] 跨线程发送失败，移除会话连接 session={session_id}: {type(e).__name__}: {e}")
+                    async with self._lock:
+                        if self.active_connections.get(session_id) is ws:
+                            self.active_connections.pop(session_id, None)
+            # WS 没有/已断：只要还有 SSE 订阅者，这帧就算没白推
+            return self.has_stream(session_id)
 
         # 已在事件循环线程上调用（如模型流式推理内 _push_reasoning）：不能再走
         # run_coroutine_threadsafe + future.result() 同步阻塞——否则会阻塞事件循环自身，
@@ -204,8 +244,11 @@ class ConnectionManager:
             async def _fire_and_forget():
                 try:
                     await _send()
-                except BaseException as _swallowed_err:
-                    logger.debug(f"[_fire_and_forget] ignored BaseException: {_swallowed_err}")
+                except asyncio.CancelledError:
+                    raise  # 取消不能被吞，否则任务/循环收尾语义被破坏
+                except BaseException as e:
+                    # 事件投递路径：fire-and-forget 失败必须可见，否则调用方拿到 True
+                    logger.warning(f"[ConnectionManager] fire-and-forget 发送失败 session={session_id}: {e}", exc_info=True)
             asyncio.create_task(_fire_and_forget())
             return True
 
@@ -238,8 +281,10 @@ def _ws_auth_ok(websocket: WebSocket) -> bool:
     try:
         from config.settings import settings as _cfg
         expected = getattr(_cfg, "SIMPLE_API_KEY", "") or ""
-    except Exception:
-        expected = ""
+    except Exception as e:
+        # 配置读取异常绝不能等价于"没配 key"→ 否则整条 WS 链路变成免鉴权。
+        logger.warning(f"[ws_auth] 读取 SIMPLE_API_KEY 失败，拒绝握手: {e}", exc_info=True)
+        return False
     if not expected:
         return True
     import hmac
@@ -467,13 +512,9 @@ class StreamThinkingSystem:
 
         # SessionLifecycle 由 orchestrator 内部创建，无需提前创建
 
-        # T1: 会话启动预加载核心记忆 (fire-and-forget, 不阻塞)
-        asyncio.create_task(self._preload_session_memories(session_id))
-
-# @link:block FnModulesThinkingApiStreamPreloadSessionMemories_d9f30f = Structure
     async def _preload_session_memories(self, session_id: str):
-        """T1: 会话记忆由 EventReducer 在结束后处理，无需预加载"""
-        pass
+        """兼容保留（不再在 start() 中空转 create_task）。"""
+        return None
 
 # @link:block FnModulesThinkingApiStreamStop_88e990 = Structure
     async def stop(self, session_id: str = ""):
@@ -485,6 +526,13 @@ class StreamThinkingSystem:
                     task = self.sessions[session_id].get("scheduler_task")
                     if task and not task.done():
                         task.cancel()
+                    # 生命周期：会话停止即清引导文本（下一轮由编排器重新注入），
+                    # 避免未走 close_session 的会话残留跨会话串台。
+                    try:
+                        from modules.thinking.probes.probe_tools import clear_session_guidance
+                        clear_session_guidance(session_id=session_id)
+                    except Exception as e:
+                        logger.warning(f"[stop] 引导文本清理失败: {e}")
             else:
                 self._running = False
 
@@ -846,7 +894,16 @@ class StreamThinkingSystem:
         if session_id not in self.sessions:
             await self.start(session_id)
 
-        if await self._is_processing(session_id):
+        # 原子 check-and-set processing 标志，消除并发 think() 的 TOCTOU 竞态
+        acquired = False
+        async with self._lock:
+            sess = self.sessions.get(session_id)
+            if sess is not None and not sess.get("processing", False):
+                sess["processing"] = True
+                sess["started_at"] = time.time()
+                acquired = True
+
+        if not acquired:
             # busy：不再丢弃，保存用户消息保证会话历史完整（_append_message 对连续重复去重）
             busy_msg_id = ""
             try:
@@ -870,11 +927,6 @@ class StreamThinkingSystem:
             )
             return ""
 
-        await self._set_processing(session_id, True)
-        async with self._lock:
-            if session_id in self.sessions:
-                # 重置本轮思考计时：elapsed 从当前任务开始算，而非整个会话连接
-                self.sessions[session_id]["started_at"] = time.time()
         user_msg_id = await self._append_message(session_id, "user", user_input)
 
         try:
@@ -926,7 +978,7 @@ class StreamThinkingSystem:
                 try:
                     loop.call_soon_threadsafe(stage_queue.put_nowait, event)
                 except Exception as e:
-                    logger.debug(f"[调度回调] 事件投递失败 (非致命): {e}")
+                    logger.warning(f"[调度回调] 阶段/安全事件投递失败，前端卡片可能丢失: {e}", exc_info=True)
 
             try:
                 from modules.thinking.communication import get_message_bus
@@ -952,8 +1004,8 @@ class StreamThinkingSystem:
 
             # 统一握手：LLM 前确认前端可达（对话级）。前端断线瞬间跳过本轮调用，避免白耗 token。
             try:
-                from modules.thinking.frontend_channel import confirm_frontend_connection
-                if not confirm_frontend_connection(session_id):
+                from modules.thinking.frontend_channel import confirm_frontend_delivery
+                if not await confirm_frontend_delivery(session_id):
                     await self._emit(
                         session_id,
                         _build_event(
@@ -1371,8 +1423,8 @@ class StreamThinkingSystem:
                 # 附带本轮思考元数据（内心独白 + 事件记忆），供前端回复下方展开栏展示
                 meta = {"inner_monologue": "", "event_memory": "", "conversation_history": ""}
                 try:
-                    from modules.thinking.probes.probe_tools import _session_guidance
-                    g = _session_guidance.get((model_id, session_id), {})
+                    from modules.thinking.probes.probe_tools import get_session_guidance
+                    g = get_session_guidance(model_id, session_id)
                     meta["inner_monologue"] = g.get("inner_thoughts", "") or ""
                 except Exception as _swallowed_err:
                     logger.debug(f"[scheduler_event_callback] ignored Exception: {_swallowed_err}")
@@ -1436,10 +1488,16 @@ class StreamThinkingSystem:
             except Exception as e:
                 logger.debug(f"[Process] 持久化过程流失败: {e}")
 
-            # Phase 4：模型状态 + 上下文占用作为整值快照推送（刷新/重连一次读回）
+            # Phase 4：模型状态 + 上下文占用作为整值快照推送（刷新/重连一次读回）。
+            # 传入本轮心跳记录的有效 token/window：回合末 runner 可能已销毁，
+            # build_runners() 读到 0，直接覆盖会让容量条归零。
             try:
                 from modules.thinking import projections
-                projections.emit_runner_state(session_id)
+                projections.emit_runner_state(
+                    session_id,
+                    fallback_tokens=last_ctx_tokens,
+                    fallback_window=last_ctx_window,
+                )
             except Exception as e:
                 logger.debug(f"[Projection] 发射模型状态失败 (非致命): {e}")
 
@@ -1488,18 +1546,27 @@ class StreamThinkingSystem:
             )
             return ""
         finally:
+            # 若 think() 被外层取消（如 SSE 断连），必须同步取消 scheduler_task 防止孤儿任务在后台烧 token
+            try:
+                async with self._lock:
+                    sess_ref = self.sessions.get(session_id)
+                    sched_t = sess_ref.pop("scheduler_task", None) if sess_ref else None
+                if sched_t is not None and not sched_t.done():
+                    sched_t.cancel()
+            except Exception as _sched_err:
+                logger.debug(f"[think] 取消 scheduler_task 失败: {_sched_err}")
             try:
                 from modules.thinking.communication import get_message_bus
                 # 只清本会话的 emitter，别用全局 None（会清掉其它并行会话的注册）
                 get_message_bus().set_event_emitter(None, session_id=session_id)
             except Exception as e:
-                logger.debug(f"[消息总线] 清理事件发射器失败 (非致命): {e}")
+                logger.warning(f"[消息总线] 清理事件发射器失败，会话回调可能残留 session={session_id}: {e}", exc_info=True)
             try:
                 # 同步注销本会话的安全事件回调，防止已结束会话继续接收交互事件
                 from infra.security_gate import unset_security_event_callback
                 unset_security_event_callback(session_id)
             except Exception as e:
-                logger.debug(f"[安全门控] 清理事件回调失败 (非致命): {e}")
+                logger.warning(f"[安全门控] 清理事件回调失败，会话可能继续收到交互事件 session={session_id}: {e}", exc_info=True)
             # 会话执行图谱持久化到会话 metadata（重启后可恢复）
             try:
                 from modules.thinking.session_graph import get_session_graph_store
@@ -1619,16 +1686,17 @@ async def initialize_system():
     return get_thinking_system()
 
 
-# @link:block FnModulesThinkingApiStreamPostTaskExtractionHelper_edde14 = Structure
-async def _post_task_extraction_helper(
-    session_id: str, user_input: str, final_response: str, owner_id: str
-):
-    """兼容旧调用：直接对传入内容总结一次（不再自动触发）。"""
-    system = get_thinking_system()
-    await system._post_task_extraction(
-        session_id=session_id, user_input=user_input,
-        final_response=final_response, owner_id=owner_id,
-    )
+# @link:block FnModulesThinkingApiStreamAckEndpoint_2a0e7f = Structure
+@router.post("/ack")
+async def acknowledge_frame(body: dict = None):
+    """SSE 客户端回执端点（SSE 单向，无法走 WS 回执）。
+
+    前端收到 require_ack 帧后 POST {session_id, ack_id}，后端兑现对应 Future。
+    """
+    data = body or {}
+    ack_id = str(data.get("ack_id") or "")
+    ok = connection_manager.resolve_ack(ack_id) if ack_id else False
+    return {"success": True, "data": {"resolved": ok}}
 
 
 # @link:block FnModulesThinkingApiStreamCreateSession_a908a8 = Structure
@@ -1689,17 +1757,17 @@ def _cleanup_session_on_disconnect(session_id: str, tag: str = "WS") -> None:
         ToolSecurityGate = _get_gate_cls()
         ToolSecurityGate.reject_session_reviews(session_id)
     except Exception as e:
-        logger.debug(f"[{tag}] 清理待审批失败 (非致命): {e}")
+        logger.warning(f"[{tag}] 清理待审批失败，审批 Future 可能永久挂起 session={session_id}: {e}", exc_info=True)
     try:
         from modules.thinking.core.model_runner import reject_session_user_responses
         reject_session_user_responses(session_id)
     except Exception as e:
-        logger.debug(f"[{tag}] 清理待交互失败 (非致命): {e}")
+        logger.warning(f"[{tag}] 清理待交互失败，提问 Future 可能永久挂起 session={session_id}: {e}", exc_info=True)
     try:
         from modules.thinking import pending_requests as _pending
         _pending.clear(session_id)
     except Exception as e:
-        logger.debug(f"[{tag}] 清理待办失败 (非致命): {e}")
+        logger.warning(f"[{tag}] 清理待办卡片失败，旧卡片可能残留 session={session_id}: {e}", exc_info=True)
 
 
 # @link:block FnModulesThinkingApiStreamAugmentAgentWebSearch_d15022 = Structure
@@ -1797,8 +1865,17 @@ async def websocket_chat(websocket: WebSocket, session_id: str):
                 msg_data = json.loads(data)
             except json.JSONDecodeError:
                 msg_data = {"type": "input", "content": data}
+            if not isinstance(msg_data, dict):
+                msg_data = {"type": "input", "content": data}
 
             msg_type = msg_data.get("type", "input")
+
+            if msg_type in ("ack", "ack_response"):
+                # 前端对 require_ack 帧的回执：不作为用户输入，仅兑现等待中的 Future
+                ack_id = str(msg_data.get("ack_id") or "")
+                if ack_id:
+                    connection_manager.resolve_ack(ack_id)
+                continue
 
             if msg_type == "input":
                 user_content = msg_data.get("content", "")
@@ -1823,35 +1900,51 @@ async def websocket_chat(websocket: WebSocket, session_id: str):
                         try:
                             from modules.thinking.attachment_handler import (
                                 parse_attachments, extract_images, summarize_attachments,
+                                is_image_attachment, is_image_enabled_for_tier,
                             )
                             from config.settings import settings
-                            # 直连模式：图片直接附给大模型（不调独立视觉模型）
-                            # 同时检查模型层的 ENABLE_IMAGE 开关
+                            # 同 API 自动按标准多模态直连；否则按 CHAT_IMAGE_MODE 决定
                             image_mode = str(getattr(settings, "CHAT_IMAGE_MODE", "describe") or "describe").lower()
-                            enable_image = getattr(settings, "LARGE_MODEL_ENABLE_IMAGE", True)
-                            if image_mode == "direct" and enable_image:
-                                att_images = extract_images(attachments)
+                            enable_image = is_image_enabled_for_tier("large")
+                            same_vision_api = settings.vision_matches_text_api("large")
+                            raw_images = extract_images(attachments)
+                            shared_img_desc = ""
+                            if enable_image and (same_vision_api or image_mode == "direct"):
+                                att_images = raw_images
                                 att_text = await summarize_attachments(attachments)
                             elif not enable_image:
-                                # 图片功能被关闭，跳过所有图片处理
+                                # 大模型关闭原生图片直连时，跳过图片处理，只保留非图片附件
                                 att_images = []
-                                att_text = await summarize_attachments([a for a in attachments if not getattr(a, "is_image", False)]) if attachments else ""
+                                non_img_atts = [a for a in attachments if not is_image_attachment(a)]
+                                att_text = await summarize_attachments(non_img_atts) if non_img_atts else ""
                             else:
                                 att_images = []
                                 att_text = await parse_attachments(attachments)
+                                shared_img_desc = att_text if raw_images else ""
                             if att_text:
                                 user_content = (user_content + "\n\n" + att_text) if user_content else att_text
                         except Exception as e:
                             logger.warning(f"附件解析失败: {e}")
                             att_images = []
+                            raw_images = []
+                            shared_img_desc = ""
                     else:
                         att_images = []
+                        raw_images = []
+                        shared_img_desc = ""
                     # 执行模式禁止经 WS 注入（无鉴权旁路会绕过 PUT /config 的认证）。
                     # 模式切换必须走 PUT /config/EXECUTION_MODE（CLI 的 _set_execution_mode 已按此实现）。
 
-                    # 当前回合图片（直连多模态）：透传给本轮大模型请求
-                    from modules.thinking.turn_images import set_turn_images
+                    # 当前回合图片（直连多模态 + 跨层委派透传）：
+                    # 1. contextvar 给本轮大模型；2. 会话回合缓存供被委托的主管/专家按各自层开关消费
+                    from modules.thinking.turn_images import (
+                        set_turn_images, set_session_turn_images, clear_session_turn_images,
+                    )
                     set_turn_images(att_images or None)
+                    if raw_images or shared_img_desc:
+                        set_session_turn_images(session_id, raw_images, description=shared_img_desc)
+                    else:
+                        clear_session_turn_images(session_id)
 
                     if msg_data.get("web_search") and user_content:
                         await _augment_agent_web_search(session_id, user_content)
@@ -1861,6 +1954,10 @@ async def websocket_chat(websocket: WebSocket, session_id: str):
                         try:
                             await _safe_think(system, session_id, user_content)
                         finally:
+                            try:
+                                clear_session_turn_images(session_id)
+                            except Exception:
+                                pass
                             try:
                                 from modules.thinking.core.model_runner import _session_extra_context
                                 _session_extra_context.pop(session_id, None)
@@ -1887,7 +1984,10 @@ async def websocket_chat(websocket: WebSocket, session_id: str):
                 # 断线/刷新后增量补偿：前端发送 last_seq，服务端补发缺失事件。
                 # 持久事件以事件表为准（跨进程重启有效），瞬态事件（progress 等）
                 # 只在环形缓冲里，两者按 seq 合并去重。
-                last_seq = int(msg_data.get("last_seq", 0) or 0)
+                try:
+                    last_seq = int(msg_data.get("last_seq", 0) or 0)
+                except (TypeError, ValueError):
+                    last_seq = 0
                 merged: Dict[int, Dict[str, Any]] = {}
                 try:
                     from modules.database.session_events import get_session_event_repo
@@ -1997,7 +2097,40 @@ async def websocket_chat(websocket: WebSocket, session_id: str):
 
 
 # @link:block FnModulesThinkingApiStreamStreamSse_1163ca = Structure
-async def _stream_sse(session_id: str, question: str):
+async def _stream_sse(
+    session_id: str,
+    question: str = "",
+    *,
+    last_event_id: Optional[str] = None,
+    request: Any = None,
+):
+    # 1) SSE 断点续传：客户端重连携带 Last-Event-ID（对应 session_events.seq）时，
+    #    先从持久化事件日志无损补发断连期间遗漏的全部事件。
+    if last_event_id is not None and str(last_event_id).strip():
+        try:
+            after_seq = int(str(last_event_id).strip())
+        except (TypeError, ValueError):
+            after_seq = -1
+        if after_seq >= 0:
+            try:
+                from modules.database.session_events import get_session_event_repo
+
+                missed = get_session_event_repo().list_events(
+                    session_id, after_seq=after_seq, limit=500
+                )
+                for ev in missed:
+                    yield {
+                        "id": str(ev.get("_seq", "")),
+                        "event": ev.get("event", ev.get("type", "message")),
+                        "data": json.dumps(ev, ensure_ascii=False),
+                    }
+            except Exception as e:
+                logger.warning(f"[SSE] Last-Event-ID={last_event_id} 断点补发失败 (非致命): {e}")
+
+    # 纯补发模式（无新 question）：补完即结束，避免空问题重复触发思考
+    if not question:
+        return
+
     queue: asyncio.Queue = asyncio.Queue()
 
 # @link:block FnModulesThinkingApiStreamCallback_044d3d = Structure
@@ -2030,6 +2163,13 @@ async def _stream_sse(session_id: str, question: str):
 
     try:
         while True:
+            if request is not None:
+                try:
+                    if await request.is_disconnected():
+                        logger.info(f"[SSE] 客户端已断开，取消会话任务: {session_id}")
+                        break
+                except Exception:
+                    pass
             if task.done() and queue.empty() and stream_queue.empty():
                 break
             event = None
@@ -2044,12 +2184,17 @@ async def _stream_sse(session_id: str, question: str):
             if any(e is event for e in seen):
                 continue
             seen.append(event)
-            yield {
+            frame: Dict[str, Any] = {
                 "event": event.get("event", event.get("type", "message")),
                 "data": json.dumps(event, ensure_ascii=False),
             }
+            seq_val = event.get("_seq")
+            if seq_val is not None:
+                frame["id"] = str(seq_val)
+            yield frame
 
-        await task
+        if task.done():
+            await task
     except Exception as e:
         logger.error(f"SSE流失败: {e}")
         err = _build_event(
@@ -2086,11 +2231,25 @@ async def _stream_sse(session_id: str, question: str):
 
 # @link:block FnModulesThinkingApiStreamSseSessionGet_4068ef = Structure
 @router.get("/sse/{session_id}")
-async def sse_session_get(session_id: str, question: str = ""):
-    """SSE 流式响应（GET）"""
-    if not question:
+async def sse_session_get(
+    session_id: str,
+    question: str = "",
+    last_event_id: str = "",
+    request: Request = None,  # type: ignore[assignment]
+):
+    """SSE 流式响应（GET；支持 HTTP Last-Event-ID 断点续传与客户端断开级联取消）"""
+    hdr_last_id = request.headers.get("Last-Event-ID", "") if request is not None else ""
+    effective_last_id = (hdr_last_id or last_event_id or "").strip()
+    if not question and not effective_last_id:
         raise AppError(ErrorCode.BAD_REQUEST, "question 不能为空")
-    return EventSourceResponse(_stream_sse(session_id, question))
+    return EventSourceResponse(
+        _stream_sse(
+            session_id,
+            question,
+            last_event_id=effective_last_id or None,
+            request=request,
+        )
+    )
 
 
 # @link:block FnModulesThinkingApiStreamGetContext_6e0825 = Structure
@@ -2118,31 +2277,39 @@ async def close_session(session_id: str):
     async with system._lock:
         system.sessions.pop(session_id, None)
     repo = system._get_session_repo()
+    persisted = True
     if repo:
         try:
             repo.delete_session(session_id)
         except Exception as e:
-            logger.debug(f"[SessionRepo] 删除会话失败: {e}")
+            persisted = False
+            logger.warning(f"[SessionRepo] 删除会话失败 session={session_id}: {e}", exc_info=True)
     # 事件日志随会话一起删除（否则重建同名会话会读到旧轨迹）
     try:
         from modules.database.session_events import get_session_event_repo
         get_session_event_repo().clear(session_id)
     except Exception as e:
-        logger.debug(f"[EventLog] 清理会话事件失败: {e}")
+        logger.warning(f"[EventLog] 清理会话事件失败，旧轨迹可能回放 session={session_id}: {e}", exc_info=True)
     _event_buffers.pop(session_id, None)
     _event_seq.pop(session_id, None)
-    # 关键修复：清理跨模块的进程内存缓存，防止重新打开/请求时仍加载旧数据
+    # 关键修复：清理跨模块的进程内存缓存，防止重新打开/请求时仍加载旧数据。
+    # 每项独立 try：一个组件清理失败不能挡住其它组件（§130-5 静默失败纪律）。
     try:
-        from modules.thinking.model_runner import (
-            _session_memory_context, _resume_context, _session_extra_context,
+        from modules.thinking.probes.probe_tools import clear_session_guidance
+        clear_session_guidance(session_id=session_id)
+    except Exception as e:
+        logger.warning(f"[close_session] 引导文本清理失败: {e}")
+    try:
+        # 修正：此前误 import 了不存在的 modules.thinking.model_runner，
+        # 导致整块缓存清理从未执行（会话重开后仍读到旧上下文）。
+        from modules.thinking.core.model_runner import (
+            _session_memory_context, _session_extra_context,
         )
         _session_memory_context.pop(session_id, None)
         _session_extra_context.pop(session_id, None)
-        if isinstance(_resume_context, dict):
-            _resume_context.pop(session_id, None)
-    except Exception as _swallowed_err:
-        logger.debug(f"[close_session] ignored Exception: {_swallowed_err}")
-    return {"success": True, "data": {"message": "会话已删除"}}
+    except Exception as e:
+        logger.warning(f"[close_session] 模型上下文清理失败: {e}")
+    return {"success": True, "data": {"message": "会话已删除", "persisted": persisted}}
 
 
 # @link:block FnModulesThinkingApiStreamUpdateSessionTitle_ccc92e = Structure
@@ -2154,12 +2321,14 @@ async def update_session_title(session_id: str, body: dict = None):
         raise AppError(ErrorCode.BAD_REQUEST, "标题不能为空")
     system = get_thinking_system()
     repo = system._get_session_repo()
+    persisted = True
     if repo:
         try:
             repo.set_session_title(session_id, title[:200])
         except Exception as e:
-            logger.debug(f"[SessionRepo] 设置标题失败: {e}")
-    return {"success": True, "data": {"message": "标题已更新", "title": title[:200]}}
+            persisted = False
+            logger.warning(f"[SessionRepo] 设置标题失败 session={session_id}: {e}", exc_info=True)
+    return {"success": True, "data": {"message": "标题已更新", "title": title[:200], "persisted": persisted}}
 
 
 # @link:block FnModulesThinkingApiStreamDeleteMessage_c2ccfb = Structure
@@ -2167,23 +2336,25 @@ async def update_session_title(session_id: str, body: dict = None):
 async def delete_message(session_id: str, message_id: str):
     """删除单条消息（同步更新数据库与 AI 上下文）"""
     system = get_thinking_system()
-    # 先从内存（AI 可见上下文）移除
+    # 先从内存（AI 可见上下文）移除（历史会话未加载到内存时跳过，避免 KeyError）
     async with system._lock:
-        msgs = system.sessions.get(session_id, {}).get("messages", [])
-        len(msgs)
-        system.sessions[session_id]["messages"] = [
-            m for m in msgs if m.get("id") != message_id
-        ]
+        if session_id in system.sessions:
+            msgs = system.sessions[session_id].get("messages", [])
+            system.sessions[session_id]["messages"] = [
+                m for m in msgs if m.get("id") != message_id
+            ]
     # 再从数据库删除（AI 消息联动删除同轮思考过程，防止思考步骤累积）
     repo = system._get_session_repo()
+    persisted = True
     if repo:
         try:
             repo.delete_message(session_id, message_id, include_thoughts=True)
         except Exception as e:
-            logger.debug(f"[SessionRepo] 删除消息失败: {e}")
+            persisted = False
+            logger.warning(f"[SessionRepo] 删除消息失败 session={session_id} msg={message_id}: {e}", exc_info=True)
     return {
         "success": True,
-        "data": {"message": "消息已删除", "removed": True},
+        "data": {"message": "消息已删除", "removed": True, "persisted": persisted},
     }
 
 
@@ -2203,14 +2374,16 @@ async def update_message(session_id: str, message_id: str, body: dict = None):
                 m["content"] = content
     # 更新数据库
     repo = system._get_session_repo()
+    persisted = True
     if repo:
         try:
             repo.update_message(session_id, message_id, content)
         except Exception as e:
-            logger.debug(f"[SessionRepo] 更新消息失败: {e}")
+            persisted = False
+            logger.warning(f"[SessionRepo] 更新消息失败 session={session_id} msg={message_id}: {e}", exc_info=True)
     return {
         "success": True,
-        "data": {"message": "消息已更新", "content": content},
+        "data": {"message": "消息已更新", "content": content, "persisted": persisted},
     }
 
 
@@ -2321,8 +2494,9 @@ async def stop_thinking(body: dict = None, session_id: str = ""):
     if session_id:
         await system.stop(session_id)
     else:
-        # 停止所有活跃会话
+        # 先在锁内快照 session_id 列表，释放锁后再逐个 stop（避免持非重入 asyncio.Lock 调 stop 死锁）
         async with system._lock:
-            for sid in list(system.sessions.keys()):
-                await system.stop(sid)
+            sids = list(system.sessions.keys())
+        for sid in sids:
+            await system.stop(sid)
     return {"success": True, "data": {"message": "已发送停止信号"}}

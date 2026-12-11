@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { endpoints } from '@/api.js'
 import { useThemeStore } from '@/stores/theme.js'
 import { useConfigStore } from '@/stores/config.js'
+import { useSensitiveSetupStore } from '@/stores/sensitiveSetup.js'
 import { useWakeLock, useGeolocation } from '@/composables/index.js'
 import { dialogState, resolveDialog } from '@/composables/useDialog.js'
 import { useToastStore } from '@/stores/toast.js'
@@ -12,12 +13,14 @@ import Sidebar from '@/components/Sidebar.vue'
 import StatusBar from '@/components/StatusBar.vue'
 import Toast from '@/components/Toast.vue'
 import DialogHost from '@/components/DialogHost.vue'
+import SensitiveSetupWizard from '@/components/SensitiveSetupWizard.vue'
 import ErrorBoundary from '@/components/ErrorBoundary.vue'
 import LoadingState from '@/components/LoadingState.vue'
 
 const theme = useThemeStore()
 theme.init()
 const configStore = useConfigStore()
+const sensitiveSetupStore = useSensitiveSetupStore()
 
 // Wire system composables (self-initializing, react to config changes)
 useWakeLock()
@@ -129,6 +132,7 @@ function acceptLegalConsent() {
 onMounted(() => {
   window.addEventListener('keydown', onKeydown)
   openLegalConsentIfNeeded()
+  sensitiveSetupStore.checkFirstRunSetup()
 })
 onUnmounted(() => window.removeEventListener('keydown', onKeydown))
 </script>
@@ -161,6 +165,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
   </div>
   <Toast />
   <DialogHost />
+  <SensitiveSetupWizard />
   <div v-if="showLegalConsent" class="modal-overlay">
     <div class="modal" style="max-width: 640px; width: 92vw;">
       <div class="modal-header">

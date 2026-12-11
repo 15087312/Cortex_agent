@@ -6,54 +6,16 @@ can be added behind the same interface later.
 """
 from __future__ import annotations
 
+from dataclasses import replace as _replace_dataclass
 import json
 import os
-from typing import Dict, Iterable, List, Optional
+from typing import List, Optional
 
 from utils.logger import setup_logger
 
 from .types import MCPServerConfig
 
 logger = setup_logger("mcp_server_registry")
-
-
-class MCPServerRegistry:
-    """Stores configured MCP servers by name."""
-
-# @link:block FnInfraMcpServerRegistryInit_fdf98b = Structure
-    def __init__(self, servers: Optional[Iterable[MCPServerConfig]] = None):
-        self._servers: Dict[str, MCPServerConfig] = {}
-        for server in servers or []:
-            self.register(server)
-
-# @link:block FnInfraMcpServerRegistryRegister_55b09b = Structure
-    def register(self, server: MCPServerConfig) -> None:
-        if not server.name:
-            raise ValueError("MCP server name is required")
-        self._servers[server.name] = server
-
-# @link:block FnInfraMcpServerRegistryGet_f30ad8 = Structure
-    def get(self, name: str) -> Optional[MCPServerConfig]:
-        return self._servers.get(name)
-
-# @link:block FnInfraMcpServerRegistryList_6d393b = Structure
-    def list(self, enabled_only: bool = False) -> List[MCPServerConfig]:
-        servers = list(self._servers.values())
-        if enabled_only:
-            servers = [server for server in servers if server.enabled]
-        return servers
-
-# @link:block FnInfraMcpServerRegistryStatus_b27a1c = Structure
-    def status(self) -> Dict[str, Dict]:
-        return {
-            name: {
-                "enabled": server.enabled,
-                "command": server.command,
-                "args": server.args,
-                "timeout_seconds": server.timeout_seconds,
-            }
-            for name, server in self._servers.items()
-        }
 
 
 # @link:block FnInfraMcpServerRegistryParseMcpServers_8cfc0f = Structure
@@ -73,25 +35,34 @@ def parse_mcp_servers(raw: str) -> List[MCPServerConfig]:
         logger.warning(f"MCP_SERVERS JSON 解析失败: {e}")
         return []
 
+    if not isinstance(data, dict):
+        logger.warning("MCP_SERVERS JSON 顶层不是对象，已忽略")
+        return []
+
     servers = []
-    for name, cfg in (data or {}).items():
+    for name, cfg in data.items():
         if not isinstance(cfg, dict):
             continue
 
         args = list(cfg.get("args", []) or [])
+        headers = dict(cfg.get("headers", {}) or {})
+        disabled_tools = list(cfg.get("disabled_tools", cfg.get("disabledTools", [])) or [])
 
-        # ── 修正 MCP server 脚本的相对路径 ──
-        # screen_monitor_server.py 等本地脚本使用相对于项目根目录的路径，
-        # 但 MCP 子进程的 CWD 不一定等于项目根目录。若 args 中的路径是
-        # 相对路径且指向项目内的已知脚本，则解析为绝对路径。
-        # 警告：禁止在 .env 中只写相对路径而不在此处解析
         config = MCPServerConfig(
             name=name,
-            command=cfg.get("command", ""),
+            command=str(cfg.get("command", "") or ""),
             args=args,
             env=dict(cfg.get("env", {}) or {}),
             enabled=bool(cfg.get("enabled", True)),
             timeout_seconds=float(cfg.get("timeout_seconds", 30.0)),
+            reconnect=bool(cfg.get("reconnect", False)),
+            reconnect_interval=float(cfg.get("reconnect_interval", 5.0)),
+            reconnect_max_retries=int(cfg.get("reconnect_max_retries", 5)),
+            reconnect_base_delay=float(cfg.get("reconnect_base_delay", 0.5)),
+            transport=str(cfg.get("transport", "stdio") or "stdio"),
+            url=str(cfg.get("url", "") or ""),
+            headers=headers,
+            disabled_tools=disabled_tools,
         )
 
         # 对 python 类本地脚本，将 args 中的相对路径转为绝对路径
@@ -121,6 +92,7 @@ def _resolve_mcp_script_path(config: MCPServerConfig) -> Optional[MCPServerConfi
 
     # 尝试定位项目根目录（向上查找 pyproject.toml）
     _candidates = [
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),  # repo root
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),  # infra/mcp/..
         os.getcwd(),
     ]
@@ -129,12 +101,5 @@ def _resolve_mcp_script_path(config: MCPServerConfig) -> Optional[MCPServerConfi
         if os.path.isfile(_abs):
             if _abs != arg0:
                 new_args = [_abs] + list(config.args[1:])
-                return MCPServerConfig(
-                    name=config.name,
-                    command=config.command,
-                    args=new_args,
-                    env=config.env,
-                    enabled=config.enabled,
-                    timeout_seconds=config.timeout_seconds,
-                )
+                return _replace_dataclass(config, args=new_args)
     return None

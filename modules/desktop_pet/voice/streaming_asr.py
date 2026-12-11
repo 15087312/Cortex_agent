@@ -41,15 +41,24 @@ class StreamingASR:
         self._on_final = on_final
 
         self._buffer: list[bytes] = []
+        self._buffer_bytes: int = 0
+        self._max_buffer_bytes: int = int(sample_rate * 2 * 60)  # 60s 缓冲上限，防 OOM
+        self._last_final_pcm: bytes = b""
         self._lock = threading.Lock()
         self._last_partial_time = 0.0
         self._running = False
+
+    @property
+    def last_final_pcm(self) -> bytes:
+        """最近一次 finalize 对应的原始 PCM 音频（供声纹识别使用）。"""
+        return self._last_final_pcm
 
 # @link:block FnModulesDesktopPetVoiceStreamingAsrStart_f24c4a = Structure
     def start(self):
         self._running = True
         with self._lock:
             self._buffer.clear()
+            self._buffer_bytes = 0
             self._last_partial_time = time.time()
 
 # @link:block FnModulesDesktopPetVoiceStreamingAsrStop_add853 = Structure
@@ -60,6 +69,7 @@ class StreamingASR:
     def reset(self):
         with self._lock:
             self._buffer.clear()
+            self._buffer_bytes = 0
             self._last_partial_time = time.time()
 
 # @link:block FnModulesDesktopPetVoiceStreamingAsrFeed_e9c04c = Structure
@@ -69,6 +79,10 @@ class StreamingASR:
             return
         with self._lock:
             self._buffer.append(audio_chunk)
+            self._buffer_bytes += len(audio_chunk)
+            while self._buffer_bytes > self._max_buffer_bytes and len(self._buffer) > 1:
+                dropped = self._buffer.pop(0)
+                self._buffer_bytes -= len(dropped)
             elapsed = time.time() - self._last_partial_time
 
         if elapsed >= self.SEGMENT_INTERVAL:
@@ -77,7 +91,9 @@ class StreamingASR:
 # @link:block FnModulesDesktopPetVoiceStreamingAsrFinalize_caf792 = Structure
     def finalize(self) -> Optional[str]:
         """用户停止说话，做最终转写"""
-        text = self._transcribe_chunk(self._get_buffered())
+        audio_data = self._get_buffered()
+        self._last_final_pcm = audio_data
+        text = self._transcribe_chunk(audio_data)
         if text:
             if self._on_final:
                 self._on_final(text)
@@ -110,7 +126,7 @@ class StreamingASR:
             wav_buf = self._pcm_to_wav(audio_data)
             return self._transcribe_wav(wav_buf)
         except Exception as e:
-            logger.debug(f"ASR 转写失败: {e}")
+            logger.warning(f"ASR 转写失败: {e}")
             return None
 
 # @link:block FnModulesDesktopPetVoiceStreamingAsrTranscribeWav_64c5f4 = Structure
@@ -124,7 +140,7 @@ class StreamingASR:
             from modules.desktop_pet.voice.asr import transcribe_pcm
             return transcribe_pcm(pcm, sample_rate=self._sample_rate, language=self._language)
         except Exception as e:
-            logger.debug(f"WAV 转写失败: {e}")
+            logger.warning(f"WAV 转写失败: {e}")
             return None
 
 # @link:block FnModulesDesktopPetVoiceStreamingAsrPcmToWav_6f3874 = Structure

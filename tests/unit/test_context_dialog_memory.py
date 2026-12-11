@@ -221,6 +221,21 @@ def test_context_window_falls_back_to_model_tier(monkeypatch):
     assert dialog_memory._context_window_size() == 64000
 
 
+def test_context_window_prefers_large_model_setting_over_default_128k(monkeypatch):
+    """大模型配置了独立上下文长度时优先于全局默认 CONTEXT_WINDOW_SIZE=128000"""
+    cfg_mod = sys.modules["config.settings"]
+    monkeypatch.setattr(
+        cfg_mod,
+        "settings",
+        types.SimpleNamespace(
+            CONTEXT_WINDOW_SIZE=128000,
+            LARGE_MODEL_CONTEXT_LENGTH=1048576,
+            get_context_length=lambda tier: 1048576 if tier == "large" else 128000,
+        ),
+    )
+    assert dialog_memory._context_window_size() == 1048576
+
+
 def test_budget_trim_empty():
     assert dialog_memory.budget_trim([]) == []
 

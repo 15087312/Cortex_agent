@@ -16,7 +16,10 @@ from utils.logger import setup_logger
 
 logger = setup_logger("pet_voice_asr")
 
+import threading
+
 _MODEL_CACHE = {}
+_ASR_LOCK = threading.Lock()
 # 降级顺序：配置的模型不可用时，依次尝试这些已缓存的小模型
 _FALLBACK_SIZES = ("base", "tiny")
 
@@ -69,18 +72,19 @@ def load_whisper(preferred: Optional[str] = None):
     if not size:
         logger.warning("本地没有可用的 Whisper 模型（~/.cache/whisper 为空），语音识别不可用")
         return None
-    with_lock = _MODEL_CACHE.get(size)
-    if with_lock is not None:
-        return with_lock
-    try:
-        import whisper
-        model = whisper.load_model(size)
-        _MODEL_CACHE[size] = model
-        logger.info(f"Whisper 模型已加载并缓存: {size}")
-        return model
-    except Exception as e:
-        logger.warning(f"Whisper 模型加载失败（{size}）: {e}")
-        return None
+    with _ASR_LOCK:
+        cached_model = _MODEL_CACHE.get(size)
+        if cached_model is not None:
+            return cached_model
+        try:
+            import whisper
+            model = whisper.load_model(size)
+            _MODEL_CACHE[size] = model
+            logger.info(f"Whisper 模型已加载并缓存: {size}")
+            return model
+        except Exception as e:
+            logger.warning(f"Whisper 模型加载失败（{size}）: {e}")
+            return None
 
 
 # @link:block FnModulesDesktopPetVoiceAsrPcmToWav_6b414d = Structure
@@ -123,7 +127,8 @@ def transcribe_pcm(
             f.write(wav_data)
             tmp_path = f.name
         try:
-            result = model.transcribe(tmp_path, language=lang)
+            with _ASR_LOCK:
+                result = model.transcribe(tmp_path, language=lang)
         finally:
             try:
                 os.unlink(tmp_path)
@@ -131,5 +136,5 @@ def transcribe_pcm(
                 pass
         return (result.get("text", "") or "").strip() or None
     except Exception as e:
-        logger.debug(f"语音识别失败: {e}")
+        logger.warning(f"语音识别失败，本段语音丢弃: {e}")
         return None

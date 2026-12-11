@@ -22,12 +22,13 @@ async def _base_setup(s, monkeypatch, result=None):
     s._is_processing = AsyncMock(return_value=False)
     s._append_message = AsyncMock(return_value="uid")
     s._proactive_context_trim = AsyncMock()
-    s._emit = AsyncMock()
+    # 真 _emit + 真 ConnectionManager SSE 出口：断言真投递的帧，不再看 mock 调用记录
     s._post_task_extraction = AsyncMock()
     s._persist_thought = AsyncMock()
     s.get_context = MagicMock(return_value=[{"role": "user", "content": "你好"}])
-    monkeypatch.setattr(stream, "connection_manager", MagicMock())
-    stream.connection_manager.send_json = AsyncMock()
+    cm = stream.ConnectionManager()
+    s._test_frames = cm.subscribe_stream("s1")
+    monkeypatch.setattr(stream, "connection_manager", cm)
     monkeypatch.setattr("modules.thinking.communication.get_message_bus", lambda: MagicMock())
     monkeypatch.setattr("infra.security_gate.set_security_event_callback", lambda cb, session_id="": None)
     monkeypatch.setattr("modules.thinking.frontend_channel.confirm_frontend_connection", lambda sid: True)
@@ -35,6 +36,13 @@ async def _base_setup(s, monkeypatch, result=None):
     repo = MagicMock()
     monkeypatch.setattr(s, "_get_session_repo", lambda: repo)
     return repo
+
+
+def _drain(s):
+    frames = []
+    while not s._test_frames.empty():
+        frames.append(s._test_frames.get_nowait())
+    return frames
 
 
 async def test_think_with_stage_events(monkeypatch):
@@ -94,7 +102,7 @@ async def test_think_with_module_thinking_history(monkeypatch):
     out = await s.think("s1", "你好")
     assert out == "带"
     # thinking_history 内容步骤被 emit
-    thinking_events = [c.args[1]["event"] for c in s._emit.call_args_list if c.args[1].get("event") == "thinking_step"]
+    thinking_events = [f["event"] for f in _drain(s) if f.get("event") == "thinking_step"]
     assert thinking_events
 
 
@@ -108,11 +116,12 @@ async def test_think_records_user_message_event(monkeypatch):
         "active_modules": [], "focus": "x",
     })
     await s.think("s1", "你好")
-    user_events = [c.args[1] for c in s._emit.call_args_list if c.args[1].get("type") == "user_message"]
+    frames = _drain(s)
+    user_events = [f for f in frames if f.get("type") == "user_message"]
     assert len(user_events) == 1
     assert user_events[0]["data"]["message_id"] == "uid"
     # 发在 ack 之后、正文之前（工具事件才有可用的锚点）
-    types = [c.args[1].get("type") for c in s._emit.call_args_list]
+    types = [f.get("type") for f in frames]
     assert types.index("ack") < types.index("user_message")
     if "message" in types:
         assert types.index("user_message") < types.index("message")
@@ -129,7 +138,7 @@ async def test_think_silent_mode(monkeypatch):
     s._orchestrator.process = AsyncMock(return_value=result)
     out = await s.think("s1", "你好")
     assert out == "前文说明"
-    events = [c.args[1]["event"] for c in s._emit.call_args_list]
+    events = [f["event"] for f in _drain(s)]
     assert "silent_thinking" in events
 
 

@@ -64,26 +64,3 @@ def get_version_info() -> dict:
         "full": get_version_string(),
     }
 
-
-# @link:block FnCortexVersionUpdateVersion_bfb971 = Structure
-def update_version(new_version: str) -> bool:
-    """更新版本号（写入 VERSION 文件）
-
-    Args:
-        new_version: 新版本号（格式：x.y.z-suffix）
-
-    Returns:
-        是否更新成功
-    """
-    if not _VERSION_PATTERN.match(new_version):
-        print(f"更新版本号失败: 无效格式 '{new_version}'，期望 x.y.z 或 x.y.z-suffix")
-        return False
-    try:
-        version_file = Path(__file__).parent.parent / "VERSION"
-        with open(version_file, "w") as f:
-            f.write(new_version)
-        return True
-    except Exception as e:
-        print(f"更新版本号失败: {e}")
-        return False
-

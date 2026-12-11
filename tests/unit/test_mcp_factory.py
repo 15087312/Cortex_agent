@@ -4,7 +4,7 @@ mock parse_mcp_servers / MCPServerManager / Combined* / asyncio 边界，覆盖�
 - get_server_manager: 创建单例（含锁内二次检查）、复用
 - get_mcp_tool_service: 创建单例 / create_task 路径 / RuntimeError 回退 asyncio.run /
   外层启动异常非致命
-- shutdown_mcp: 正常关闭 / 异常非致命 / 无 manager
+- shutdown_mcp_async: 正常关闭 / 异常非致命 / 无 manager
 - reset_mcp_tool_service
 """
 import asyncio
@@ -17,7 +17,6 @@ from infra.mcp.factory import (
     get_mcp_tool_service,
     get_server_manager,
     reset_mcp_tool_service,
-    shutdown_mcp,
 )
 
 
@@ -109,7 +108,8 @@ class TestGetMCPToolService:
         monkeypatch.setattr(asyncio, "create_task", fake_create_task)
         monkeypatch.setattr(asyncio, "run", fake_run)
         get_mcp_tool_service()
-        assert len(ran) == 1
+        # 无运行事件循环时不得调用 asyncio.run()（临时循环关闭会令 transport 绑定死循环）
+        assert len(ran) == 0
 
     def test_start_exception_non_fatal(self, monkeypatch):
         fake_mgr = MagicMock()
@@ -145,59 +145,39 @@ class TestGetMCPToolService:
         assert get_mcp_tool_service() is existing
 
 
-class TestShutdownMCP:
-    def test_shutdown_success(self, monkeypatch):
-        fake_mgr = MagicMock()
-        fake_mgr.shutdown = AsyncMock(return_value=None)
-
-        class _FakeLoop:
-            def __init__(self):
-                self.ran = []
-                self.closed = False
-
-            def run_until_complete(self, coro):
-                coro.close()
-                self.ran.append(coro)
-                return None
-
-            def close(self):
-                self.closed = True
-
-        loop = _FakeLoop()
-        monkeypatch.setattr(asyncio, "new_event_loop", lambda: loop)
-        factory._manager = fake_mgr
-        factory._service = object()
-        shutdown_mcp()
-        assert len(loop.ran) == 1
-        fake_mgr.shutdown.assert_called_once()
-        assert loop.closed
-        assert factory._manager is None
-        assert factory._service is None
-
-    def test_shutdown_exception_non_fatal(self, monkeypatch):
-        class _FakeLoop:
-            def run_until_complete(self, coro):
-                coro.close()
-                raise RuntimeError("loop boom")
-
-            def close(self):
-                pass
-
-        monkeypatch.setattr(asyncio, "new_event_loop", lambda: _FakeLoop())
-        factory._manager = MagicMock(shutdown=AsyncMock(return_value=None))
-        factory._service = object()
-        shutdown_mcp()  # 不抛出
-        assert factory._manager is None
-        assert factory._service is None
-
-    def test_shutdown_no_manager(self):
-        shutdown_mcp()
-        assert factory._manager is None
-        assert factory._service is None
-
-
 class TestReset:
     def test_reset_mcp_tool_service(self):
         factory._service = object()
         reset_mcp_tool_service()
         assert factory._service is None
+
+
+@pytest.mark.asyncio
+async def test_shutdown_mcp_async_closes_manager(monkeypatch):
+    """lifespan 收尾用 async 版：直接 await manager.shutdown()，不开新 loop"""
+    fake_mgr = MagicMock()
+    fake_mgr.shutdown = AsyncMock(return_value=None)
+    old_manager, old_service = factory._manager, factory._service
+    try:
+        factory._manager = fake_mgr
+        factory._service = object()
+        await factory.shutdown_mcp_async()
+        fake_mgr.shutdown.assert_awaited_once()
+        assert factory._manager is None
+        assert factory._service is None
+    finally:
+        factory._manager, factory._service = old_manager, old_service
+
+
+@pytest.mark.asyncio
+async def test_shutdown_mcp_async_no_manager_is_noop(monkeypatch):
+    old_manager, old_service = factory._manager, factory._service
+    try:
+        factory._manager, factory._service = None, None
+        monkeypatch.setattr(
+            "infra.tool_manager.service_registry.get_capability", lambda name: None
+        )
+        await factory.shutdown_mcp_async()  # 不抛
+        assert factory._manager is None
+    finally:
+        factory._manager, factory._service = old_manager, old_service

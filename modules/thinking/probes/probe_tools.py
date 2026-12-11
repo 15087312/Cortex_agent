@@ -10,6 +10,7 @@
   recall_guidance, tool_download, probe_create, view_sub_session
 """
 import asyncio
+import threading
 from typing import Dict, Any
 
 from infra.tool_manager.tool_registry import ToolRegistry
@@ -18,14 +19,42 @@ from utils.logger import setup_logger
 logger = setup_logger("probe_tools")
 
 # 模块级存储：编排器注入的当前会话引导文本
-# 按 (model_id, session_id) 双键存储，支持多 Large 模型共存
+# 按 (model_id, session_id) 双键存储，支持多 Large 模型共存。
+# 多会话/多 runner 并发读写，必须加锁；会话结束时按 session_id 清理，避免跨会话串台与泄漏。
 _session_guidance: Dict[tuple, Dict[str, str]] = {}
+_guidance_lock = threading.RLock()
+# 容量上限：会话异常结束（未走 close_session）时也不会无限增长；超限时淘汰最早写入的条目。
+MAX_GUIDANCE_ENTRIES = 128
 
 
 # @link:block FnModulesThinkingProbesProbeToolsSetSessionGuidance_0e231a = Structure
 def set_session_guidance(session_id: str, guidance: Dict[str, str], model_id: str = "large_primary") -> None:
-    """编排器调用，写入当前会话的引导文本"""
-    _session_guidance[(model_id, session_id)] = guidance
+    """编排器调用，写入当前会话的引导文本（存副本，避免外部后续修改污染）"""
+    with _guidance_lock:
+        key = (model_id, session_id)
+        _session_guidance.pop(key, None)  # 重写时刷新插入顺序（FIFO 淘汰最旧的“最后写入”）
+        _session_guidance[key] = dict(guidance)
+        while len(_session_guidance) > MAX_GUIDANCE_ENTRIES:
+            _session_guidance.pop(next(iter(_session_guidance)))
+
+
+def get_session_guidance(model_id: str, session_id: str) -> Dict[str, str]:
+    """读取会话引导文本（返回副本，调用方改不动共享状态）"""
+    with _guidance_lock:
+        return dict(_session_guidance.get((model_id, session_id), {}))
+
+
+def clear_session_guidance(session_id: str = "", model_id: str = "") -> None:
+    """清理引导文本：不传参清全部；只传 session_id 清该会话所有模型；两者都传清单条。"""
+    with _guidance_lock:
+        if not session_id and not model_id:
+            _session_guidance.clear()
+            return
+        for key in [
+            k for k in _session_guidance
+            if (not session_id or k[1] == session_id) and (not model_id or k[0] == model_id)
+        ]:
+            _session_guidance.pop(key, None)
 
 
 # ============================================================================

@@ -238,13 +238,14 @@ def test_notify_return_target_pending_block(monkeypatch):
     ct = _ct(task_context=ctx, pending={"t9": {"status": "pending"}})
     ct._model_id = "expert_y"
     import asyncio
-    sent = []
-    async def fake_send(self, msg):
-        sent.append(msg)
     import modules.thinking.communication.interface as iface_mod
-    monkeypatch.setattr(iface_mod, "get_message_bus_port", lambda: type("B", (), {"send": fake_send})())
+    from modules.thinking.communication.message_bus import ModelMessageBus
+    from modules.thinking.communication.addressing import return_bus_addr
+
+    bus = ModelMessageBus()
+    monkeypatch.setattr(iface_mod, "get_message_bus_port", lambda: bus)
     asyncio.run(ct._notify_return_target(ctx, "结果"))
-    assert sent == []  # 有 pending 委托不发送
+    assert asyncio.run(bus.receive(return_bus_addr("supervisor_x", "s1"))) == []  # 有 pending 委托不发送
 
 
 def test_notify_return_target_sends(monkeypatch):
@@ -259,14 +260,17 @@ def test_notify_return_target_sends(monkeypatch):
     ct = _ct(task_context=ctx)
     ct._model_id = "expert_y"
     import asyncio
-    sent = []
-    async def fake_send(self, msg):
-        sent.append(msg)
     import modules.thinking.communication.interface as iface_mod
-    monkeypatch.setattr(iface_mod, "get_message_bus_port", lambda: type("B", (), {"send": fake_send})())
+    from modules.thinking.communication.message_bus import ModelMessageBus
+    from modules.thinking.communication.addressing import return_bus_addr
+
+    # 真总线：结论是消息真送达 return_bus_addr，假 send 只记录对象构造
+    bus = ModelMessageBus()
+    monkeypatch.setattr(iface_mod, "get_message_bus_port", lambda: bus)
     asyncio.run(ct._notify_return_target(ctx, "最终结果"))
-    assert len(sent) == 1
-    assert sent[0].content["result"] == "最终结果"
+    delivered = asyncio.run(bus.receive(return_bus_addr("supervisor_x", "s1")))
+    assert len(delivered) == 1
+    assert delivered[0].content["result"] == "最终结果"
 
 
 def test_build_task_contract_section_no_ctx():
@@ -454,19 +458,15 @@ def _full_ct(**kw):
     ct = ContinuousThinker.__new__(ContinuousThinker)
     ct.think_fn = kw.get("think_fn", MagicMock())
     ct.max_rounds = kw.get("max_rounds", 3)
-    ct.min_rounds = 1
     ct.interval = 0.0
     ct._session_id = kw.get("session_id", "s1")
     ct._model_id = kw.get("model_id", "large_primary")
     ct._tier = kw.get("tier", "large")
     ct._task_context = None
     ct._pending_delegations = {}
-    ct._consecutive_new_delegation_rounds = 0
-    ct._last_sd_read_count = 0
     ct._delegation_results = []
     ct._last_control_data = None
     ct._last_control_decision = None
-    ct._supervisor_strict_retries = 0
     ct._running = False
     ct.history_thoughts = []
     ct.memory = None
@@ -538,7 +538,6 @@ def test_continuous_thinker_real_init():
     ct = ContinuousThinker(think_fn=None, session_id="real_s1", model_id="m1", tier="large")
     assert ct.think_fn is None
     assert ct.max_rounds == 30
-    assert ct.min_rounds == 1
     assert ct.interval == 3.0
     assert ct.memory is None  # 旧版 MemoryManager 已废弃
     assert ct._persistent_prompts == []
@@ -549,7 +548,6 @@ def test_continuous_thinker_real_init():
     assert ct._pending_delegations == {}
     assert ct.notebook is not None
     assert ct._process_collector is not None
-    assert ct._delegation_port is not None
 
 
 def test_parse_wait_seconds_real_impl():

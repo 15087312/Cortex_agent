@@ -4,6 +4,7 @@
 事件计数器不可用时的 seq 兜底、不可序列化 value、损坏 JSON、单例缓存，
 以及 `projections` 发射器的删除 / 读取失败与 usage 容错。
 """
+import json
 import threading
 
 import pytest
@@ -72,7 +73,8 @@ def test_upsert_unserializable_value_is_kept_as_preview(repo):
 
 def test_oversized_value_truncated(repo):
     payload = sp._dumps({"blob": "z" * (sp._MAX_VALUE_CHARS + 100)})
-    assert len(payload) == sp._MAX_VALUE_CHARS
+    assert len(payload) <= sp._MAX_VALUE_CHARS
+    assert json.loads(payload).get("_truncated") is True
 
 
 def test_loads_handles_empty_and_broken_json():

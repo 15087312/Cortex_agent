@@ -32,13 +32,16 @@ class AnthropicProvider(ProviderBase):
         top_p: Optional[float] = None,  # Anthropic 无 top_p，接受但忽略
         reasoning_effort: str = "",  # DeepSeek 专用，Anthropic 忽略
     ) -> Dict[str, Any]:
-        system_text = ""
+        system_parts = []
         user_messages = []
         for m in messages:
             if m.get("role") == "system":
-                system_text = m.get("content", "")
+                c = m.get("content", "")
+                if c:
+                    system_parts.append(str(c))
             else:
                 user_messages.append(m)
+        system_text = "\n\n".join(system_parts)
 
         payload: Dict[str, Any] = {
             "model": self.model_name,

@@ -154,6 +154,66 @@ async def _confirm_async(session_id: str = None) -> bool:
     return False
 
 
+# @link:block FnModulesThinkingFrontendChannelConfirmDelivery_9f4a21 = Structure
+async def confirm_frontend_delivery(session_id: str = None, timeout: float = 1.5) -> bool:
+    """真实送达确认（前端 ack 往返），优先于存在性握手。
+
+    - 发一帧 require_ack 的 proactive_handshake（content 为空，前端忽略显示）；
+    - 前端经 WS 或 POST /stream/ack 回传 ack_id；
+    - 收到回执 → True（帧确实到了前端）；超时 → 退回同步存在性判断，
+      保证旧前端 / CLI TUI / 测试替身不会被误判离线。
+    """
+    cm = _connections()
+    # 测试替身 / 旧连接管理器没有 ack API → 直接退回存在性判断（也保持 59 处 monkeypatch 生效）
+    if not hasattr(cm, "create_ack") or not hasattr(cm, "wait_ack"):
+        return confirm_frontend_connection(session_id)
+
+    raw_candidates = [session_id] if session_id else (_channels(cm) or [])
+    # send_json 在无出口时会静默 no-op（不抛异常），必须提前确认出口，
+    # 否则会白等 ack 超时；也保证只 patch 同步函数的旧测试不被延迟。
+    candidates = []
+    for sid in raw_candidates:
+        has_stream = getattr(cm, "has_stream", None)
+        if sid in (getattr(cm, "active_connections", {}) or {}) or (
+            callable(has_stream) and has_stream(sid)
+        ):
+            candidates.append(sid)
+    if not candidates:
+        # 没有任何出口：不必发探针，直接走原存在性判断（也兼容只 patch 同步函数的新旧测试）
+        return confirm_frontend_connection(session_id)
+    try:
+        ack_id = cm.create_ack()
+    except RuntimeError:
+        # 无运行中的事件循环（异常调用上下文）→ 退回存在性判断
+        return confirm_frontend_connection(session_id)
+
+    event = _build_event(
+        session_id="", msg_type="proactive", event="proactive_handshake",
+        content="", role="system",
+        data={"handshake": True},
+    )
+    event["require_ack"] = True
+    event["ack_id"] = ack_id
+    sent_any = False
+    for sid in candidates:
+        try:
+            await cm.send_json(sid, event)
+            sent_any = True
+        except Exception:
+            continue
+    if not sent_any:
+        # 没有出口可发探针：不等待 ack，直接走原存在性判断
+        cm.drop_ack(ack_id)
+        return confirm_frontend_connection(session_id)
+    try:
+        if await cm.wait_ack(ack_id, timeout=timeout):
+            return True
+    finally:
+        cm.drop_ack(ack_id)
+    # ack 超时：退回存在性判断，兼容不回执的客户端
+    return confirm_frontend_connection(session_id)
+
+
 # @link:block FnModulesThinkingFrontendChannelRunAsync_763337 = Structure
 def _run_async(coro):
     """在独立线程中同步执行异步协程（不阻塞主事件循环）"""
@@ -310,7 +370,3 @@ async def generate_and_push(
         identity_name=identity_name,
     )
     return text
-
-
-# 模块级锁（预留：若未来需要串行化握手）
-_handshake_lock = threading.Lock()

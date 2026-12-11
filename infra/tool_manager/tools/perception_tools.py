@@ -29,7 +29,7 @@ logger = setup_logger("perception_tools")
     },
     risk_level="LOW",
     category="perception",
-    core=True,
+    core=False,
 )
 async def transcribe_audio(
     audio_base64: str = "",
@@ -77,8 +77,7 @@ async def transcribe_audio(
 @ToolRegistry.register(
     "understand_screen",
     description=(
-        "截取当前屏幕并调用视觉模型对屏幕内容进行智能理解。"
-        "视觉后端由 VISION_BACKEND 决定：本地 MLX-VLM / transformers，或云端视觉 API；"
+        "按需截取当前屏幕并调用云端视觉 API 对屏幕内容进行理解；"
         "返回当前应用、主要文字内容、界面布局。"
     ),
     params={
@@ -229,6 +228,11 @@ async def _vision_understand(
         "3. keyboard_type(text=\"内容\") → 输入文本\n"
         "4. keyboard_press(key=\"enter\") → 按回车提交\n"
         "5. 可选：再次 detect_ui_elements() 验证操作结果\n\n"
+        "【元素级语义操作（无需算坐标）】\n"
+        "把本工具返回的元素对象直接传给 ui_type_at_element(element, text) / "
+        "ui_hover_element(element) / ui_scroll_at_element(element, clicks)；\n"
+        "按文字直接点击用 ui_find_and_click(text)；无障碍节点找不到目标时用 "
+        "ui_find_image(template_path) 做图像模板定位（图标/画布类界面）。\n\n"
         "坐标说明：返回的 center_x/center_y 可直接传给 mouse_click。"
     ),
     params={

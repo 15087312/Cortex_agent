@@ -6,7 +6,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from modules.perception.detectors.window_detector import WindowDetector
-from modules.perception.detectors.ocr_detector import OCRDetector
 from modules.perception.detectors.voice_detector import VoiceDetector, extract_instruction
 from modules.perception.detectors.touchpoint_detector import TouchpointDetector
 
@@ -87,77 +86,6 @@ def test_window_reset():
     w._last_window = "x"
     w.reset()
     assert w._last_window is None
-
-
-# ── ocr_detector ──
-
-def _ocr():
-    d = OCRDetector.__new__(OCRDetector)
-    d._threshold = 0.1
-    d._cooldown = 5.0
-    d._lock = threading.Lock()
-    d._last_trigger_time = 0.0
-    d._last_texts = []
-    d._event_bus = None
-    d._sub_id = ""
-    d._running = False
-    return d
-
-
-def test_ocr_on_screen_diff_below_threshold():
-    d = _ocr()
-    ev = type("E", (), {"payload": {"change_ratio": 0.01}})()
-    d._on_screen_diff(ev)
-    assert d._last_trigger_time == 0.0
-
-
-def test_ocr_on_screen_diff_above_threshold(monkeypatch):
-    d = _ocr()
-    ev = type("E", (), {"payload": {"change_ratio": 0.5}})()
-    monkeypatch.setattr(threading.Thread, "start", lambda self: None)
-    d._on_screen_diff(ev)
-    assert d._last_trigger_time > 0
-
-
-def test_ocr_on_screen_diff_cooldown():
-    d = _ocr()
-    d._last_trigger_time = __import__("time").time()
-    ev = type("E", (), {"payload": {"change_ratio": 0.9}})()
-    d._on_screen_diff(ev)
-
-
-def test_ocr_run_no_screenshot(monkeypatch):
-    d = _ocr()
-    import utils.screen_capture as sc_mod
-    monkeypatch.setattr(sc_mod, "capture_screen", lambda: None)
-    d._run_ocr()
-
-
-def test_ocr_run_publishes(monkeypatch, perception_bus):
-    d = _ocr()
-    import utils.screen_capture as sc_mod
-    from modules.perception.events.types import PerceptionEventType
-
-    received, bus = perception_bus
-    monkeypatch.setattr(sc_mod, "capture_screen", lambda: "shot")
-    monkeypatch.setattr(d, "_ocr识别", lambda b64: ["文本1"])
-    d._run_ocr()
-    assert len(received) == 1, "OCR 事件必须真送达事件总线的订阅者"
-    event = received[0]
-    assert event.event_type == PerceptionEventType.SCREEN_OCR
-    assert event.payload["new_texts"] == ["文本1"]
-
-
-def test_ocr_run_no_texts(monkeypatch, perception_bus):
-    d = _ocr()
-    import utils.screen_capture as sc_mod
-
-    received, bus = perception_bus
-    monkeypatch.setattr(sc_mod, "capture_screen", lambda: "shot")
-    monkeypatch.setattr(d, "_ocr识别", lambda b64: [])
-    d._run_ocr()  # 不发布
-    assert received == []
-    assert bus.get_stats()["total_events"] == 0
 
 
 # ── voice_detector ──

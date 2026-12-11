@@ -39,7 +39,7 @@ def git_status(workdir: Optional[str] = None) -> Dict[str, Any]:
     r = _run_git(["status", "--porcelain"], workdir)
     if not r["success"]: return r
     lines = [l for l in r.get("stdout", "").split("\n") if l.strip()]
-    staged = [l[3:] for l in lines if l[0] != " " and l[1] != " "]
+    staged = [l[3:] for l in lines if l[0] not in (" ", "?")]
     unstaged = [l[3:] for l in lines if l[0] == " " and l[1] != " "]
     untracked = [l[3:] for l in lines if l.startswith("??")]
     modified = [l[3:] for l in lines if l[1] == "M" or (l[0] == " " and l[1] == "M")]
@@ -70,8 +70,12 @@ def git_push(remote: str = "origin", branch: Optional[str] = None, workdir: Opti
     return _run_git(cmd, workdir)
 
 # @link:block FnInfraToolManagerToolsGitToolsGitPull_81c04e = Structure
-@ToolRegistry.register("git_pull", description="从远程仓库拉取最新代码。", params={"remote": "可选，远程仓库名（默认 origin）", "branch": "可选，分支名"}, risk_level="LOW", category="query")
+@ToolRegistry.register("git_pull", description="从远程仓库拉取最新代码。", params={"remote": "可选，远程仓库名（默认 origin）", "branch": "可选，分支名"}, risk_level="MEDIUM", category="mutation", tags=["mutation"])
 def git_pull(remote: str = "origin", branch: Optional[str] = None, workdir: Optional[str] = None) -> Dict[str, Any]:
+    if remote.startswith("-"):
+        return {"error": f"remote 参数不能以 '-' 开头: {remote}", "success": False}
+    if branch and branch.startswith("-"):
+        return {"error": f"branch 参数不能以 '-' 开头: {branch}", "success": False}
     cmd = ["pull", remote]
     if branch: cmd.append(branch)
     return _run_git(cmd, workdir)

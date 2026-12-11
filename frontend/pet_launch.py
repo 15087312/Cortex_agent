@@ -25,8 +25,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 try:
     from infra.watchdog import bind_backend as _bind_backend
     _bind_backend(fail_after=120)  # 冷启动时后端就绪需 1~2 分钟，等足再判定
-except Exception:
-    pass
+except Exception as e:
+    print(f"[WARN] 桌宠绑定后端失败，后端退出时可能无法自动退出: {e}", file=sys.stderr)
 
 # macOS 透明 QWebEngineView 需要共享 OpenGL 上下文 + Chromium 透明视觉 flag
 # （could not create image from display 的修复）。必须在 QApplication 实例创建前设置。

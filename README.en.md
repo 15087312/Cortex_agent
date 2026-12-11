@@ -203,10 +203,11 @@ Window changes / screen diffs / OCR / voice / file-change detection with 1Hz hea
 | `edit` | Write operations require user confirmation |
 | `yolo` | Security-expert detection only; skips user confirmation |
 | `control` | MEDIUM+ tools require individual user confirmation |
+| `nocheck` | Skip all reviews (dangerous) |
 
-Other key configuration: `PERCEPTION_ENABLED`, `DIFFERENCE_DETECTOR_ENABLED`, `PROACTIVE_OUTREACH_ENABLED`,
-`SECURITY_REVIEW_MODE`, `CORTEX_MODE` (agent/chatonly), `DESKTOP_PET_ENABLED`, etc.
-See [.env.example](.env.example) and [docs/CONFIG_VALUE_EVOLUTION.md](docs/CONFIG_VALUE_EVOLUTION.md) for the full configuration.
+Other key configuration: `WORKSPACE_DIR` (workspace folder; empty = unlimited), `PERCEPTION_ENABLED`, `DIFFERENCE_DETECTOR_ENABLED`,
+`CORTEX_MODE` (agent/chatonly), `DESKTOP_PET_ENABLED`, `LARGE_MODEL_CONTEXT_LENGTH`, etc.
+See [.env.example](.env.example) for the full configuration.
 
 ---
 
@@ -304,10 +305,10 @@ The **module coverage manifest** proves that all production modules (including t
 
 - **Memory safety**: detection (`[LEAK-DETECT]` reports) + verification (`tests/leak/` with 10 leak test classes, 10/10 identified) + localization (`leak_check.py` RSS monitoring) + termination (watchdog). The module coverage manifest proves all production modules (including the frontend proxy layer) are executed by tests.
 - **Dependency injection**: capability ports in `infra/tool_manager/service_registry.py` + assembly layer in `bootstrap.py` + startup-time missing-dependency validation — reverse dependencies from `infra→modules` reduced to zero.
-- **MCP lifecycle**: independent hot-plugging (`remove_server`/`replace_server`) + automatic reconnection with exponential backoff — aligned with the dsh mcp-client.
+- **MCP lifecycle**: independent hot-plugging (`remove_server`/`replace_server`) + automatic reconnection with exponential backoff — aligned with the dsh mcp-client; models can hot-swap at runtime via the `mcp_replace_server` tool (new config connects first; failures leave the old connection intact and in-flight calls are drained).
 - **Background thread safety**: class-level `weakref` registries for screen sources/event buses/voice detection + unified conftest cleanup, eliminating random test hangs.
 - **Dependency injection**: capability ports in `infra/tool_manager/service_registry.py` + assembly layer in `bootstrap.py` + startup-time missing-dependency validation — reverse dependencies from `infra→modules` reduced to zero.
-- **MCP lifecycle**: independent hot-plugging (`remove_server`/`replace_server`) + automatic reconnection with exponential backoff — aligned with the dsh mcp-client.
+- **MCP lifecycle**: independent hot-plugging (`remove_server`/`replace_server`) + automatic reconnection with exponential backoff — aligned with the dsh mcp-client; models can hot-swap at runtime via the `mcp_replace_server` tool (new config connects first; failures leave the old connection intact and in-flight calls are drained).
 - **Background thread safety**: class-level `weakref` registries for screen sources/event buses/voice detection + unified conftest cleanup, eliminating random test hangs.
 - **Isolation principle**: never touch production databases (temporary SQLite + monkeypatched singletons); relaxed timeouts when loading heavy libraries; `except: pass` error swallowing forbidden; test fakes must match real model fields.
 - **Bug log**: [docs/bugfixes/](docs/bugfixes/README.en.md) (split by module, §1-§110 including systematic pattern audits); see `docs/MEMORY_LEAK_TESTING.en.md` for the memory-safety framework.
@@ -375,8 +376,8 @@ The client bundles the Vue build output `frontend/dist` (run `cd frontend && npm
 | [docs/ARCHITECTURE.en.md](docs/ARCHITECTURE.en.md) | Detailed architecture design |
 | [docs/THINKING_ARCHITECTURE.en.md](docs/THINKING_ARCHITECTURE.en.md) | Thinking module internals (dual-layer ReAct loop) |
 | [docs/MEMORY_INJECTION.en.md](docs/MEMORY_INJECTION.en.md) | Memory system and injection pipeline |
-| [docs/CONFIG_VALUE_EVOLUTION.en.md](docs/CONFIG_VALUE_EVOLUTION.en.md) | Value-evolution configuration |
-| [docs/bugfixes/README.en.md](docs/bugfixes/README.en.md) | Error log and fix records index (split by module, §1-§110, incl. fake-test/security/coverage lessons) |
+| [docs/DEAD_CODE_AND_ARCHITECTURE_AUDIT.en.md](docs/DEAD_CODE_AND_ARCHITECTURE_AUDIT.en.md) | Full-repo dead-code, unused-config, and functional architecture audit |
+| [docs/bugfixes/README.en.md](docs/bugfixes/README.en.md) | Error log and fix records index (split by module, §1-§148, incl. fake-test/security/coverage lessons) |
 | [frontend/ARCHITECTURE.en.md](frontend/ARCHITECTURE.en.md) | Frontend architecture |
 | [frontend/README.en.md](frontend/README.en.md) | Frontend usage/development |
 

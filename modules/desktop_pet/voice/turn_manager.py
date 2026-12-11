@@ -65,7 +65,7 @@ class TurnManager:
             try:
                 self._on_state_change(new_state)
             except Exception as e:
-                logger.debug(f"状态回调失败: {e}")
+                logger.warning(f"语音状态回调失败，前端状态可能不同步: {e}")
 
 # @link:block FnModulesDesktopPetVoiceTurnManagerOnSpeechStart_fe563a = Structure
     def on_speech_start(self):

@@ -106,7 +106,7 @@ Performance test class `TestPerformance` marked `slow` (machine-load dependent, 
 **Coverage:** 57% → 60% (miss -335 lines). Remaining low coverage concentrates in modules needing real environments/heavy mocks:
 api_stream (35%), model_runner (45%), image_analyzer (23%→incl. local vision), speech_recognizer/hardware_input/
 mouse_keyboard/perception_tools/cdp_scanner (external hardware dependencies). High-risk items needing confirmation see
-`docs/BUGS_REQUIRING_CONFIRMATION.md` (no new high-risk behavior changes this round; everything found was ordinary bugs fixed directly).
+`docs/bugfixes/pending.en.md` (no new high-risk behavior changes this round; everything found was ordinary bugs fixed directly).
 
 ### 27.21 Backend test completion (continued): coverage 60% → 61%
 

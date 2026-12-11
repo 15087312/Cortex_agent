@@ -391,6 +391,8 @@ class DelegationPipelineRunner:
         self.steps = list(steps)
         self.on_error = on_error if on_error in ("abort_and_report", "continue") else "abort_and_report"
         self.return_to_session_id = return_to_session_id or session_id
+        from modules.thinking.communication.addressing import runner_bus_addr
+        self._bus_addr = runner_bus_addr(self.mailbox_id, self.return_to_session_id or self.session_id)
         self.task_id = task_id or f"task_{uuid.uuid4().hex[:8]}"
         self.parent_delegation_id = parent_delegation_id
         self.origin_task_id = origin_task_id or self.task_id
@@ -568,8 +570,10 @@ class DelegationPipelineRunner:
                     elapsed_s=time.time() - started_at,
                 )
 
-            # 先消费队列中已到达的消息
-            msgs = await bus.receive(self.mailbox_id, limit=20)
+            # 先消费队列中已到达的消息（同时兼容带 session 后缀的真实回传地址与旧裸地址）
+            msgs = await bus.receive(self._bus_addr, limit=20)
+            if self._bus_addr != self.mailbox_id:
+                msgs = list(msgs) + list(await bus.receive(self.mailbox_id, limit=20))
             for msg in msgs:
                 content = getattr(msg, "content", None)
                 if not isinstance(content, dict) or content.get("action") != "thinking_result":
@@ -674,7 +678,9 @@ class DelegationPipelineRunner:
     async def run(self) -> str:
         """执行整条接力工作流，完成后一次性通过 MessageBus 唤醒发起上级。"""
         bus = self._get_bus()
-        await bus.subscribe(self.mailbox_id, self._on_bus_message)
+        await bus.subscribe(self._bus_addr, self._on_bus_message)
+        if self._bus_addr != self.mailbox_id:
+            await bus.subscribe(self.mailbox_id, self._on_bus_message)
         self._init_projector()
 
         final_state: Dict[str, Any] = {
@@ -720,7 +726,9 @@ class DelegationPipelineRunner:
             final_state["step_results"] = results
         finally:
             try:
-                await bus.unsubscribe(self.mailbox_id, self._on_bus_message)
+                await bus.unsubscribe(self._bus_addr, self._on_bus_message)
+                if self._bus_addr != self.mailbox_id:
+                    await bus.unsubscribe(self.mailbox_id, self._on_bus_message)
             except Exception:
                 pass
             _unregister_pipeline(self.pipeline_id)
@@ -771,6 +779,7 @@ class DelegationPipelineRunner:
                         "caller_tier": self.caller_tier,
                         "pipeline_id": self.pipeline_id,
                         "pipeline_completed": not aborted and not self._cancelled,
+                        "failed": bool(aborted or self._cancelled),
                     },
                 )
             )
@@ -796,11 +805,6 @@ def _register_pipeline(runner: DelegationPipelineRunner) -> None:
 # @link:block FnModulesThinkingCoreWorkflowOrchestrationUnregisterPipeline_253af3 = Structure
 def _unregister_pipeline(pipeline_id: str) -> None:
     _active_pipelines.pop(pipeline_id, None)
-
-
-# @link:block FnModulesThinkingCoreWorkflowOrchestrationGetActivePipeline_e9e0ba = Structure
-def get_active_pipeline(pipeline_id: str) -> Optional[DelegationPipelineRunner]:
-    return _active_pipelines.get(pipeline_id)
 
 
 # @link:block FnModulesThinkingCoreWorkflowOrchestrationCancelDelegationPipeline_17d19 = Structure

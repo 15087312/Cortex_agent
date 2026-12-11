@@ -122,7 +122,9 @@ def test_memory_extract_counter_per_persona(store):
     for hid in (10, 11, 12):
         assert store.bump_memory_extract_count(1, hid) == (hid - 9)
     assert store.get_memory_extract_state(1)["pending_count"] == 3
-    assert store.get_memory_extract_state(1)["last_history_id"] == 12
+    # 去重列独立记录 12，已提炼水位线 last_history_id 仍保持 0（不跳过未提炼历史）
+    assert store.get_memory_extract_state(1)["last_counted_history_id"] == 12
+    assert store.get_memory_extract_state(1)["last_history_id"] == 0
     # 重复/更旧的 id 不重复计数
     assert store.bump_memory_extract_count(1, 12) == 3
     assert store.bump_memory_extract_count(1, 9) == 3
@@ -147,6 +149,14 @@ def test_get_history_after_id(store):
     assert rows[0]["content"] == "问2"
 
 
+def test_auto_speak_config_roundtrip(store):
+    """auto_speak 是可配置开关，默认关闭，写读都按 bool。"""
+    assert store.get_config()["auto_speak"] is False
+    assert store.update_config({"auto_speak": True})["auto_speak"] is True
+    assert store.get_config()["auto_speak"] is True
+    assert store.update_config({"auto_speak": False})["auto_speak"] is False
+
+
 def test_tools_whitelist_config_roundtrip(store):
     """tools_whitelist 存 JSON 列表，回读为 list；空=默认白名单。"""
     from modules.desktop_pet.react_loop import CustomLoop
@@ -163,10 +173,30 @@ def test_tools_whitelist_config_roundtrip(store):
     assert store.get_config()["tools_whitelist"] == sorted(CustomLoop.PET_TOOL_WHITELIST)
 
 
-def test_allowed_tools_from_config():
-    """CustomLoop._allowed_tools：配置有值用配置，空用默认，内置工具始终允许。"""
+def test_pet_readonly_tools_are_query_only():
+    """桌宠新增的只读工具必须确实是 LOW/query 类：pet 角色只被允许 query，
+    把 mutation/admin 工具放进白名单只会在安全门控处失败。"""
     from modules.desktop_pet.react_loop import CustomLoop
-    custom = {"read_text_file": {}, "web_search": {}}
-    assert CustomLoop._allowed_tools({"tools_whitelist": ["read_text_file"]}) == {"read_text_file", "sleep"}
+    from infra.tool_manager.tool_registry import ToolRegistry
+
+    readonly = {
+        "read", "directory_tree", "git_status", "git_diff",
+        "knowledge_list", "knowledge_search",
+        "find_definition", "find_references", "get_function_signature",
+        "list_dependencies", "mcp_discover", "mcp_server_status",
+        "blackboard_history", "memory_match", "memory_score", "tools_search",
+    }
+    assert readonly <= CustomLoop.PET_TOOL_WHITELIST
+    for name in readonly:
+        info = ToolRegistry.get_tool(name)
+        assert info is not None, f"{name} 未注册"
+        assert info.risk_level == "LOW", f"{name} 不是 LOW 风险"
+        assert info.category == "query", f"{name} 不是 query 类"
+
+
+def test_allowed_tools_from_config():
+    """CustomLoop._allowed_tools：配置白名单必须与 PET_TOOL_WHITELIST 取交集（防越权），sleep 始终允许。"""
+    from modules.desktop_pet.react_loop import CustomLoop
+    assert CustomLoop._allowed_tools({"tools_whitelist": ["read", "exec_command"]}) == {"read", "sleep"}
     assert CustomLoop._allowed_tools({"tools_whitelist": []}) == set(CustomLoop.PET_TOOL_WHITELIST)
     assert CustomLoop.PET_TOOL_WHITELIST <= CustomLoop._allowed_tools(None)

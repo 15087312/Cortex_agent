@@ -315,6 +315,35 @@ def test_main_wait_timeout_exit(monkeypatch):
     proc.terminate.assert_called_once()
 
 
+def test_launch_qt_propagates_backend_pid_and_cleans_up(monkeypatch):
+    """--qt 启动必须把后端 PID 透传给 server.py 与 frontend/main.py，防止双后端抢 8080。"""
+    args = MagicMock()
+    args.port = 8080
+    backend_proc = MagicMock()
+    backend_proc.pid = 43210
+    backend_proc.poll.return_value = None
+    spawned = []
+
+    def fake_popen(cmd, **kwargs):
+        p = MagicMock()
+        p.poll.return_value = None
+        spawned.append((cmd, kwargs))
+        return p
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(cm, "_get_project_root", lambda: Path("/tmp"))
+    monkeypatch.setattr(cm, "_wait_port", lambda port, timeout=5: True)
+    monkeypatch.setattr(cm.signal, "signal", lambda *a, **k: None)
+
+    cm._launch_qt(args, "http://127.0.0.1:8080", backend_proc, lambda: None)
+
+    assert len(spawned) == 2
+    for _cmd, kw in spawned:
+        assert kw["env"]["CORTEX_BACKEND_PID"] == "43210"
+        assert kw["env"]["SERVER_PORT"] == "8080"
+    backend_proc.terminate.assert_called_once()
+
+
 def test_start_backend_save_port_exception(monkeypatch):
     args = MagicMock()
     args.api_url = None

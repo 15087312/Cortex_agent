@@ -283,10 +283,10 @@ def test_clear_tool_events(auth, fake_tm, client):
 
 # ── 启用 / 源码 / 信息 ──────────────────────────────────────────────────────
 
-def test_set_tool_enabled(isolate_settings, client):
+def test_set_tool_enabled(auth, isolate_settings, client):
     name = _register_api_tool("api_enable_me", _api_tool_func, source="dynamic")
     try:
-        r = client.put(f"/tools/enabled/{name}", json={"enabled": False})
+        r = client.put(f"/tools/enabled/{name}", json={"enabled": False}, headers={"X-API-Key": AUTH_KEY})
         assert r.status_code == 200
         body = r.json()
         assert body["success"] is True
@@ -296,8 +296,8 @@ def test_set_tool_enabled(isolate_settings, client):
         _unregister_api_tool(name)
 
 
-def test_set_tool_enabled_not_found(isolate_settings, client):
-    r = client.put("/tools/enabled/ghost_tool", json={"enabled": False})
+def test_set_tool_enabled_not_found(auth, isolate_settings, client):
+    r = client.put("/tools/enabled/ghost_tool", json={"enabled": False}, headers={"X-API-Key": AUTH_KEY})
     assert r.status_code == 200
     body = r.json()
     assert body["success"] is False

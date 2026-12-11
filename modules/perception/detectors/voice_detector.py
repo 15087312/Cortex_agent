@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 
-from modules.perception.detectors.base import PerceptionDetector
+from modules.perception.detectors.base import PerceptionDetector, dependency_available
 from modules.perception.events.types import PerceptionEvent, PerceptionEventType
 from utils.logger import setup_logger
 
@@ -94,14 +94,14 @@ class VoiceDetector(PerceptionDetector):
 
 # @link:block FnModulesPerceptionDetectorsVoiceDetectorCheckAvailability_d30300 = Structure
     def _check_availability(self) -> bool:
-        try:
-            import speech_recognition  # noqa: F401
-            import pyaudio  # noqa: F401
-            import whisper  # noqa: F401
-            return True
-        except ImportError as e:
-            logger.debug(f"语音依赖不可用: {e}")
+        missing = [
+            name for name in ("speech_recognition", "pyaudio", "whisper")
+            if not dependency_available(name)
+        ]
+        if missing:
+            logger.debug(f"语音依赖不可用: {', '.join(missing)}")
             return False
+        return True
 
 # @link:block FnModulesPerceptionDetectorsVoiceDetectorIsAvailable_166ee4 = Structure
     def is_available(self) -> bool:
@@ -116,6 +116,18 @@ class VoiceDetector(PerceptionDetector):
     def start(self) -> None:
         # @link:block Voice_Guard = Guard
         if not self._available or self._running:
+            return
+
+        try:
+            from modules.desktop_pet.voice.voice_policy import evaluate_voice_policy
+            policy = evaluate_voice_policy(requested_always_on=True)
+            if not policy["always_on_allowed"]:
+                logger.info(
+                    f"语音常开检测器未启动（需先录入主人声纹并开启声纹验证: {policy['blocked_reason']}）"
+                )
+                return
+        except Exception as e:
+            logger.warning(f"语音常开策略检查失败，拒绝启动后台麦克风: {e}")
             return
 
         try:
@@ -189,6 +201,30 @@ class VoiceDetector(PerceptionDetector):
                 if not self._running:
                     break
 
+                # ── 声纹识别门控前移到 ASR 之前（常开模式仅接受主人，fail-closed）──
+                speaker = None
+                similarity = 0.0
+                try:
+                    from modules.perception.voiceprint_gate import evaluate_voiceprint
+                    wav_data = audio.get_wav_data() if hasattr(audio, "get_wav_data") else b""
+                    vp = evaluate_voiceprint(
+                        wav_data,
+                        mode="always_on",
+                        owner_required=True,
+                        is_raw_pcm=False,
+                    )
+                    if not vp.get("allowed"):
+                        logger.info(
+                            f"语音唤醒在 ASR 前被声纹门控拦截 (reason={vp.get('reason', 'not_owner')}, "
+                            f"sim={vp.get('similarity', 0.0):.3f})"
+                        )
+                        continue
+                    speaker = vp.get("speaker")
+                    similarity = float(vp.get("similarity") or 0.0)
+                except Exception as _vp_err:
+                    logger.warning(f"[VoiceDetector] 声纹校验异常，fail-closed 拦截: {_vp_err}")
+                    continue
+
                 text = self._recognize(audio)
                 if not text:
                     continue
@@ -205,18 +241,25 @@ class VoiceDetector(PerceptionDetector):
                     continue
 
                 logger.info(
-                    f"语音唤醒: wake={self._wake_word!r} text={clean[:80]}"
+                    f"语音唤醒(主人): wake={self._wake_word!r} speaker={speaker or '-'} text={clean[:80]}"
                 )
+
+                ev_payload: Dict[str, Any] = {
+                    "text": clean,
+                    "raw": text,
+                    "language": self._language,
+                    "owner_verified": True,
+                    "speaker_role": "owner",
+                }
+                if speaker:
+                    ev_payload["speaker"] = speaker
+                    ev_payload["speaker_similarity"] = similarity
 
                 event = PerceptionEvent(
                     event_type=PerceptionEventType.SPEECH_DETECTED,
                     source="voice",
                     importance=0.8,
-                    payload={
-                        "text": clean,
-                        "raw": text,
-                        "language": self._language,
-                    },
+                    payload=ev_payload,
                 )
                 with self._events_lock:
                     self._events.append(event)
@@ -251,7 +294,7 @@ class VoiceDetector(PerceptionDetector):
                 )
                 return text or None
             except Exception as e:
-                logger.debug(f"云端 STT 失败: {e}")
+                logger.warning(f"云端 STT 失败，本段语音丢弃: {e}")
                 return None
 
         import speech_recognition as sr
@@ -264,7 +307,7 @@ class VoiceDetector(PerceptionDetector):
         except sr.UnknownValueError:
             return None
         except Exception as e:
-            logger.debug(f"Whisper 失败: {e}")
+            logger.warning(f"Whisper 失败，本段语音丢弃: {e}")
 
         # 不降级到 Google STT（避免将用户音频发送到外部服务器）
         return None

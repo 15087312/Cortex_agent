@@ -106,7 +106,10 @@ class ToolManager:
         count_before = len(ToolRegistry._tools)
         from . import tools  # noqa: F401 — 触发自动扫描
         count = len(ToolRegistry._tools) - count_before
-        self.logger.info(f"内置工具加载完成，新增 {count} 个，共 {len(ToolRegistry._tools)} 个")
+        if count > 0:
+            self.logger.info(f"内置工具加载完成，新增 {count} 个，共 {len(ToolRegistry._tools)} 个")
+        else:
+            self.logger.debug(f"内置工具已就绪（共 {len(ToolRegistry._tools)} 个）")
 
 # @link:block FnInfraToolManagerToolManagerRecordToolEvent_2fdca3 = Structure
     def _record_tool_event(
@@ -150,7 +153,7 @@ class ToolManager:
                     }
                 )
         except Exception as e:
-            self.logger.debug(f"黑盒日志记录失败 (非致命): {e}")
+            self.logger.warning(f"黑盒日志记录失败，审计链可能不完整: {e}")
 
         return event
 
@@ -196,7 +199,15 @@ class ToolManager:
             caller_role: 调用者角色 (large/supervisor/expert/user)
             caller_model_id: 调用者的 model_id
         """
-        return self._call_mcp_sync(tool_name, params or {}, caller_role, caller_model_id, source="async")
+        import asyncio
+        return await asyncio.to_thread(
+            self._call_mcp_sync,
+            tool_name,
+            params or {},
+            caller_role,
+            caller_model_id,
+            source="async",
+        )
 
 # @link:block FnInfraToolManagerToolManagerCallToolSync_3b7039 = Structure
     def call_tool_sync(self, tool_name: str, params: Dict[str, Any] = None,
@@ -212,26 +223,6 @@ class ToolManager:
             caller_model_id: 调用者的 model_id
         """
         return self._call_mcp_sync(tool_name, params or {}, caller_role, caller_model_id, source="sync")
-
-# @link:block FnInfraToolManagerToolManagerCallFromJson_dab777 = Structure
-    def call_from_json(self, json_str: str, caller_role: str = "expert") -> Dict[str, Any]:
-        """从JSON字符串调用工具
-
-        Args:
-            json_str: JSON 格式的工具调用
-            caller_role: 调用者角色
-        """
-        tool_call = extract_json(json_str)
-        tool_name = tool_call.get("tool", "none")
-        params = tool_call.get("params", {})
-
-        if tool_name == "none":
-            return {"success": True, "tool": "none", "result": None, "error": None}
-
-        result = self.call_tool_sync(tool_name, params, caller_role=caller_role)
-        result["tool"] = tool_name
-        result["source"] = "json"
-        return result
 
 # @link:block FnInfraToolManagerToolManagerGetToolEvents_533776 = Structure
     def get_tool_events(
@@ -305,7 +296,7 @@ class ToolManager:
                     if name not in tools:
                         tools[name] = spec.to_listing()
             except Exception as e:
-                self.logger.debug(f"MCP 工具列出来源异常: {e}")
+                self.logger.warning(f"MCP 工具列出来源异常，模型可见工具集可能变小: {e}")
         return tools
 
 # @link:block FnInfraToolManagerToolManagerListBySource_33542b = Structure
@@ -323,7 +314,7 @@ class ToolManager:
                 else:
                     by_source["mcp"].extend(mcp_names)
             except Exception as e:
-                self.logger.debug(f"MCP 工具列表获取失败: {e}")
+                self.logger.warning(f"MCP 工具列表获取失败，模型可见工具集可能变小: {e}")
         return by_source
     
 # @link:block FnInfraToolManagerToolManagerGetToolInfo_ea2c78 = Structure
@@ -337,7 +328,7 @@ class ToolManager:
                 if spec:
                     return spec.to_listing()
             except Exception as e:
-                self.logger.debug(f"MCP 工具详情查询失败: {e}")
+                self.logger.warning(f"MCP 工具详情查询失败: {e}")
         if not tool:
             return None
 
@@ -361,8 +352,13 @@ class ToolManager:
             try:
                 service = self._get_mcp_service()
                 mcp_tools = service.list_tools()
-                mcp_tool_names = list(mcp_tools.keys())
-            except Exception:
+                # 只计入真实远程 MCP 工具，避免把已合并进 CombinedToolProvider 的本地工具重复统计
+                mcp_tool_names = [
+                    name for name, spec in mcp_tools.items()
+                    if getattr(spec, "source", "") == "mcp" and name not in all_tools
+                ]
+            except Exception as e:
+                self.logger.warning(f"MCP 工具统计获取失败，计数可能偏小: {e}")
                 mcp_tool_names = []
         else:
             mcp_tool_names = []

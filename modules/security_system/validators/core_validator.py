@@ -36,8 +36,8 @@ class CoreValidator:
         try:
             from config.settings import settings
             return settings.effective_execution_mode == "nocheck"
-        except Exception as _swallowed_err:
-            logger.debug(f"[_mode_nocheck] ignored Exception: {_swallowed_err}")
+        except Exception as e:
+            logger.warning(f"[_mode_nocheck] 执行模式读取失败，按严格模式处理: {e}", exc_info=True)
             return False
 
 # @link:block FnModulesSecuritySystemValidatorsCoreValidatorLooksLikeSystemCommand_53e = Structure

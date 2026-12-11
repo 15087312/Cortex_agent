@@ -22,9 +22,9 @@ SOCKET_PATH = os.environ.get(
     "CORTEX_SCREEN_CAPTURE_SOCKET",
     "/tmp/cortex_screen_capture.sock",
 )
-# 单次请求超时（秒）。daemon 正常截图约 1s；压到 4s 让取帧快速失败，
-# 避免把 MCP 子进程的调用链拖到父进程超时阈值（原来 8s + ping 1s 已逼近 10s）。
-DEFAULT_TIMEOUT = 4.0
+# 单次请求超时（秒）。热帧走 stale-while-revalidate <50ms 返回；
+# 冷启动首帧 screencapture(-t jpg) 约 2.7s，5.0s 既覆盖首帧又远小于 MCP 父进程 20s 超时。
+DEFAULT_TIMEOUT = 5.0
 _DAEMON_START_LOCK = threading.Lock()
 
 
@@ -114,6 +114,26 @@ def _warn_throttled(msg: str):
 def ping(timeout: float = DEFAULT_TIMEOUT) -> bool:
     """健康检查：daemon 是否在线"""
     resp = _rpc("ping", timeout=timeout)
+    return bool(resp and "result" in resp and resp["result"].get("ok"))
+
+
+# @link:block FnUtilsScreenCaptureDaemonClientGetInfo_7a1c42 = Structure
+def get_daemon_info(timeout: float = 1.5) -> Optional[dict]:
+    """返回在线 daemon 的元信息（pid / version / backend）；不在线返回 None。"""
+    if not os.path.exists(SOCKET_PATH):
+        return None
+    resp = _rpc("ping", timeout=timeout)
+    if resp and "result" in resp and resp["result"].get("ok"):
+        return resp["result"]
+    return None
+
+
+# @link:block FnUtilsScreenCaptureDaemonClientRequestShutdown_51f8e2 = Structure
+def request_shutdown(timeout: float = 1.5) -> bool:
+    """请求在线 daemon 优雅退出（用于版本升级替换旧 daemon）。"""
+    if not os.path.exists(SOCKET_PATH):
+        return False
+    resp = _rpc("shutdown", timeout=timeout)
     return bool(resp and "result" in resp and resp["result"].get("ok"))
 
 

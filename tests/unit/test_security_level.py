@@ -16,11 +16,9 @@ def test_security_level_enum_values():
 def test_forbidden_lists_nonempty():
     from modules.security_system.security_level import (
         FORBIDDEN_SYSTEM_COMMANDS,
-        PROTECTED_CORE_MODULES,
         FORBIDDEN_CODE_PATTERNS,
     )
     assert FORBIDDEN_SYSTEM_COMMANDS
-    assert PROTECTED_CORE_MODULES
     assert FORBIDDEN_CODE_PATTERNS
 
 

@@ -10,17 +10,10 @@
 """
 from dataclasses import dataclass, field
 from typing import List, Dict, Optional
-from enum import Enum
 from utils.logger import get_logger
 from infra.tool_policy import DEFAULT_TOOL_WHITELISTS
 
 logger = get_logger(__name__)
-
-
-class ModelTier(str, Enum):
-    LARGE = "large"
-    SUPERVISOR = "supervisor"
-    EXPERT = "expert"
 
 
 # 外部 YAML 覆盖层
@@ -177,11 +170,6 @@ DEFAULT_SKILL_IDS: Dict[str, str] = {
 # @link:block FnModulesThinkingIdentityGetStartupMode_a9216f = Structure
 def get_startup_mode(template_key: str) -> str:
     return DEFAULT_STARTUP_MODES.get(template_key, "on_demand")
-
-
-# @link:block FnModulesThinkingIdentityListPersistentExperts_41b2ef = Structure
-def list_persistent_experts() -> list:
-    return [k for k, v in DEFAULT_STARTUP_MODES.items() if v == "persistent"]
 
 
 # ── 权限配置 ──
@@ -454,8 +442,8 @@ def _register_identity_port() -> None:
     try:
         from infra import ports as _ports
         _ports.register("security.identities", _IdentityProvider())
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning(f"端口注册失败 security.identities: {e}", exc_info=True)
 
 
 _register_identity_port()

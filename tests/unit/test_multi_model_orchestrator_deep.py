@@ -14,11 +14,14 @@ def _orch():
 
 
 class FakeBlackboard:
-    def __init__(self):
+    def __init__(self, session_id="", turn_id="", **kwargs):
+        # 与生产 CognitiveBlackboard(session_id=..., turn_id=...) 签名一致
         self.runtime_state = {}
         self.final_response = ""
         self.observations = []
         self.entries = []
+        self.session_id = session_id
+        self.turn_id = turn_id
 
     def set_goal(self, g):
         pass
@@ -34,6 +37,9 @@ class FakeTurnContext:
     def __init__(self, *a, **k):
         self.turn_id = "turn-1"
         self.last_user_message_time = 0.0
+        # 生产紧接着写会话注册表要读 state.value / is_active
+        self.state = type("S", (), {"value": "planning"})()
+        self.is_active = True
 
 
 class FakeBus:
@@ -107,8 +113,8 @@ async def test_execute_with_history_and_prev_user_time(monkeypatch):
 async def test_execute_no_context_and_guidance(monkeypatch):
     orch = _orch()
     bb, bus = _patch_base(monkeypatch)
-    set_guidance = MagicMock()
-    monkeypatch.setattr("modules.thinking.probes.probe_tools.set_session_guidance", set_guidance)
+    import modules.thinking.probes.probe_tools as pt
+    monkeypatch.setattr(pt, "_session_guidance", {})  # 真 setter 写这个字典，测完自动还原
     push = AsyncMock()
     monkeypatch.setattr("modules.thinking.frontend_channel.push_content", push)
     from modules.thinking import api_stream as api_mod
@@ -119,9 +125,10 @@ async def test_execute_no_context_and_guidance(monkeypatch):
         "问题", "sess", guidance, None, skill_id="", context=None, model_id="large_primary",
     )
     assert out["response"]  # 无最终回复时给系统通知
-    assert any("内心独白内容" in c for _, c in bb.observations)
-    set_guidance.assert_called_once()
+    # 结论是引导真写入本会话状态（真 setter），不是"某个 mock 被调用"
+    assert pt._session_guidance[("large_primary", "sess")]["inner_thoughts"] == "内心独白内容"
     push.assert_awaited_once()
+    assert "内心独白内容" in str(push.await_args)
 
 
 async def test_execute_runner_manager_failure(monkeypatch):
@@ -136,7 +143,8 @@ async def test_execute_runner_manager_failure(monkeypatch):
 
 async def test_execute_prev_user_time_no_turn_context(monkeypatch):
     orch = _orch()
-    bb, bus = _patch_base(monkeypatch)
+    # 本用例 session 是 "s"：bus 的完成信号必须挂同一 session 通道，否则等待循环白等 2 分钟
+    bb, bus = _patch_base(monkeypatch, session_id="s")
     monkeypatch.setattr("modules.thinking.context.pool.TurnContext", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no ctx")))
     context = [
         {"role": "user", "content": "旧", "timestamp": 50.0},

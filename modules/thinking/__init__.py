@@ -21,7 +21,6 @@
 - context/: TurnContext (上下文池), CompressionEngine (token 计数，委托 ContextController), ContextController (路由 + tiktoken 精确计数)
 - probes/: 探针工具 (probe_start/probe_stop/probe_list) + 权限管理
 - skills/: YAML 技能系统 (手动激活)
-- runtime_expert: RuntimeExpert 抽象基类 (预留，当前未在生产中使用)
 
 API 入口：
 - api_stream.py: StreamThinkingSystem (WebSocket + SSE)

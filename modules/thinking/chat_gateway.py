@@ -19,7 +19,7 @@ import time
 import uuid
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -183,10 +183,21 @@ def _clear_session_projections(session_id: str) -> None:
     except Exception as e:
         logger.debug(f"[Projection] 清理会话投影失败 (非致命): {e}")
     try:
+        from modules.thinking.context.preview import clear_context_snapshot
+        clear_context_snapshot(session_id)
+    except Exception as e:
+        logger.debug(f"[ContextPreview] 清理会话上下文快照失败 (非致命): {e}")
+    try:
         from modules.thinking import pending_requests
         pending_requests.clear(session_id)
     except Exception as e:
         logger.debug(f"[Pending] 清理会话待办失败 (非致命): {e}")
+    try:
+        # todo 的 JSON 文件才是真源：不清它，清空消息/删除会话后任务会复活
+        from infra.tool_manager.tools.todo import clear_todos
+        clear_todos(session_id)
+    except Exception as e:
+        logger.debug(f"[Todo] 清理会话任务文件失败 (非致命): {e}")
 
 
 # @link:block FnModulesThinkingChatGatewayRecordUserMessage_2977fa = Structure
@@ -274,8 +285,8 @@ async def _consume_turn(
     queue: asyncio.Queue = asyncio.Queue()
     # 统一握手：LLM 前确认前端可达（用户主动对话，仅断线瞬间会失败）
     try:
-        from modules.thinking.frontend_channel import confirm_frontend_connection
-        if not confirm_frontend_connection(session_id):
+        from modules.thinking.frontend_channel import confirm_frontend_delivery
+        if not await confirm_frontend_delivery(session_id):
             await _safe_ws_send(websocket, _envelope(
                 session_id, "error", "connection_lost", "前端连接已断开，本轮请求已跳过", "system",
             ))
@@ -486,18 +497,15 @@ async def _consume_turn(
 # @link:block ChatOnly_WS = Loop(Retrieve · Guard · Emit)
 async def _chatonly_ws(websocket: WebSocket, session_id: str) -> None:
     ensure_shared_schema()
-    await websocket.accept()
-
-    # 注册到统一投送系统（主动搭话等可实时推送；协议与 api_stream 同构，前端统一解析）
+    # 通过 connection_manager.connect 统一 accept + 接管旧连接 + 注册投送出口
     _ws_registered = False
     try:
         from modules.thinking.api_stream import connection_manager
-        async with connection_manager._lock:
-            connection_manager.active_connections[session_id] = websocket
-            connection_manager._loop = asyncio.get_running_loop()
+        await connection_manager.connect(session_id, websocket)
         _ws_registered = True
     except Exception as _swallowed_err:
-        logger.debug(f"[_chatonly_ws] ignored Exception: {_swallowed_err}")
+        logger.debug(f"[_chatonly_ws] connection_manager.connect 失败，降级直连: {_swallowed_err}")
+        await websocket.accept()
 
     repo = _get_chat_session_repo()
     repo.create_session(session_id)
@@ -507,12 +515,11 @@ async def _chatonly_ws(websocket: WebSocket, session_id: str) -> None:
             _envelope(session_id, "ack", "session_ready", "WebSocket 会话已建立", "system")
         )
     except Exception:
-        # 客户端已断开（如 voice 会话瞬时连接）→ 注销注册后结束，避免 connection_manager 残留僵尸连接
+        # 客户端已断开（如 voice 会话瞬时连接）→ 仅注销自身连接，避免误踢新连接
         if _ws_registered:
             try:
                 from modules.thinking.api_stream import connection_manager
-                async with connection_manager._lock:
-                    connection_manager.active_connections.pop(session_id, None)
+                await connection_manager.disconnect(session_id, websocket)
             except Exception as _swallowed_err:
                 logger.debug(f"[_chatonly_ws] ignored Exception: {_swallowed_err}")
         return
@@ -526,8 +533,20 @@ async def _chatonly_ws(websocket: WebSocket, session_id: str) -> None:
                 msg = json.loads(data)
             except json.JSONDecodeError:
                 msg = {"type": "input", "content": data}
+            if not isinstance(msg, dict):
+                msg = {"type": "input", "content": data}
 
             msg_type = msg.get("type", "input")
+
+            if msg_type in ("ack", "ack_response"):
+                ack_id = msg.get("ack_id") or (msg.get("data") or {}).get("ack_id") or ""
+                if ack_id:
+                    try:
+                        from modules.thinking.api_stream import connection_manager
+                        connection_manager.resolve_ack(str(ack_id))
+                    except Exception:
+                        pass
+                continue
 
             if msg_type == "input":
                 content = msg.get("content", "")
@@ -552,19 +571,21 @@ async def _chatonly_ws(websocket: WebSocket, session_id: str) -> None:
                     try:
                         from modules.thinking.attachment_handler import (
                             parse_attachments, extract_images, summarize_attachments,
+                            is_image_attachment, is_image_enabled_for_tier,
                         )
                         from config.settings import settings
-                        # 直连模式：图片直接附给大模型（不调独立视觉模型）
-                        # 同时检查模型层的 ENABLE_IMAGE 开关
+                        # 同 API 自动按标准多模态直连；否则按 CHAT_IMAGE_MODE 决定（不自动重复调视觉）
                         image_mode = str(getattr(settings, "CHAT_IMAGE_MODE", "describe") or "describe").lower()
-                        enable_image = getattr(settings, "LARGE_MODEL_ENABLE_IMAGE", True)
-                        if image_mode == "direct" and enable_image:
+                        enable_image = is_image_enabled_for_tier("large")
+                        same_vision_api = settings.vision_matches_text_api("large")
+                        if enable_image and (same_vision_api or image_mode == "direct"):
                             att_images = extract_images(attachments)
                             att_text = await summarize_attachments(attachments)
                         elif not enable_image:
-                            # 图片功能被关闭，跳过所有图片处理
+                            # 图片功能被关闭，跳过图片，保留非图片附件
                             att_images = []
-                            att_text = await summarize_attachments([a for a in attachments if not getattr(a, "is_image", False)]) if attachments else ""
+                            non_img_atts = [a for a in attachments if not is_image_attachment(a)]
+                            att_text = await summarize_attachments(non_img_atts) if non_img_atts else ""
                         else:
                             att_images = []
                             att_text = await parse_attachments(attachments)
@@ -623,12 +644,11 @@ async def _chatonly_ws(websocket: WebSocket, session_id: str) -> None:
         if active_task and not active_task.done():
             active_task.cancel()
         # 断开清理：消息已落 DB，重连由 /context DB 兜底恢复，无需同步内存黑板
-        # 注销统一投送注册
+        # 注销统一投送注册（按 websocket 实例精确匹配，避免关闭旧连接时误踢新连接）
         if _ws_registered:
             try:
                 from modules.thinking.api_stream import connection_manager
-                async with connection_manager._lock:
-                    connection_manager.active_connections.pop(session_id, None)
+                await connection_manager.disconnect(session_id, websocket)
             except Exception as _swallowed_err:
                 logger.debug(f"[_chatonly_ws] ignored Exception: {_swallowed_err}")
         try:
@@ -826,7 +846,12 @@ async def websocket_chat(websocket: WebSocket, session_id: str):
 
 # @link:block FnModulesThinkingChatGatewaySseSessionGet_532e11 = Structure
 @router.get("/sse/{session_id}")
-async def sse_session_get(session_id: str, question: str = ""):
+async def sse_session_get(
+    session_id: str,
+    question: str = "",
+    last_event_id: str = "",
+    request: Request = None,  # type: ignore[assignment]
+):
     if _resolve_mode() == "chatonly":
         if not question:
             from infra.errors import AppError, ErrorCode
@@ -834,6 +859,10 @@ async def sse_session_get(session_id: str, question: str = ""):
         from sse_starlette.sse import EventSourceResponse
         return EventSourceResponse(_chatonly_sse(session_id, question))
     from modules.thinking import api_stream
+    if last_event_id or request is not None:
+        return await api_stream.sse_session_get(
+            session_id, question, last_event_id=last_event_id, request=request
+        )
     return await api_stream.sse_session_get(session_id, question)
 
 
@@ -856,7 +885,16 @@ async def get_context(session_id: str):
 
     # ── agent 模式：优先从 api_stream 会话上下文，为空则从 DB 恢复 ───────
     from modules.thinking import api_stream as _api
-    ctx_messages = await _api.get_context(session_id)
+    raw_ctx = await _api.get_context(session_id)
+    if isinstance(raw_ctx, dict) and raw_ctx.get("success") is True and isinstance(raw_ctx.get("data"), dict):
+        data_obj = raw_ctx["data"]
+        ctx_messages = data_obj.get("messages") or []
+        if ctx_messages or int(data_obj.get("count") or 0) > 0:
+            return raw_ctx
+    elif isinstance(raw_ctx, list):
+        ctx_messages = raw_ctx
+    else:
+        ctx_messages = []
     if not ctx_messages:
         # 从 DB 恢复
         repo = _get_chat_session_repo()
@@ -891,14 +929,15 @@ async def close_session(session_id: str):
     _clear_session_projections(session_id)
     # 2️⃣ 关键修复：清理跨模块的进程内存缓存，防止重新打开/请求时仍加载旧数据
     try:
-        from modules.thinking.model_runner import _session_memory_context, _resume_context
+        # 修正：此前误 import 了不存在的 modules.thinking.model_runner，
+        # 整块清理从未执行（会话重开后仍读到旧上下文）。与 api_stream 的修正保持一致。
+        from modules.thinking.core.model_runner import (
+            _session_memory_context, _session_extra_context,
+        )
         _session_memory_context.pop(session_id, None)
-        # _resume_context 是 model_runner 里的 session->上下文 dict；
-        # 之前的 getattr(_resume_context, None, None) 会抛 TypeError，导致清理整段跳过。
-        if isinstance(_resume_context, dict):
-            _resume_context.pop(session_id, None)
-    except Exception as _swallowed_err:
-        logger.debug(f"[close_session] ignored Exception: {_swallowed_err}")
+        _session_extra_context.pop(session_id, None)
+    except Exception as e:
+        logger.warning(f"[close_session] 模型上下文清理失败: {e}", exc_info=True)
     if _resolve_mode() == "chatonly":
         return {"success": True, "data": {"message": "会话已关闭"}}
     from modules.thinking import api_stream
@@ -915,17 +954,24 @@ async def batch_delete_sessions(body: dict = None):
                             "error": {"code": "VALIDATION_ERROR", "message": "session_ids 需为非空数组"}})
     repo = _get_chat_session_repo()
     deleted = []
+    failed = []
     for sid in ids:
         if not isinstance(sid, str) or not sid:
             continue
         try:
             repo.delete_session(sid)
-        except Exception as _swallowed_err:
-            logger.debug(f"[batch_delete_sessions] ignored Exception: {_swallowed_err}")
+        except Exception as e:
+            # 落库失败却仍把 sid 计入 deleted，响应会谎报成功（§130-3 静默失败）
+            logger.warning(f"[batch_delete_sessions] 删除会话失败 sid={sid}: {e}", exc_info=True)
+            failed.append(sid)
+            continue
         _clear_session_events(sid)
         _clear_session_projections(sid)
         deleted.append(sid)
-    return {"success": True, "data": {"deleted": deleted, "count": len(deleted)}}
+    data = {"deleted": deleted, "count": len(deleted)}
+    if failed:
+        data["failed"] = failed  # 让调用方看到部分失败，而不是全量成功
+    return {"success": not failed, "data": data}
 
 
 # @link:block FnModulesThinkingChatGatewayClearSessionMessages_560302 = Structure
@@ -1117,14 +1163,45 @@ async def get_session_projections(session_id: str):
         return {"success": True, "data": {"projections": []}}
 
 
+# @link:block FnModulesThinkingChatGatewayGetContextPreview_1e7b42 = Structure
+@router.get("/sessions/{session_id}/context-preview")
+async def get_context_preview(session_id: str):
+    """下一轮上下文预览 — 按真实发送口径重建 messages，供前端查看/评估容量。
+
+    只读：不触发模型调用，不修改会话历史/投影。预览发生在两轮之间，下一轮
+    用户输入尚不可知，user 消息以明确占位块表示。
+    """
+    try:
+        from modules.thinking.context.preview import build_context_preview
+        return {"success": True, "data": build_context_preview(session_id)}
+    except Exception as e:
+        logger.warning(f"[ContextPreview] 构建上下文预览失败: {e}", exc_info=True)
+        return {"success": False, "error": {"message": str(e)}}
+
+
+@router.post("/ack")
+async def acknowledge_frame(body: dict = None):
+    """前端首帧回执入口（转发到 api_stream.acknowledge_frame，消除 SSE/chatonly 1.5s 等待）"""
+    from modules.thinking import api_stream
+    return await api_stream.acknowledge_frame(body)
+
+
 # @link:block FnModulesThinkingChatGatewayStopThinking_15f323 = Structure
 @router.post("/stop")
 async def stop_thinking(body: dict = None, session_id: str = ""):
+    session_id = session_id or (body or {}).get("session_id", "")
     if _resolve_mode() == "chatonly":
-        # 真正取消该会话运行中的思考任务（此前是空操作）
-        task = _CHATONLY_TASKS.get(session_id)
-        if task and not task.done():
-            task.cancel()
-        return {"success": True, "data": {"message": "已发送停止信号", "cancelled": bool(task and not task.done())}}
+        if session_id:
+            task = _CHATONLY_TASKS.get(session_id)
+            cancelled = bool(task and not task.done())
+            if cancelled:
+                task.cancel()
+            return {"success": True, "data": {"message": "已发送停止信号", "cancelled": cancelled}}
+        cancelled_any = False
+        for task in list(_CHATONLY_TASKS.values()):
+            if task and not task.done():
+                task.cancel()
+                cancelled_any = True
+        return {"success": True, "data": {"message": "已发送停止信号", "cancelled": cancelled_any}}
     from modules.thinking import api_stream
     return await api_stream.stop_thinking(body, session_id)

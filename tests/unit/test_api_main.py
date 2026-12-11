@@ -837,7 +837,8 @@ def test_create_agent_success(client, reset_rate_limit, fake_settings, monkeypat
 def test_delete_agent_success(client, reset_rate_limit, fake_settings, monkeypatch):
     from config.settings import Settings
     _mock_method(monkeypatch, Settings, "delete_custom_agent", return_value=True)
-    for name in ("set_persona", "set_system_override", "set_role_tools", "set_model_params"):
+    # set_persona / set_system_override 已删，delete_custom_agent 已单次原子清理
+    for name in ("set_role_tools", "set_model_params"):
         _mock_method(monkeypatch, Settings, name, return_value={})
     resp = client.delete("/management/orchestration/agents/custom1")
     assert resp.status_code == 200
@@ -1176,13 +1177,14 @@ def test_lifespan_startup_success(life):
     with TestClient(app) as c:
         assert c.get("/").status_code == 200
     assert life["eng"]._load_model.called
-    assert life["analyzer"].initialize.await_count == 1
+    # 视觉仅走云端按需调用，启动阶段不再预加载本地/远程视觉模型，也不再拉起 843MB 本地 OCR 子进程
+    assert life["analyzer"].initialize.await_count == 0
     assert life["mf"].ensure_ready.called
     assert life["init_sys"].await_count == 1
     assert life["ps"].setup.called and life["ps"].start.called and life["ps"].stop.called
     assert life["pi"].start.called
     assert life["src"].start.called and life["src"].stop.called
-    assert life["sms"].start.called
+    assert not life["sms"].start.called
     assert life["hb"].start.called and life["hb"].stop.called
     assert life["pwr"].called
     assert life["autostart"].called
@@ -1194,7 +1196,8 @@ def test_lifespan_ws_error_callback(life):
     from api.main import app
     with TestClient(app):
         pass
-    cb = life["bus"].set_ws_callback.call_args.args[0]
+    # 收尾时会再以 None 注销回调，取首个非空注册回调
+    cb = next(c.args[0] for c in life["bus"].set_ws_callback.call_args_list if c.args[0] is not None)
     # 错误总线遍历所有前端出口（WebSocket ∪ SSE），由 ConnectionManager.push_sessions() 给出（§100.6）
     life["cm"].push_sessions.return_value = ["sess1", "sess_sse"]
     cb("ERROR", "boom", {"module": "m", "function": "f", "extra": 1})
@@ -1331,7 +1334,7 @@ def test_lifespan_mcp_failure(life):
     life["src"].start.side_effect = RuntimeError("mcp down")
     with TestClient(app):
         pass
-    assert life["sms"].start.called  # 屏幕内容分析仍启动
+    assert life["hb"].start.called  # 心跳仍正常启动
 
 
 def test_lifespan_screen_monitor_failure(life):
@@ -1418,7 +1421,7 @@ def test_lifespan_pairs_every_started_component(life, monkeypatch):
     assert life["pi"].start.called and life["pi"].stop.called
     assert life["pet"].start.called and life["pet"].stop.called
     assert life["tasks"].start.called and life["tasks"].stop.called
-    assert life["sms"].start.called and life["sms"].stop.called
+    assert not life["sms"].start.called
     # handler 装在事件循环上，不摘就会跟着 loop 活到下一个入口（测试、嵌入式起停）
     assert life["bus"].setup_asyncio_handler.called
     assert life["bus"].restore_asyncio_handler.called

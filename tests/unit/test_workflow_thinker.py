@@ -40,6 +40,27 @@ def test_workflow_think_once_returns_thought(monkeypatch):
     assert "error" not in result
 
 
+async def test_continuous_think_updates_real_runner_loop_state(monkeypatch):
+    """runner._update_loop_state 的真路径（从 ContinuousThinker 拆过来后在此）。
+
+    用真 ModelRunner 的 _update_loop_state：断言状态字段真被写入，
+    而不是 MagicMock.assert_called() 的空转（老 ext3 死测试已删）。
+    """
+    from modules.thinking.core.model_runner import ModelRunner
+
+    wt = WorkflowThinker(session_id="s_loop_state", think_fn=AsyncMock(return_value="完成"))
+    wt._node_context_prep = AsyncMock()
+    runner = ModelRunner.__new__(ModelRunner)
+    runner._think_loop_state = None
+    runner._react_loop = object()
+    wt._runner_ref = runner
+
+    await wt.continuous_think("问题", max_rounds=1)
+    assert runner._think_loop_state is not None
+    assert runner._think_loop_state["max"] == 1
+    assert runner._react_loop is None
+
+
 def test_workflow_think_once_without_think_fn():
     wt = WorkflowThinker.__new__(WorkflowThinker)
     wt.logger = MagicMock()
@@ -128,19 +149,22 @@ def test_workflow_select_final_result():
 
 
 def test_workflow_continuous_think_single_round():
+    # think_fn 返回干净结论；收口会经兜底合成产出 final_output（2026-11-25 接线）
     wt = WorkflowThinker(think_fn=AsyncMock(return_value="一轮结论"), max_rounds=1)
     wt._node_context_prep = AsyncMock()
     results = _run(wt.continuous_think("测试问题"))
-    assert len(results) == 1
     assert results[0]["thought"] == "一轮结论"
+    assert any(r.get("is_final_synthesis") for r in results)  # 兜底合成确实产出
 
 
 def test_workflow_continuous_think_text_continue_false():
-    wt = WorkflowThinker(think_fn=AsyncMock(), max_rounds=5)
+    wt = WorkflowThinker(think_fn=AsyncMock(return_value="整理后的最终答复"), max_rounds=5)
     wt.think_once = AsyncMock(return_value={"thought": '思考完成 "continue": false', "duration_ms": 10})
     wt._node_context_prep = AsyncMock()
     results = _run(wt.continuous_think("测试问题"))
-    assert len(results) == 1  # 文本标记终止
+    # 文本标记终止 + 兜底合成产出干净答复（不是原始带标记的 thought）
+    assert any(r.get("is_final_synthesis") for r in results)
+    assert wt._select_final_result(results) == "整理后的最终答复"
 
 
 def test_workflow_continuous_think_control_decision_stops():

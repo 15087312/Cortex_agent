@@ -327,20 +327,26 @@ def test_consume_guidance_empty():
 @pytest.mark.asyncio
 async def test_check_messages(monkeypatch):
     import modules.thinking.communication.interface as iface_mod
-    bus = MagicMock()
-    msg = MagicMock()
-    msg.sender = "expert_001"
-    msg.content = "结果"
-    msg.msg_type = MagicMock()
-    msg.msg_type.value = "expert_result"
-    bus.receive = AsyncMock(return_value=[msg])
+    from modules.thinking.communication.message_bus import (
+        ModelMessageBus, Message, MessageType,
+    )
+
+    # 真总线：结论是"发给本 runner 地址的消息真被收下并消费"，
+    # 假 bus 的 AsyncMock(return_value=[...]) 把结论整个造出来了。
+    bus = ModelMessageBus()
     monkeypatch.setattr(iface_mod, "get_message_bus_port", lambda: bus)
     r = _make_runner(None)
     r.model_id = "large_001"
+    addr = r._get_bus_addr()
+    await bus.send(Message(
+        msg_type=MessageType.EXPERT_RESULT, sender="expert_001",
+        recipient=addr, content={"result": "结果"},
+    ))
     out = await r._check_messages()
     assert out[0]["sender"] == "expert_001"
-    assert out[0]["content"] == "结果"
+    assert out[0]["content"] == {"result": "结果"}
     assert out[0]["msg_type"] == "expert_result"
+    assert await bus.receive(addr) == [], "真 _check_messages 必须把消息消费掉"
 
 
 def test_on_wakeup_message_sets_event():
@@ -374,16 +380,25 @@ def test_build_time_context():
     assert "对话对象" in out
 
 
-def test_push_reasoning(monkeypatch):
+async def test_push_reasoning(monkeypatch):
     r = _make_runner(None)
     r.session_id = "s1"
     import modules.thinking.api_stream as ap
-    cm = MagicMock()
-    cm.active_connections = {"s1": object()}
-    cm.send_json_from_thread = MagicMock()
+    from modules.thinking.api_stream import ConnectionManager
+
+    # 真 ConnectionManager + SSE 订阅：断言推理帧真按会话投递，
+    # 旧版只 assert_called_once，"发给别的会话"照样绿。
+    cm = ConnectionManager()
+    cm._loop = asyncio.get_running_loop()
+    own = cm.subscribe_stream("s1")
+    other = cm.subscribe_stream("s2")
     monkeypatch.setattr(ap, "connection_manager", cm)
     r._push_reasoning("思考中")
-    cm.send_json_from_thread.assert_called_once()
+    await asyncio.sleep(0.01)
+    frame = own.get_nowait()
+    assert frame["event"] == "thinking_step"
+    assert frame["content"] == "【思考】思考中"
+    assert other.empty(), "推理帧不得串到其它会话"
 
 
 def test_push_reasoning_empty():

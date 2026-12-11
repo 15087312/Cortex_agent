@@ -1,0 +1,56 @@
+{
+  "levels": [
+    {
+      "workers": 10,
+      "total_ops": 800,
+      "elapsed_s": 0.097,
+      "throughput_ops_s": 8216.8,
+      "read_p50_ms": 0.01,
+      "read_p95_ms": 0.01,
+      "read_p99_ms": 0.03,
+      "write_p50_ms": 0.03,
+      "write_p95_ms": 1.37,
+      "write_p99_ms": 61.98,
+      "lock_errors": 0
+    },
+    {
+      "workers": 25,
+      "total_ops": 2000,
+      "elapsed_s": 0.217,
+      "throughput_ops_s": 9234.8,
+      "read_p50_ms": 0.01,
+      "read_p95_ms": 0.02,
+      "read_p99_ms": 0.06,
+      "write_p50_ms": 0.03,
+      "write_p95_ms": 9.27,
+      "write_p99_ms": 92.52,
+      "lock_errors": 0
+    },
+    {
+      "workers": 50,
+      "total_ops": 4000,
+      "elapsed_s": 0.278,
+      "throughput_ops_s": 14369.7,
+      "read_p50_ms": 0.01,
+      "read_p95_ms": 0.03,
+      "read_p99_ms": 0.09,
+      "write_p50_ms": 0.03,
+      "write_p95_ms": 20.99,
+      "write_p99_ms": 117.07,
+      "lock_errors": 0
+    },
+    {
+      "workers": 100,
+      "total_ops": 8000,
+      "elapsed_s": 0.59,
+      "throughput_ops_s": 13563.0,
+      "read_p50_ms": 0.01,
+      "read_p95_ms": 0.05,
+      "read_p99_ms": 0.32,
+      "write_p50_ms": 0.03,
+      "write_p95_ms": 40.39,
+      "write_p99_ms": 201.95,
+      "lock_errors": 0
+    }
+  ]
+}

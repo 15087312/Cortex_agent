@@ -1,7 +1,7 @@
 """mcp_tools 测试 — discover/call_tool/server_status/register_server 全路径覆盖"""
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -40,39 +40,39 @@ def test_discover_exception_falls_back(mock_mgr):
 
 
 def test_call_tool_empty_name(mock_mgr):
-    r = mcp_tools.mcp_call_tool("")
+    r = asyncio.run(mcp_tools.mcp_call_tool(""))
     assert r["success"] is False
     assert "工具名不能为空" in r["error"]
 
 
 def test_call_tool_invalid_params(mock_mgr):
-    r = mcp_tools.mcp_call_tool("f", params="not-json")
+    r = asyncio.run(mcp_tools.mcp_call_tool("f", params="not-json"))
     assert r["success"] is False
     assert "JSON" in r["error"]
 
 
 def test_call_tool_success_text(mock_mgr):
     text_obj = SimpleNamespace(type="text", text="from-object")
-    mock_mgr.call_tool.return_value = {
+    mock_mgr.call_tool = AsyncMock(return_value={
         "content": [{"type": "text", "text": "hello"}, {"type": "image", "text": "ignored"}, text_obj],
         "isError": False,
-    }
-    r = mcp_tools.mcp_call_tool("f", params='{"a":1}')
+    })
+    r = asyncio.run(mcp_tools.mcp_call_tool("f", params='{"a":1}'))
     assert r["success"] is True
     assert r["result"] == "hellofrom-object"
-    mock_mgr.call_tool.assert_called_once_with("f", {"a": 1})
+    mock_mgr.call_tool.assert_awaited_once_with("f", {"a": 1})
 
 
 def test_call_tool_is_error(mock_mgr):
-    mock_mgr.call_tool.return_value = {"content": [{"type": "text", "text": "fail"}], "isError": True}
-    r = mcp_tools.mcp_call_tool("f")
+    mock_mgr.call_tool = AsyncMock(return_value={"content": [{"type": "text", "text": "fail"}], "isError": True})
+    r = asyncio.run(mcp_tools.mcp_call_tool("f"))
     assert r["success"] is False
     assert r["error"] == "fail"
 
 
 def test_call_tool_exception(mock_mgr):
-    mock_mgr.call_tool.side_effect = RuntimeError("boom")
-    r = mcp_tools.mcp_call_tool("f")
+    mock_mgr.call_tool = AsyncMock(side_effect=RuntimeError("boom"))
+    r = asyncio.run(mcp_tools.mcp_call_tool("f"))
     assert r["success"] is False
     assert "MCP 调用失败" in r["error"]
 
@@ -129,3 +129,34 @@ def test_register_server_exception(mock_mgr):
     r = asyncio.run(mcp_tools.mcp_register_server("srv", "cmd"))
     assert r["success"] is False
     assert "boom" in r["error"]
+
+
+def test_replace_server_tool_success(mock_mgr):
+    mock_mgr.replace_server = AsyncMock(return_value=True)
+    mock_mgr.get_all_tools.return_value = {"t1": SimpleNamespace()}
+    mock_mgr.get_server_for_tool.side_effect = lambda t: "srv"
+    r = asyncio.run(mcp_tools.mcp_replace_server(
+        name="srv", command="npx -y demo", headers='{"Authorization": "Bearer x"}',
+        disabled_tools='["bad"]', timeout_seconds=12.5,
+    ))
+    assert r["success"] is True
+    assert r["tools_count"] == 1
+    mock_mgr.replace_server.assert_awaited_once_with(
+        "srv", command="npx", args=["-y", "demo"],
+        headers={"Authorization": "Bearer x"}, disabled_tools=["bad"], timeout_seconds=12.5,
+    )
+
+
+def test_replace_server_tool_bad_json(mock_mgr):
+    mock_mgr.replace_server = AsyncMock()
+    r = asyncio.run(mcp_tools.mcp_replace_server(name="srv", headers="not-json"))
+    assert r["success"] is False
+    assert "JSON" in r["error"]
+    mock_mgr.replace_server.assert_not_awaited()
+
+
+def test_replace_server_tool_keeps_old_on_failure(mock_mgr):
+    mock_mgr.replace_server = AsyncMock(return_value=False)
+    r = asyncio.run(mcp_tools.mcp_replace_server(name="srv"))
+    assert r["success"] is False
+    assert "保持不变" in r["error"]

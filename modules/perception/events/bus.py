@@ -88,10 +88,13 @@ class PerceptionEventBus:
             if self._async_loop is not None and self._async_loop.is_running():
                 return
             self._async_loop = asyncio.new_event_loop()
+            ready = threading.Event()
+            self._async_loop.call_soon(ready.set)
             self._async_thread = threading.Thread(
                 target=self._run_async_loop, daemon=True, name="event-bus-async"
             )
             self._async_thread.start()
+            ready.wait(timeout=2.0)
             logger.info(f"[Bus] 异步循环已启动: thread={self._async_thread.name}, alive={self._async_thread.is_alive()}")
 
 # @link:block FnModulesPerceptionEventsBusRunAsyncLoop_f557c5 = Structure
@@ -205,10 +208,16 @@ class PerceptionEventBus:
     def shutdown(self) -> None:
         """优雅关闭（停止异步循环）"""
         self._shutdown = True
-        if self._async_loop and self._async_loop.is_running():
-            self._async_loop.call_soon_threadsafe(self._async_loop.stop)
+        loop = self._async_loop
+        if loop and loop.is_running():
+            loop.call_soon_threadsafe(loop.stop)
         if self._async_thread and self._async_thread.is_alive():
             self._async_thread.join(timeout=5)
+        if loop and not loop.is_closed():
+            try:
+                loop.close()
+            except Exception:
+                pass
         self._async_loop = None
         self._async_thread = None
         PerceptionEventBus._all_instances.discard(self)

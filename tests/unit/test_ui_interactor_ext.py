@@ -187,13 +187,144 @@ def test_click_at_position_random_offset():
     assert r.x == 50 and r.y == 50
 
 
-def test_find_and_click_returns_mock(monkeypatch):
+def test_parse_bounds_formats():
+    assert UIInteractor._parse_bounds([10, 20, 50, 80]) == (10, 20, 40, 60)
+    assert UIInteractor._parse_bounds({"x": 1, "y": 2, "width": 3, "height": 4}) == (1, 2, 3, 4)
+    assert UIInteractor._parse_bounds("bad") == (0, 0, 0, 0)
+    assert UIInteractor._parse_bounds([None, None, None, None]) == (0, 0, 0, 0)
+
+
+def test_detect_ui_elements_list_bounds_and_screen_scale(monkeypatch):
+    """内部截图被缩小：模型返回 [x1,y1,x2,y2] 时需换算回真实屏幕坐标"""
+    import io
+    from PIL import Image
     ui = _ui(controller=MagicMock(), analyzer=MagicMock())
-    with patch("time.sleep"):
-        r = ui.find_and_click("登录", element_type="button")
+    buf = io.BytesIO()
+    Image.new("RGB", (1280, 800)).save(buf, format="PNG")
+    ui.capture_screen = lambda: buf.getvalue()
+
+    import infra.data_process.core.image_analyzer as ia_mod
+    analyzer = MagicMock()
+    analyzer.initialize = AsyncMock()
+    async def fake_detect(image_data, element_types):
+        return {"elements": [{"type": "button", "text": "确定", "bounds": [100, 200, 180, 230]}]}
+    analyzer.detect_ui_elements = fake_detect
+    monkeypatch.setattr(ia_mod, "ImageAnalyzer", lambda: analyzer)
+
+    import pyautogui
+    monkeypatch.setattr(pyautogui, "size", lambda: type("S", (), {"width": 1600, "height": 1000})())
+
+    els = asyncio.run(ui.detect_ui_elements())
+    # scale = 1600 / 1280 = 1.25
+    assert (els[0].x, els[0].y, els[0].width, els[0].height) == (125, 250, 100, 37)
+    assert els[0].center_x == 175
+
+
+def test_detect_ui_elements_clamps_hallucinated_bounds(monkeypatch):
+    """模型给出屏幕外坐标时裁剪，避免点击落到屏幕外"""
+    import io
+    from PIL import Image
+    ui = _ui(controller=MagicMock(), analyzer=MagicMock())
+    buf = io.BytesIO()
+    Image.new("RGB", (1280, 800)).save(buf, format="PNG")
+    ui.capture_screen = lambda: buf.getvalue()
+
+    import infra.data_process.core.image_analyzer as ia_mod
+    analyzer = MagicMock()
+    analyzer.initialize = AsyncMock()
+    async def fake_detect(image_data, element_types):
+        return {"elements": [{"type": "button", "text": "越界", "bounds": [1600, 1800, 2000, 2000]}]}
+    analyzer.detect_ui_elements = fake_detect
+    monkeypatch.setattr(ia_mod, "ImageAnalyzer", lambda: analyzer)
+
+    import pyautogui
+    monkeypatch.setattr(pyautogui, "size", lambda: type("S", (), {"width": 1600, "height": 1000})())
+
+    els = asyncio.run(ui.detect_ui_elements())
+    assert (els[0].x, els[0].y, els[0].width, els[0].height) == (1600, 1000, 0, 0)
+
+
+def test_screen_scale_unavailable(monkeypatch):
+    ui = _ui(controller=MagicMock(), analyzer=MagicMock())
+    import pyautogui
+    monkeypatch.setattr(pyautogui, "size", lambda: (_ for _ in ()).throw(RuntimeError("no display")))
+    assert ui._screen_scale(b"not-an-image") == 1.0
+
+
+def test_find_and_click_no_elements():
+    ui = _ui(controller=MagicMock(), analyzer=MagicMock())
+    ui.detect_ui_elements = AsyncMock(return_value=[])
+    r = asyncio.run(ui.find_and_click("登录", wait_time=0))
     assert isinstance(r, ClickResult)
-    assert r.mode == "mock"
+    assert r.mode == "text"
     assert r.success is False
+    assert "未检测到" in r.message
+
+
+def test_find_and_click_exact_match():
+    ctrl = MagicMock()
+    ctrl.click.return_value = True
+    ui = _ui(controller=ctrl, analyzer=MagicMock())
+    ui.detect_ui_elements = AsyncMock(return_value=[
+        UIElement(element_type="button", text="取消", center_x=10, center_y=10),
+        UIElement(element_type="button", text="确定", center_x=100, center_y=200),
+    ])
+    r = asyncio.run(ui.find_and_click(" 确定 ", element_type="button", wait_time=0))
+    assert r.success is True
+    assert r.mode == "text"
+    assert r.element == "button: 确定"
+    assert abs(r.x - 100) <= 5 and abs(r.y - 200) <= 5
+    ctrl.click.assert_called_once()
+    ui.detect_ui_elements.assert_awaited_once_with(element_types=["button"])
+
+
+def test_find_and_click_substring_match():
+    ctrl = MagicMock()
+    ctrl.click.return_value = True
+    ui = _ui(controller=ctrl, analyzer=MagicMock())
+    ui.detect_ui_elements = AsyncMock(return_value=[
+        UIElement(element_type="button", text="确认登录", center_x=50, center_y=60),
+    ])
+    r = asyncio.run(ui.find_and_click("登录", wait_time=0))
+    assert r.success is True
+    assert r.element == "button: 确认登录"
+
+
+def test_find_and_click_token_overlap_fallback():
+    """模型两次识别文案略有出入时，用关键词重合度兜底"""
+    ctrl = MagicMock()
+    ctrl.click.return_value = True
+    ui = _ui(controller=ctrl, analyzer=MagicMock())
+    ui.detect_ui_elements = AsyncMock(return_value=[
+        UIElement(element_type="button", text="AI_backend", center_x=77, center_y=88),
+    ])
+    r = asyncio.run(ui.find_and_click("ai_backend — PyCharm", wait_time=0))
+    assert r.success is True
+    assert "AI_backend" in r.element
+
+
+def test_find_and_click_no_match():
+    ui = _ui(controller=MagicMock(), analyzer=MagicMock())
+    ui.detect_ui_elements = AsyncMock(return_value=[
+        UIElement(element_type="button", text="取消", center_x=1, center_y=2),
+    ])
+    r = asyncio.run(ui.find_and_click("确定", wait_time=0))
+    assert r.success is False
+    assert "未找到" in r.message
+
+
+def test_find_and_click_empty_text():
+    ui = _ui(controller=MagicMock(), analyzer=MagicMock())
+    r = asyncio.run(ui.find_and_click("", wait_time=0))
+    assert r.success is False and r.message == "元素文本为空"
+
+
+def test_find_and_click_detect_error():
+    ui = _ui(controller=MagicMock(), analyzer=MagicMock())
+    ui.detect_ui_elements = AsyncMock(side_effect=RuntimeError("detect down"))
+    r = asyncio.run(ui.find_and_click("确定", wait_time=0))
+    assert r.success is False
+    assert "UI 元素检测失败" in r.message
 
 
 def test_type_at_element_clear_first():

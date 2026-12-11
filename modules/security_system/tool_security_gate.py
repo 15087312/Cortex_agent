@@ -70,16 +70,26 @@ def _emit_security_event(
         }
         if extra_fields:
             payload.update(extra_fields)
-        _security_event_callback({
+        event = {
             "event_type": "security",
             "source": "tool_security_gate",
             "target": tool_name,
             "action": event_type,
             "success": success,
             "payload": payload,
-        })
+        }
+        _security_event_callback(event)
     except Exception as e:
-        logger.debug(f"安全事件回调失败 (非致命): {e}")
+        # 回调抛错 = 审批/交互卡片不出现，请求只能等审批超时（§133 结论层）。
+        logger.warning(f"[安全门控] 安全事件回调失败，审批卡片可能不出现: {e}", exc_info=True)
+        # 仅直接投递给门面订阅分发器（不重入 _raw_emitter，避免无限递归）
+        try:
+            from infra import security_gate as _sg
+            dispatcher = getattr(_sg, "_security_event_dispatcher", None)
+            if callable(dispatcher):
+                dispatcher(event)
+        except Exception as e2:
+            logger.error(f"[安全门控] 安全事件门面兜底分发也失败: {e2}", exc_info=True)
 
 
 # ── 从 ToolRegistry 动态读取风险等级和写操作工具（消除硬编码集合） ──
@@ -119,10 +129,10 @@ USER_REVIEW_TIMEOUT = 120
 # ── 绝对危害性检测 — 无论何种模式都硬阻断 ──
 import re as _re
 _EXTREME_DANGER_PATTERNS_RAW = [
-    # Unix destructive
-    r'rm\s+-[rRf]*[rR][rRf]*f\s+/',              # rm -rf / (any target under /)
-    r'rm\s+-[rRf]*[rR][rRf]*f\s+~',              # rm -rf ~
-    r'rm\s+-[rRf]*[rR][rRf]*f\s+\.\s*$',         # rm -rf .
+    # Unix destructive（兼容 -rf/-fr/-rfv、分开参数 -r -f、GNU 长参数 --recursive --force）
+    r'\brm\s+(?:(?:-[a-zA-Z]*[rR][a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*[rR][a-zA-Z]*|(?:-[rRf]|--recursive|--force|--no-preserve-root)\s+){1,4})\s*/(?:\s|$|\*)',
+    r'\brm\s+(?:(?:-[a-zA-Z]*[rR][a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*[rR][a-zA-Z]*|(?:-[rRf]|--recursive|--force)\s+){1,4})\s*~',
+    r'\brm\s+(?:(?:-[a-zA-Z]*[rR][a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*[rR][a-zA-Z]*|(?:-[rRf]|--recursive|--force)\s+){1,4})\s*\.\s*$',
     r':\(\)\s*\{.*\|.*\}',                         # fork bomb :(){ :|:& };:
     r'\bmkfs\.',                                   # mkfs
     r'\bdd\s+if=/dev/',                            # dd if=/dev/zero etc
@@ -184,15 +194,22 @@ class ToolSecurityGate:
         self._lite_model = lite_model
         self._model_available = lite_model is not None
         self._audit = SecurityAuditLogger()
-        self._active_blackboard = None  # 由编排层注入
+        self._active_blackboard = None  # 向后兼容（无 session_id 时兜底）
+        self._active_blackboards: Dict[str, Any] = {}  # 按 session_id 隔离的黑板引用，防并发会话互踩
         self._check_cache: Dict[str, Tuple[bool, str]] = {}  # 相同调用缓存
         logger.info(
             f"ToolSecurityGate 初始化 (LLM={'可用' if self._model_available else '不可用'})"
         )
 
 # @link:block FnModulesSecuritySystemToolSecurityGateSetActiveBlackboard_e2f89b = Structure
-    def set_active_blackboard(self, blackboard) -> None:
-        """注入当前活跃的 Blackboard（由编排层调用）"""
+    def set_active_blackboard(self, blackboard, session_id: str = "") -> None:
+        """注入当前活跃的 Blackboard（按 session_id 隔离，避免并发会话互相覆盖安全封锁态）"""
+        sid = session_id or getattr(blackboard, "session_id", "") or ""
+        if sid:
+            if blackboard is None:
+                self._active_blackboards.pop(sid, None)
+            else:
+                self._active_blackboards[sid] = blackboard
         self._active_blackboard = blackboard
 
 # @link:block FnModulesSecuritySystemToolSecurityGateExecutionMode_e882ef = Structure
@@ -202,7 +219,8 @@ class ToolSecurityGate:
         try:
             from config.settings import settings
             return settings.effective_execution_mode
-        except Exception:
+        except Exception as e:
+            logger.warning(f"[安全门控] 执行模式读取失败，回退 edit: {e}", exc_info=True)
             return "edit"
 
     # @link:block GateCheck
@@ -225,20 +243,44 @@ class ToolSecurityGate:
         # 缓存跳过审批（跨会话 fail-open）。文件头「缓存仅当前会话有效」靠这里落实。
         from infra.workspace import get_workspace_dir
         ws_dir = get_workspace_dir()
+        # 动态安全状态必须参与缓存判定：优先按 session_id 取隔离黑板，防跨会话 fail-open/误封锁
+        bb_blocked = False
+        active_bb = (
+            self._active_blackboards.get(session_id)
+            if session_id and session_id in self._active_blackboards
+            else self._active_blackboard
+        )
+        if active_bb is not None:
+            has_block = getattr(active_bb, "has_security_block", None)
+            if callable(has_block):
+                try:
+                    bb_blocked = bool(has_block())
+                except Exception:
+                    bb_blocked = True
+        try:
+            from modules.security_system.tool_permission_controller import _AI_NARROWED
+            narrowed_sig = sorted(_AI_NARROWED.get(caller_role or caller_tier, set()) or []) if isinstance(_AI_NARROWED, dict) else []
+        except Exception:
+            narrowed_sig = []
         cache_key = (
             f"{self._execution_mode}|{ws_dir}|{session_id}|{caller_model_id}|{caller_role}|{caller_tier}"
+            f"|bb={int(bb_blocked)}|nr={','.join(narrowed_sig)}"
             f"|{tool_name}|{json.dumps(tool_params, sort_keys=True, ensure_ascii=False)}"
         )
         cached = self._check_cache.get(cache_key)
         # @link:block Gate_Guard = Guard
-        if cached is not None:
+        if cached is not None and not bb_blocked:
             return cached
 
         # @link:block Gate_Think = Think
         result = await self._check_impl(
             tool_name, tool_params, caller_tier, caller_model_id, dialog_context, caller_role, session_id,
         )
-        self._check_cache[cache_key] = result
+        # 仅缓存明确批准的结果（绝不缓存超时/冲突/断连等瞬时拒绝，防永久死锁）；并限制缓存上限防内存泄漏
+        if result[0]:
+            if len(self._check_cache) >= 2048:
+                self._check_cache.clear()
+            self._check_cache[cache_key] = result
         # @link:block Gate_Emit = Emit
         return result
 
@@ -266,7 +308,7 @@ class ToolSecurityGate:
                     metadata={"caller_model_id": caller_model_id, "reason": ws_reason},
                 )
             except Exception as _swallowed_err:
-                logger.debug(f"[_check_impl] workspace audit ignored: {_swallowed_err}")
+                logger.warning(f"[安全门控] 工作区拦截审计写入失败: {_swallowed_err}", exc_info=True)
             return False, ws_reason
 
         exec_mode = self._execution_mode
@@ -281,7 +323,7 @@ class ToolSecurityGate:
                               "reason": "nocheck 模式：完全不审查，直接放行", "execution_mode": "nocheck"},
                 )
             except Exception as _swallowed_err:
-                logger.debug(f"[_check_impl] ignored Exception: {_swallowed_err}")
+                logger.warning(f"[安全门控] 安全事件上报失败: {_swallowed_err}", exc_info=True)
             return True, "nocheck 模式：完全不审查，直接放行"
 
         # ── 绝对危害性硬阻断 — 无论何种模式都拦截 ──
@@ -315,7 +357,7 @@ class ToolSecurityGate:
                         metadata={"caller_model_id": caller_model_id, "reason": perm_reason},
                     )
                 except Exception as _swallowed_err:
-                    logger.debug(f"[_check_impl] ignored Exception: {_swallowed_err}")
+                    logger.warning(f"[安全门控] 安全决策审计写入失败: {_swallowed_err}", exc_info=True)
                 return False, perm_reason
         except Exception as perm_err:
             # fail-closed：角色类别权限检查异常必须拒绝，不能让工具绕过安全拦截。
@@ -327,7 +369,7 @@ class ToolSecurityGate:
                     f"权限检查异常，安全拒绝: {perm_err}",
                 )
             except Exception as _swallowed_err:
-                logger.debug(f"[_check_impl] ignored Exception: {_swallowed_err}")
+                logger.warning(f"[安全门控] 安全事件上报失败: {_swallowed_err}", exc_info=True)
             return False, f"权限检查异常，安全拒绝: {perm_err}"
 
         # ── 安全最高指示：Blackboard 有安全拦截信号时，拒绝所有写操作 ──
@@ -354,7 +396,7 @@ class ToolSecurityGate:
                         metadata={"caller_model_id": caller_model_id, "reason": f"安全拦截检查异常: {block_err}"},
                     )
                 except Exception as _swallowed_err:
-                    logger.debug(f"[_check_impl] ignored Exception: {_swallowed_err}")
+                    logger.warning(f"[安全门控] 安全决策审计写入失败: {_swallowed_err}", exc_info=True)
                 return False, f"安全拦截检查异常，安全拒绝: {block_err}"
 
         # ── plan 模式：所有写操作直接拒绝 ──
@@ -401,7 +443,7 @@ class ToolSecurityGate:
                                  "reason": reason, "execution_mode": "control"},
                     )
                 except Exception as _swallowed_err:
-                    logger.debug(f"[_check_impl] ignored Exception: {_swallowed_err}")
+                    logger.warning(f"[安全门控] 安全决策审计写入失败: {_swallowed_err}", exc_info=True)
                 return allowed, reason
             else:
                 # LOW 风险工具直接放行
@@ -413,7 +455,7 @@ class ToolSecurityGate:
                                  "reason": "LOW 风险工具，control 模式直接放行", "execution_mode": "control"},
                     )
                 except Exception as _swallowed_err:
-                    logger.debug(f"[_check_impl] ignored Exception: {_swallowed_err}")
+                    logger.warning(f"[安全门控] 安全决策审计写入失败: {_swallowed_err}", exc_info=True)
                 return True, "LOW 风险工具，control 模式直接放行"
 
         if tool_name in _get_high_risk_tools():
@@ -569,31 +611,31 @@ class ToolSecurityGate:
         if session_id:
             self._pending_review_sessions[request_id] = session_id
 
-        params_summary = ", ".join(f"{k}={repr(v)[:100]}" for k, v in tool_params.items())
-        if len(params_summary) > 300:
-            params_summary = params_summary[:300] + "..."
-
-        # 风险等级在此前的模式分支已裁决；此处不再做无效表达式求值（静态扫描 B015）
-
-        _emit_security_event(
-            "等待用户审批",
-            tool_name, caller_model_id, True,
-            f"调用者: {caller_model_id} ({caller_tier})\n参数: {params_summary}",
-            request_id=request_id,
-            extra_fields={"session_id": session_id or ""},
-        )
-
-        logger.info(f"[安全门控] {tool_name} 等待用户审批 (id={request_id})")
-
-        # 挂起全局计时器：审批等待期间所有思考/轮次超时暂停
         from utils.suspension import Suspension
-        Suspension.suspend()
+        suspended = False
         try:
+            params_summary = ", ".join(f"{k}={repr(v)[:100]}" for k, v in tool_params.items())
+            if len(params_summary) > 300:
+                params_summary = params_summary[:300] + "..."
+
+            _emit_security_event(
+                "等待用户审批",
+                tool_name, caller_model_id, True,
+                f"调用者: {caller_model_id} ({caller_tier})\n参数: {params_summary}",
+                request_id=request_id,
+                extra_fields={"session_id": session_id or ""},
+            )
+
+            logger.info(f"[安全门控] {tool_name} 等待用户审批 (id={request_id})")
+
+            # 挂起全局计时器：审批等待期间所有思考/轮次超时暂停
+            Suspension.suspend()
+            suspended = True
             # 等待用户显式审批；带超时兜底：事件丢失 / 无会话 HTTP 审批 / 用户不答时，
             # 超时自动拒绝并释放 Suspension，避免 Future 永久 pending + 全局计时冻结。
             # 历史问题：曾为 timeout=None 且 USER_REVIEW_TIMEOUT 定义后从未使用（已修）。
             result = await asyncio.wait_for(future, timeout=self.REVIEW_TIMEOUT)
-            approved = result.get("approved", False)
+            approved = result.get("approved", False) is True
             reason = result.get("reason", "用户决定")
             if approved:
                 logger.info(f"[安全门控] {tool_name} 用户批准: {reason}")
@@ -608,7 +650,8 @@ class ToolSecurityGate:
             logger.warning(f"[安全门控] {tool_name} 用户审查超时，自动拒绝")
             return False, "用户审查超时，自动拒绝"
         finally:
-            Suspension.resume()
+            if suspended:
+                Suspension.resume()
             self._pending_reviews.pop(request_id, None)
             self._pending_review_sessions.pop(request_id, None)
 
@@ -753,7 +796,12 @@ class ToolSecurityGate:
                 logger.warning(f"[安全门控] 无法解析 LLM 输出: {text[:200]}")
                 return False, f"安全专家无法解析审批结果，{tool_name} 被拒绝"
 
-        approved = parsed.get("approved", False)
+        if not isinstance(parsed, dict):
+            logger.warning(f"[安全门控] LLM 审批输出非 JSON 对象: {text[:200]}")
+            return False, f"安全专家审批输出格式异常，{tool_name} 被拒绝"
+
+        # 严格校验布尔 True，防止字符串 "false" 按 truthy 放行（fail-closed）
+        approved = parsed.get("approved", False) is True
         reason = parsed.get("reason", "无原因")
         guidance = parsed.get("guidance", "")
 

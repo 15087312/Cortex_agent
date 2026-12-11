@@ -447,8 +447,8 @@ def _register_model_factory_port() -> None:
     try:
         from infra import ports as _ports
         _ports.register("thinking.model_factory", _FactoryProvider())
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning(f"端口注册失败 thinking.model_factory: {e}", exc_info=True)
 
 
 _register_model_factory_port()

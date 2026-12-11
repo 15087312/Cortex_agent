@@ -78,12 +78,13 @@ async def test_initialize_loads_encoder_and_profiles(monkeypatch, tmp_path):
     assert isinstance(fresh.encoder, FakeEncoder)
 
 
-async def test_initialize_without_resemblyzer_explains_install(monkeypatch, tmp_path):
+async def test_initialize_without_resemblyzer_falls_back_to_acoustic(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "resemblyzer", None)
     c = SpeakerClassifier(data_dir=str(tmp_path))
-    with pytest.raises(ImportError) as ei:
-        await c.initialize()
-    assert "pip install resemblyzer" in str(ei.value)
+    await c.initialize()
+    assert c._initialized is True
+    assert c.backend == "acoustic_mfcc"
+    assert c.encoder is not None
 
 
 # ── 档案持久化 ──

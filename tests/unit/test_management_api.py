@@ -104,6 +104,17 @@ def test_get_todos_real(tmp_path, monkeypatch):
     assert out["data"]["todos"][0]["id"] == "t1"
 
 
+def test_clear_todos_api_real(tmp_path, monkeypatch):
+    """DELETE /management/todos 真删源文件"""
+    import infra.tool_manager.tools.todo as todo_mod
+    monkeypatch.setattr(todo_mod, "_todos_path", lambda sid: str(tmp_path / f"{sid}.json"))
+    todo_mod._save_todos([{"id": "t1", "status": "pending"}], "s1")
+    out = asyncio.run(api_mod.clear_todos_api(session_id="s1"))
+    assert out["success"] is True and out["data"]["deleted"] == 1
+    assert todo_mod._load_todos("s1") == []
+    assert not (tmp_path / "s1.json").exists()
+
+
 def test_set_todo_status_real(tmp_path, monkeypatch):
     """真实 todo 文件：更新状态落盘"""
     import infra.tool_manager.tools.todo as todo_mod

@@ -62,6 +62,8 @@ class PetTask:
 # @link:block FnModulesDesktopPetTaskQueueExecute_800391 = Structure
     async def execute(self) -> None:
         """worker 调用：运行工厂协程并把结果/异常转写到提交方 future"""
+        if self.future is not None and self.future.cancelled():
+            return
         self._task = asyncio.current_task()
         try:
             result = await self.factory()
@@ -134,11 +136,6 @@ class PetTaskQueue:
             task.future._pet_task = task  # type: ignore[attr-defined]
         return task.future
 
-# @link:block FnModulesDesktopPetTaskQueueRunningKind_f71195 = Structure
-    @property
-    def running_kind(self) -> str:
-        return self._running_kind
-
 # @link:block FnModulesDesktopPetTaskQueuePending_96c26e = Structure
     def pending(self) -> int:
         try:
@@ -190,31 +187,36 @@ class PetTaskQueue:
             self.shutdown()
         self._queue = asyncio.Queue()
         self._loop = loop
-        self._worker = loop.create_task(self._run_worker())
+        self._worker = loop.create_task(self._run_worker(self._queue))
 
 # @link:block FnModulesDesktopPetTaskQueueRunWorker_4fcb6b = Structure
-    async def _run_worker(self) -> None:
+    async def _run_worker(self, q: Optional[asyncio.Queue] = None) -> None:
         """单一消费者：FIFO 逐个执行，同一时间只跑一个任务"""
-        assert self._queue is not None
+        queue = q if q is not None else self._queue
+        assert queue is not None
         while True:
-            task = await self._queue.get()
+            task = await queue.get()
             # 排队中被取消的任务直接跳过（future 已取消 = 提交方不再需要结果）
             if task.future is not None and task.future.cancelled():
-                self._queue.task_done()
+                queue.task_done()
                 continue
             self._running_kind = task.kind
-            # 每个任务独立 task 运行：单个任务被取消（SSE 断开）不影响 worker
+            # 每个任务独立 task 运行：单个任务被取消（SSE 断开）不影响 worker；
+            # 同步绑定 task._task 消除 create_task 到 execute 启动之间的取消竞态窗口
             job = asyncio.create_task(task.execute())
+            task._task = job
             try:
                 await asyncio.wait({job})
             except asyncio.CancelledError:
                 # worker 自身被取消（事件循环关停）→ 连同正在执行的任务一起退出，
                 # 绝不能吞掉取消继续循环（否则 asyncio.run 关停时 _cancel_all_tasks 永远等不完）
                 job.cancel()
-                self._running_kind = ""
+                if self._queue is queue:
+                    self._running_kind = ""
                 raise
             except Exception as e:
                 logger.error(f"[Pet] 任务执行失败 kind={task.kind}: {e}")
             finally:
-                self._running_kind = ""
-                self._queue.task_done()
+                if self._queue is queue:
+                    self._running_kind = ""
+                queue.task_done()

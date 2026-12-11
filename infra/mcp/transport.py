@@ -26,8 +26,55 @@ class MCPToolDef:
     description: str = ""
     input_schema: Dict[str, Any] = field(default_factory=lambda: {"type": "object", "properties": {}})
     server_name: str = ""
+    annotations: Dict[str, Any] = field(default_factory=dict)
 
 
+# @link:block FnInfraMcpTransportToolAnnotations_61a102 = Structure
+def _tool_annotations(t: Any) -> Dict[str, Any]:
+    """提取 MCP Tool Annotations（readOnlyHint / destructiveHint / idempotentHint / openWorldHint）。"""
+    raw = getattr(t, "annotations", None)
+    if raw is None and isinstance(t, dict):
+        raw = t.get("annotations")
+    if raw is None:
+        return {}
+    if isinstance(raw, dict):
+        return dict(raw)
+    if hasattr(raw, "model_dump"):
+        try:
+            dumped = raw.model_dump(exclude_none=True)
+            if isinstance(dumped, dict):
+                return dumped
+        except Exception:
+            pass
+    out: Dict[str, Any] = {}
+    for key in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint",
+                "read_only_hint", "destructive_hint", "idempotent_hint", "open_world_hint"):
+        val = getattr(raw, key, None)
+        if val is not None:
+            out[key] = val
+    return out
+
+
+# @link:block FnInfraMcpTransportToolInputSchema_3c0fab = Structure
+def _tool_input_schema(t: Any) -> Dict[str, Any]:
+    """兼容 MCP SDK 的工具 schema 字段名：1.x 用 inputSchema，2.x 改为 input_schema。
+
+    某些 server/测试桩直接返回 dict，这里一并兜住，避免整个 MCP 连接因单个
+    字段命名差异而失败（历史上 filesystem / screen_monitor 连接即因此报错）。
+    """
+    for attr in ("input_schema", "inputSchema"):
+        schema = getattr(t, attr, None)
+        if isinstance(schema, dict):
+            return dict(schema)
+    if isinstance(t, dict):
+        for key in ("input_schema", "inputSchema"):
+            schema = t.get(key)
+            if isinstance(schema, dict):
+                return dict(schema)
+    return {}
+
+
+# @link:block FnInfraMcpTransportNewHttpClient_502af8 = Structure
 def _new_http_client(headers: Dict[str, str]):
     """构造带默认头的 HTTP 客户端（mcp 2.x 用 httpx2，老环境退回标准 httpx）"""
     import importlib
@@ -43,6 +90,7 @@ def _new_http_client(headers: Dict[str, str]):
     return None
 
 
+# @link:block FnInfraMcpTransportOpenStreamableHttp_312679 = Structure
 def _open_streamable_http(url: str, headers: Optional[Dict[str, str]] = None):
     """打开 StreamableHTTP 传输上下文（兼容 mcp 1.x / 2.x 两套 API）。
 
@@ -71,6 +119,7 @@ def _open_streamable_http(url: str, headers: Optional[Dict[str, str]] = None):
 class MCPStdioTransport:
     """通过 stdio 连接 MCP server（本地子进程）"""
 
+# @link:block FnInfraMcpTransportInit_51d682 = Structure
     def __init__(self, server_name: str, command: str, args: List[str] = None,
                  env: Dict[str, str] = None, timeout: float = 30.0):
         self.server_name = server_name
@@ -129,8 +178,9 @@ class MCPStdioTransport:
                 MCPToolDef(
                     name=t.name,
                     description=t.description or "",
-                    input_schema=t.inputSchema or {},
+                    input_schema=_tool_input_schema(t),
                     server_name=self.server_name,
+                    annotations=_tool_annotations(t),
                 )
                 for t in tools_result.tools
             ]
@@ -164,8 +214,9 @@ class MCPStdioTransport:
                 MCPToolDef(
                     name=t.name,
                     description=t.description or "",
-                    input_schema=t.inputSchema or {},
+                    input_schema=_tool_input_schema(t),
                     server_name=self.server_name,
+                    annotations=_tool_annotations(t),
                 )
                 for t in tools_result.tools
             ]
@@ -181,7 +232,10 @@ class MCPStdioTransport:
             return {"isError": True, "content": [{"type": "text", "text": f"MCP server {self.server_name} 未连接"}]}
         try:
             if asyncio.get_running_loop() is self._loop:
-                result = await self._session.call_tool(tool_name, arguments or {})
+                result = await asyncio.wait_for(
+                    self._session.call_tool(tool_name, arguments or {}),
+                    timeout=self._timeout,
+                )
             else:
                 result = await asyncio.to_thread(
                     self._submit_on_loop,
@@ -191,10 +245,12 @@ class MCPStdioTransport:
                 "isError": getattr(result, "isError", False),
                 "content": getattr(result, "content", []),
             }
-        except concurrent.futures.TimeoutError:
+        except (asyncio.TimeoutError, concurrent.futures.TimeoutError):
             logger.error(f"[MCP] call_tool 超时 {self.server_name}/{tool_name}")
             return {"isError": True, "content": [{"type": "text", "text": f"MCP 工具超时 ({self._timeout}s): {tool_name}"}]}
         except Exception as e:
+            if isinstance(e, (BrokenPipeError, ConnectionError, EOFError, OSError)):
+                self._connected = False
             logger.error(f"[MCP] call_tool 失败 {self.server_name}/{tool_name}: {e}")
             return {"isError": True, "content": [{"type": "text", "text": str(e)}]}
 
@@ -213,7 +269,7 @@ class MCPStdioTransport:
                         lambda: self._session_ctx.__aexit__(None, None, None),
                     )
         except Exception as e:
-            logger.debug(f"MCP session 关闭失败 (非致命): {e}")
+            logger.warning(f"MCP session 关闭失败，连接可能残留 {self.server_name}: {e}")
         try:
             if self._stdio_ctx:
                 if self._loop is None or asyncio.get_running_loop() is self._loop:
@@ -224,12 +280,13 @@ class MCPStdioTransport:
                         lambda: self._stdio_ctx.__aexit__(None, None, None),
                     )
         except Exception as e:
-            logger.debug(f"MCP stdio 关闭失败 (非致命): {e}")
+            logger.warning(f"MCP stdio 关闭失败，子进程/管道可能残留 {self.server_name}: {e}")
         self._session = None
         self._session_ctx = None
         self._stdio_ctx = None
         logger.info(f"[MCP] 已断开: {self.server_name}")
 
+# @link:block FnInfraMcpTransportIsConnected_893bb4 = Structure
     @property
     def is_connected(self) -> bool:
         return self._connected
@@ -238,6 +295,7 @@ class MCPStdioTransport:
 class MCPSseTransport:
     """通过 SSE 连接远程 MCP server"""
 
+# @link:block FnInfraMcpTransportInit_35c884 = Structure
     def __init__(self, server_name: str, url: str, timeout: float = 30.0):
         self.server_name = server_name
         self._url = url
@@ -249,6 +307,7 @@ class MCPSseTransport:
         self._connected = False
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
+# @link:block FnInfraMcpTransportSubmitOnLoop_3fe1cc = Structure
     def _submit_on_loop(self, coro_factory) -> Any:
         if self._loop is None:
             raise RuntimeError(f"MCP server {self.server_name} 未记录事件循环")
@@ -279,8 +338,9 @@ class MCPSseTransport:
                 MCPToolDef(
                     name=t.name,
                     description=t.description or "",
-                    input_schema=t.inputSchema or {},
+                    input_schema=_tool_input_schema(t),
                     server_name=self.server_name,
+                    annotations=_tool_annotations(t),
                 )
                 for t in tools_result.tools
             ]
@@ -312,8 +372,9 @@ class MCPSseTransport:
                 MCPToolDef(
                     name=t.name,
                     description=t.description or "",
-                    input_schema=t.inputSchema or {},
+                    input_schema=_tool_input_schema(t),
                     server_name=self.server_name,
+                    annotations=_tool_annotations(t),
                 )
                 for t in tools_result.tools
             ]
@@ -328,7 +389,10 @@ class MCPSseTransport:
             return {"isError": True, "content": [{"type": "text", "text": f"MCP server {self.server_name} 未连接"}]}
         try:
             if asyncio.get_running_loop() is self._loop:
-                result = await self._session.call_tool(tool_name, arguments or {})
+                result = await asyncio.wait_for(
+                    self._session.call_tool(tool_name, arguments or {}),
+                    timeout=self._timeout,
+                )
             else:
                 result = await asyncio.to_thread(
                     self._submit_on_loop,
@@ -338,10 +402,12 @@ class MCPSseTransport:
                 "isError": getattr(result, "isError", False),
                 "content": getattr(result, "content", []),
             }
-        except concurrent.futures.TimeoutError:
+        except (asyncio.TimeoutError, concurrent.futures.TimeoutError):
             logger.error(f"[MCP-SSE] call_tool 超时 {self.server_name}/{tool_name}")
             return {"isError": True, "content": [{"type": "text", "text": f"MCP 工具超时 ({self._timeout}s): {tool_name}"}]}
         except Exception as e:
+            if isinstance(e, (BrokenPipeError, ConnectionError, EOFError, OSError)):
+                self._connected = False
             logger.error(f"[MCP-SSE] call_tool 失败 {self.server_name}/{tool_name}: {e}")
             return {"isError": True, "content": [{"type": "text", "text": str(e)}]}
 
@@ -360,7 +426,7 @@ class MCPSseTransport:
                         lambda: self._session_ctx.__aexit__(None, None, None),
                     )
         except Exception as e:
-            logger.debug(f"MCP-SSE session 关闭失败 (非致命): {e}")
+            logger.warning(f"MCP-SSE session 关闭失败，连接可能残留 {self.server_name}: {e}")
         try:
             if self._sse_ctx:
                 if self._loop is None or asyncio.get_running_loop() is self._loop:
@@ -371,10 +437,11 @@ class MCPSseTransport:
                         lambda: self._sse_ctx.__aexit__(None, None, None),
                     )
         except Exception as e:
-            logger.debug(f"MCP-SSE 连接关闭失败 (非致命): {e}")
+            logger.warning(f"MCP-SSE 连接关闭失败，连接可能残留 {self.server_name}: {e}")
         self._session_ctx = None
         self._sse_ctx = None
 
+# @link:block FnInfraMcpTransportIsConnected_7ef0ed = Structure
     @property
     def is_connected(self) -> bool:
         return self._connected
@@ -386,6 +453,7 @@ class MCPStreamableHttpTransport:
     与 SSE 的区别：单端点双向流，支持 405/404 时自动降级到 SSE。
     """
 
+# @link:block FnInfraMcpTransportInit_8ed203 = Structure
     def __init__(self, server_name: str, url: str, headers: Dict[str, str] = None,
                  timeout: float = 30.0):
         self.server_name = server_name
@@ -400,6 +468,7 @@ class MCPStreamableHttpTransport:
         self._connected = False
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
+# @link:block FnInfraMcpTransportSubmitOnLoop_c52282 = Structure
     def _submit_on_loop(self, coro_factory) -> Any:
         if self._loop is None:
             raise RuntimeError(f"MCP server {self.server_name} 未记录事件循环")
@@ -408,6 +477,7 @@ class MCPStreamableHttpTransport:
         fut = asyncio.run_coroutine_threadsafe(coro_factory(), self._loop)
         return fut.result(timeout=self._timeout)
 
+# @link:block FnInfraMcpTransportConnect_796045 = Structure
     async def connect(self) -> bool:
         """连接 StreamableHTTP MCP server，失败时尝试 SSE 降级"""
         try:
@@ -429,8 +499,9 @@ class MCPStreamableHttpTransport:
                 MCPToolDef(
                     name=t.name,
                     description=t.description or "",
-                    input_schema=t.inputSchema or {},
+                    input_schema=_tool_input_schema(t),
                     server_name=self.server_name,
+                    annotations=_tool_annotations(t),
                 )
                 for t in tools_result.tools
             ]
@@ -440,11 +511,14 @@ class MCPStreamableHttpTransport:
             return True
         except Exception as e:
             logger.warning(f"[MCP-HTTP] {self.server_name} 连接失败，尝试 SSE 降级: {e}")
+            # 先清理半开的 StreamableHTTP 上下文与 httpx 客户端，避免泄漏
+            await self.close()
             # 抄 Cherry getTransportCandidates：405/404 时自动切 SSE
             try:
                 from mcp.client.sse import sse_client
                 from mcp import ClientSession
 
+                self._loop = asyncio.get_running_loop()
                 self._ctx = sse_client(url=self._url, headers=self._headers or None)
                 self._read, self._write = await self._ctx.__aenter__()
                 self._session_ctx = ClientSession(self._read, self._write)
@@ -456,8 +530,9 @@ class MCPStreamableHttpTransport:
                     MCPToolDef(
                         name=t.name,
                         description=t.description or "",
-                        input_schema=t.inputSchema or {},
+                        input_schema=_tool_input_schema(t),
                         server_name=self.server_name,
+                        annotations=_tool_annotations(t),
                     )
                     for t in tools_result.tools
                 ]
@@ -465,8 +540,10 @@ class MCPStreamableHttpTransport:
                 return True
             except Exception as e2:
                 logger.error(f"[MCP-HTTP] {self.server_name} 连接+降级均失败: {e2}")
+                await self.close()
                 return False
 
+# @link:block FnInfraMcpTransportListTools_693612 = Structure
     async def list_tools(self) -> List[MCPToolDef]:
         if not self._connected:
             ok = await self.connect()
@@ -474,29 +551,42 @@ class MCPStreamableHttpTransport:
                 return []
         return list(self._tools_cache)
 
+# @link:block FnInfraMcpTransportCallTool_bdfc5c = Structure
     async def call_tool(self, tool_name: str, arguments: Dict[str, Any] = None) -> Dict[str, Any]:
-        import concurrent.futures
+        if not self._session:
+            return {"isError": True, "content": [{"type": "text", "text": f"MCP server {self.server_name} 未连接"}]}
 
-        def _do():
-            async def _call():
-                result = await self._session.call_tool(tool_name, arguments or {})
-                return {
-                    "isError": getattr(result, "isError", False),
-                    "content": [
-                        {"type": getattr(c, "type", "text"), "text": getattr(c, "text", str(c))}
-                        for c in (result.content or [])
-                    ],
-                }
-            return _call()
+        def _format_result(result) -> Dict[str, Any]:
+            return {
+                "isError": getattr(result, "isError", False),
+                "content": [
+                    {"type": getattr(c, "type", "text"), "text": getattr(c, "text", str(c))}
+                    for c in (getattr(result, "content", None) or [])
+                ],
+            }
+
         try:
-            return self._submit_on_loop(_do)
-        except concurrent.futures.TimeoutError:
+            if asyncio.get_running_loop() is self._loop:
+                result = await asyncio.wait_for(
+                    self._session.call_tool(tool_name, arguments or {}),
+                    timeout=self._timeout,
+                )
+            else:
+                result = await asyncio.to_thread(
+                    self._submit_on_loop,
+                    lambda: self._session.call_tool(tool_name, arguments or {}),
+                )
+            return _format_result(result)
+        except (asyncio.TimeoutError, concurrent.futures.TimeoutError):
             logger.error(f"[MCP-HTTP] call_tool 超时 {self.server_name}/{tool_name}")
             return {"isError": True, "content": [{"type": "text", "text": f"MCP 工具超时 ({self._timeout}s): {tool_name}"}]}
         except Exception as e:
+            if isinstance(e, (BrokenPipeError, ConnectionError, EOFError, OSError)):
+                self._connected = False
             logger.error(f"[MCP-HTTP] call_tool 失败 {self.server_name}/{tool_name}: {e}")
             return {"isError": True, "content": [{"type": "text", "text": str(e)}]}
 
+# @link:block FnInfraMcpTransportClose_da78fb = Structure
     async def close(self):
         self._connected = False
         self._session = None
@@ -505,22 +595,23 @@ class MCPStreamableHttpTransport:
             if self._session_ctx:
                 await self._session_ctx.__aexit__(None, None, None)
         except Exception as _swallowed_err:
-            logger.debug(f"[close] ignored Exception: {_swallowed_err}")
+            logger.warning(f"[close] MCP 资源关闭失败，句柄可能残留: {_swallowed_err}")
         try:
             if self._ctx:
                 await self._ctx.__aexit__(None, None, None)
         except Exception as _swallowed_err:
-            logger.debug(f"[close] ignored Exception: {_swallowed_err}")
+            logger.warning(f"[close] MCP 资源关闭失败，句柄可能残留: {_swallowed_err}")
         try:
             # mcp 2.x 不会关闭外部传入的 http_client → 自己关，避免连接泄漏
             if self._http_client is not None:
                 await self._http_client.aclose()
         except Exception as _swallowed_err:
-            logger.debug(f"[close] 关闭 http client 失败: {_swallowed_err}")
+            logger.warning(f"[close] 关闭 http client 失败，连接可能泄漏: {_swallowed_err}")
         self._session_ctx = None
         self._ctx = None
         self._http_client = None
 
+# @link:block FnInfraMcpTransportIsConnected_eb7eda = Structure
     @property
     def is_connected(self) -> bool:
         return self._connected

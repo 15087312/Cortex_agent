@@ -43,6 +43,7 @@ _HEADERS = {
 _API_KEY_INDEX: Dict[str, int] = {}  # provider -> 下一个 Key 下标（轮换）
 
 
+# @link:block FnInfraToolManagerToolsWebSearchGetApiKeys_15ff6e = Structure
 def _get_api_keys(provider: str) -> List[str]:
     """取某 provider 的 Key 列表（逗号分隔，支持轮换）"""
     import os
@@ -61,6 +62,7 @@ def _get_api_keys(provider: str) -> List[str]:
     return [k.strip() for k in raw.split(",") if k.strip()]
 
 
+# @link:block FnInfraToolManagerToolsWebSearchNextApiKey_f3e236 = Structure
 def _next_api_key(provider: str) -> Optional[str]:
     """轮换取 Key（多 Key 防限流，抄 Cherry ApiKeyRotationState 思路）"""
     keys = _get_api_keys(provider)
@@ -71,6 +73,7 @@ def _next_api_key(provider: str) -> Optional[str]:
     return keys[idx]
 
 
+# @link:block FnInfraToolManagerToolsWebSearchSearchTavily_418b69 = Structure
 def _search_tavily(query: str, limit: int) -> List[Dict[str, str]]:
     """Tavily API 搜索（https://api.tavily.com/search）"""
     key = _next_api_key("tavily")
@@ -95,6 +98,7 @@ def _search_tavily(query: str, limit: int) -> List[Dict[str, str]]:
     return out
 
 
+# @link:block FnInfraToolManagerToolsWebSearchSearchExa_c1cd17 = Structure
 def _search_exa(query: str, limit: int) -> List[Dict[str, str]]:
     """Exa API 搜索（https://api.exa.ai/search）"""
     key = _next_api_key("exa")
@@ -120,6 +124,7 @@ def _search_exa(query: str, limit: int) -> List[Dict[str, str]]:
     return out
 
 
+# @link:block FnInfraToolManagerToolsWebSearchSearchBocha_b782bc = Structure
 def _search_bocha(query: str, limit: int) -> List[Dict[str, str]]:
     """博查 Bocha API 搜索（https://api.bochaai.com/v1/web-search，国内中文质量好）"""
     key = _next_api_key("bocha")
@@ -151,6 +156,7 @@ def _search_bocha(query: str, limit: int) -> List[Dict[str, str]]:
 class _DDGHTMLParser(HTMLParser):
     """解析 DuckDuckGo HTML 搜索结果"""
 
+# @link:block FnInfraToolManagerToolsWebSearchInit_7b4797 = Structure
     def __init__(self):
         super().__init__()
         self.results: List[Dict[str, str]] = []
@@ -160,6 +166,7 @@ class _DDGHTMLParser(HTMLParser):
         self._in_title = False
         self._depth = 0
 
+# @link:block FnInfraToolManagerToolsWebSearchHandleStarttag_b23308 = Structure
     def handle_starttag(self, tag, attrs):
         attrs_dict = dict(attrs)
         cls = attrs_dict.get("class", "")
@@ -181,6 +188,7 @@ class _DDGHTMLParser(HTMLParser):
         if tag == "td" and "result-snippet" in cls:
             self._in_snippet = True
 
+# @link:block FnInfraToolManagerToolsWebSearchHandleEndtag_4aa647 = Structure
     def handle_endtag(self, tag):
         if tag == "a" and self._in_result_link:
             self._in_result_link = False
@@ -191,6 +199,7 @@ class _DDGHTMLParser(HTMLParser):
                 self.results.append(self._current)
                 self._current = {}
 
+# @link:block FnInfraToolManagerToolsWebSearchHandleData_bee6ec = Structure
     def handle_data(self, data):
         if self._in_result_link:
             self._current["title"] = self._current.get("title", "") + data
@@ -201,6 +210,7 @@ class _DDGHTMLParser(HTMLParser):
 class _DDGHTMLFallbackParser(HTMLParser):
     """解析 DuckDuckGo 主站 HTML（备用解析器）"""
 
+# @link:block FnInfraToolManagerToolsWebSearchInit_fd3a89 = Structure
     def __init__(self):
         super().__init__()
         self.results: List[Dict[str, str]] = []
@@ -208,6 +218,7 @@ class _DDGHTMLFallbackParser(HTMLParser):
         self._in_link = False
         self._in_snippet = False
 
+# @link:block FnInfraToolManagerToolsWebSearchHandleStarttag_266c73 = Structure
     def handle_starttag(self, tag, attrs):
         attrs_dict = dict(attrs)
         cls = attrs_dict.get("class", "")
@@ -227,6 +238,7 @@ class _DDGHTMLFallbackParser(HTMLParser):
         if tag in ("span", "td", "div") and ("result__snippet" in cls or "snippet" in cls.lower()):
             self._in_snippet = True
 
+# @link:block FnInfraToolManagerToolsWebSearchHandleEndtag_35d956 = Structure
     def handle_endtag(self, tag):
         if tag == "a" and self._in_link:
             self._in_link = False
@@ -236,6 +248,7 @@ class _DDGHTMLFallbackParser(HTMLParser):
                 self.results.append(self._current)
                 self._current = {}
 
+# @link:block FnInfraToolManagerToolsWebSearchHandleData_e7d6d8 = Structure
     def handle_data(self, data):
         if self._in_link:
             self._current["title"] = self._current.get("title", "") + data
@@ -243,18 +256,32 @@ class _DDGHTMLFallbackParser(HTMLParser):
             self._current["snippet"] = self._current.get("snippet", "") + data
 
 
+# @link:block FnInfraToolManagerToolsWebSearchParseHtmlResults_713d86 = Structure
 def _parse_html_results(html: str, limit: int, parser_class=None) -> List[Dict[str, str]]:
-    """用 HTML 解析器提取搜索结果"""
+    """用 HTML 解析器提取搜索结果；主解析器颗粒无收时用备用解析器兜底。"""
     parser = (parser_class or _DDGHTMLParser)()
     try:
         parser.feed(html)
     except Exception as e:
         logger.debug(f"HTML 解析异常: {e}")
-    return parser.results[:limit]
+    results = parser.results
+    # 只在默认解析器且 0 结果时兜底：显式 parser_class 是调用方的明确选择，
+    # 不能被覆盖；fallback 更宽松，无条件使用会引入噪声结果。
+    if not results and parser_class is None:
+        try:
+            fallback = _DDGHTMLFallbackParser()
+            fallback.feed(html)
+            results = fallback.results
+            if results:
+                logger.debug("[web_search] 主解析器无结果，备用解析器命中")
+        except Exception as e:
+            logger.debug(f"备用 HTML 解析异常: {e}")
+    return results[:limit]
 
 
 # ── 正则 fallback（HTML 解析器失败时兜底） ──
 
+# @link:block FnInfraToolManagerToolsWebSearchRegexParse_ada4ec = Structure
 def _regex_parse(html: str, limit: int) -> List[Dict[str, str]]:
     """正则兜底解析"""
     results = []
@@ -285,6 +312,7 @@ def _regex_parse(html: str, limit: int) -> List[Dict[str, str]]:
 
 # ── 搜索后端 ──
 
+# @link:block FnInfraToolManagerToolsWebSearchSearchDdgHtml_07b68c = Structure
 def _search_ddg_html(query: str, limit: int) -> List[Dict[str, str]]:
     """DuckDuckGo HTML 搜索（主）"""
     resp = requests.post(
@@ -304,6 +332,7 @@ def _search_ddg_html(query: str, limit: int) -> List[Dict[str, str]]:
     return results
 
 
+# @link:block FnInfraToolManagerToolsWebSearchSearchDdgLite_5bb4d6 = Structure
 def _search_ddg_lite(query: str, limit: int) -> List[Dict[str, str]]:
     """DuckDuckGo lite 搜索（备）"""
     resp = requests.post(
@@ -322,6 +351,7 @@ def _search_ddg_lite(query: str, limit: int) -> List[Dict[str, str]]:
     return results
 
 
+# @link:block FnInfraToolManagerToolsWebSearchSearchDdgApi_3a05f9 = Structure
 def _search_ddg_api(query: str, limit: int) -> List[Dict[str, str]]:
     """DuckDuckGo 零点击 API（兜底）"""
     resp = requests.get(
@@ -356,6 +386,7 @@ def _search_ddg_api(query: str, limit: int) -> List[Dict[str, str]]:
 class _SogouParser(HTMLParser):
     """解析搜狗搜索结果（www.sogou.com/web）"""
 
+# @link:block FnInfraToolManagerToolsWebSearchInit_8abde3 = Structure
     def __init__(self):
         super().__init__()
         self.results: List[Dict[str, str]] = []
@@ -364,6 +395,7 @@ class _SogouParser(HTMLParser):
         self._in_abstract = False
         self._capture_text = ""
 
+# @link:block FnInfraToolManagerToolsWebSearchHandleStarttag_22ba90 = Structure
     def handle_starttag(self, tag, attrs):
         attrs_dict = dict(attrs)
         cls = attrs_dict.get("class", "")
@@ -383,6 +415,7 @@ class _SogouParser(HTMLParser):
             self._in_abstract = True
             self._capture_text = ""
 
+# @link:block FnInfraToolManagerToolsWebSearchHandleEndtag_3e7d62 = Structure
     def handle_endtag(self, tag):
         if tag == "h3" and self._in_title:
             self._in_title = False
@@ -397,11 +430,13 @@ class _SogouParser(HTMLParser):
                 self.results.append(self._current)
                 self._current = None
 
+# @link:block FnInfraToolManagerToolsWebSearchHandleData_506719 = Structure
     def handle_data(self, data):
         if self._in_title or self._in_abstract:
             self._capture_text += data
 
 
+# @link:block FnInfraToolManagerToolsWebSearchSearchSogou_40b2b8 = Structure
 def _search_sogou(query: str, limit: int) -> List[Dict[str, str]]:
     """搜狗搜索（国内主力，中文查询质量高，不触发验证码）"""
     resp = requests.get(
@@ -454,6 +489,7 @@ class _BingCNParser(HTMLParser):
     只采集 <ol id="b_results"> 内的 b_algo 项，跳过字典卡片等侧边栏结果。
     """
 
+# @link:block FnInfraToolManagerToolsWebSearchInit_8761f6 = Structure
     def __init__(self):
         super().__init__()
         self.results: List[Dict[str, str]] = []
@@ -463,6 +499,7 @@ class _BingCNParser(HTMLParser):
         self._capture_text = ""
         self._in_results_list = False  # 是否在 <ol id="b_results"> 内
 
+# @link:block FnInfraToolManagerToolsWebSearchHandleStarttag_1e7ad9 = Structure
     def handle_starttag(self, tag, attrs):
         attrs_dict = dict(attrs)
         cls = attrs_dict.get("class", "")
@@ -490,6 +527,7 @@ class _BingCNParser(HTMLParser):
             self._in_snippet = True
             self._capture_text = ""
 
+# @link:block FnInfraToolManagerToolsWebSearchHandleEndtag_d6e19c = Structure
     def handle_endtag(self, tag):
         if tag == "a" and self._in_title_link:
             self._in_title_link = False
@@ -507,11 +545,13 @@ class _BingCNParser(HTMLParser):
         if tag == "ol" and self._in_results_list:
             self._in_results_list = False
 
+# @link:block FnInfraToolManagerToolsWebSearchHandleData_268238 = Structure
     def handle_data(self, data):
         if self._in_title_link or self._in_snippet:
             self._capture_text += data
 
 
+# @link:block FnInfraToolManagerToolsWebSearchSearchBingCn_781675 = Structure
 def _search_bing_cn(query: str, limit: int) -> List[Dict[str, str]]:
     """必应中国搜索（cn.bing.com，国内可访问，不触发验证码）"""
     params: dict[str, str | int] = {"q": query, "count": limit}
@@ -561,6 +601,7 @@ def _search_bing_cn(query: str, limit: int) -> List[Dict[str, str]]:
 class _BaiduParser(HTMLParser):
     """解析百度搜索结果"""
 
+# @link:block FnInfraToolManagerToolsWebSearchInit_65e3b7 = Structure
     def __init__(self):
         super().__init__()
         self.results: List[Dict[str, str]] = []
@@ -569,6 +610,7 @@ class _BaiduParser(HTMLParser):
         self._in_abstract = False
         self._capture_text = ""
 
+# @link:block FnInfraToolManagerToolsWebSearchHandleStarttag_f0c900 = Structure
     def handle_starttag(self, tag, attrs):
         attrs_dict = dict(attrs)
         cls = attrs_dict.get("class", "")
@@ -591,6 +633,7 @@ class _BaiduParser(HTMLParser):
             self._in_abstract = True
             self._capture_text = ""
 
+# @link:block FnInfraToolManagerToolsWebSearchHandleEndtag_add1e3 = Structure
     def handle_endtag(self, tag):
         if tag == "a" and self._in_title:
             self._in_title = False
@@ -605,11 +648,13 @@ class _BaiduParser(HTMLParser):
             self.results.append(self._current)
             self._current = {}
 
+# @link:block FnInfraToolManagerToolsWebSearchHandleData_78b216 = Structure
     def handle_data(self, data):
         if self._in_title or self._in_abstract:
             self._capture_text += data
 
 
+# @link:block FnInfraToolManagerToolsWebSearchSearchBaidu_c8d5f6 = Structure
 def _search_baidu(query: str, limit: int) -> List[Dict[str, str]]:
     """百度搜索（国内 fallback）"""
     params: dict[str, str | int] = {"wd": query, "rn": limit, "ie": "utf-8"}
@@ -655,6 +700,7 @@ def _search_baidu(query: str, limit: int) -> List[Dict[str, str]]:
 
 _ddg_reachable: Optional[tuple[bool, float]] = None  # (result, timestamp) 缓存 5 分钟
 
+# @link:block FnInfraToolManagerToolsWebSearchCheckDdgReachable_f1f983 = Structure
 def _check_ddg_reachable() -> bool:
     """快速检测 DuckDuckGo 是否可达（结果缓存 5 分钟）"""
     global _ddg_reachable
@@ -671,7 +717,9 @@ def _check_ddg_reachable() -> bool:
             headers=_HEADERS,
         )
         _ddg_reachable = (True, now)
-    except Exception:
+    except Exception as e:
+        # 探测失败会把 DDG 系引擎禁用 5 分钟，必须可见
+        logger.warning(f"[web_search] DDG 连通性探测失败，5 分钟内跳过 DDG 系引擎: {e}")
         _ddg_reachable = (False, now)
     return _ddg_reachable[0]
 
@@ -682,27 +730,12 @@ _FETCH_TIMEOUT = 10
 _MAX_CONTENT_LEN = 3000  # 每条结果最多保留字符数
 
 
-_sogou_session: Optional[requests.Session] = None
-
-
-def _get_sogou_session() -> requests.Session:
-    """获取带搜狗 cookie 的 session（懒初始化，缓存复用）"""
-    global _sogou_session
-    if _sogou_session is None:
-        _sogou_session = requests.Session()
-        _sogou_session.headers.update(_HEADERS)
-        try:
-            _sogou_session.get("https://www.sogou.com/web", params={"query": "test"}, timeout=5)
-        except Exception as e:
-            logger.debug(f"搜狗预热请求失败 (非致命): {e}")
-    return _sogou_session
-
-
 # ── crawl4ai 页面抓取（无头浏览器，能执行 JS） ──
 
 _crawler = None
 
 
+# @link:block FnInfraToolManagerToolsWebSearchGetCrawler_028113 = Structure
 async def _get_crawler():
     """获取或创建全局 Crawler 实例（复用浏览器进程）"""
     global _crawler
@@ -713,6 +746,7 @@ async def _get_crawler():
     return _crawler
 
 
+# @link:block FnInfraToolManagerToolsWebSearchCloseCrawler_ffe712 = Structure
 async def close_crawler():
     """关闭全局 Crawler（应用退出时调用）"""
     global _crawler
@@ -724,6 +758,7 @@ async def close_crawler():
         _crawler = None
 
 
+# @link:block FnInfraToolManagerToolsWebSearchCrawlUrl_e89539 = Structure
 async def _crawl_url(url: str) -> Optional[str]:
     """用 crawl4ai 抓取单个页面，返回 markdown 正文"""
     try:
@@ -739,6 +774,7 @@ async def _crawl_url(url: str) -> Optional[str]:
     return None
 
 
+# @link:block FnInfraToolManagerToolsWebSearchFetchPageContent_ffcff7 = Structure
 def _fetch_page_content(url: str) -> Optional[str]:
     """抓取页面正文（crawl4ai 无头浏览器 → fallback requests）"""
     if not url:
@@ -754,14 +790,17 @@ def _fetch_page_content(url: str) -> Optional[str]:
         from urllib.parse import urlparse
         import socket, ipaddress
         host = urlparse(url).hostname
-        if host:
-            addr = socket.getaddrinfo(host, 80, socket.AF_INET)[0][4][0]
-            ip = ipaddress.ip_address(addr)
-            if ip.is_private or ip.is_loopback or ip.is_link_local or str(ip) == "169.254.169.254":
-                logger.warning(f"[SSRF] 拒绝内网地址: {url} → {addr}")
-                return f"(SSRF 防护: 拒绝访问内网地址 {url})"
+        if not host:
+            return f"(SSRF 防护: 无法解析主机名，已拒绝访问 {url})"
+        addr = socket.getaddrinfo(host, 80, socket.AF_INET)[0][4][0]
+        ip = ipaddress.ip_address(addr)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or str(ip) == "169.254.169.254":
+            logger.warning(f"[SSRF] 拒绝内网地址: {url} → {addr}")
+            return f"(SSRF 防护: 拒绝访问内网地址 {url})"
     except Exception as e:
-        logger.debug(f"[SSRF] 地址检查失败 (非致命): {e}")
+        # 解析/解析失败时绝不能继续抓取：否则对端 IP 未经验证，SSRF 拦截被绕过。
+        logger.warning(f"[SSRF] 地址检查失败，拒绝抓取 {url}: {e}", exc_info=True)
+        return f"(SSRF 防护: 地址检查失败，已拒绝访问 {url})"
 
     # 1. crawl4ai（能处理 JS 重定向）
     text = None
@@ -799,6 +838,7 @@ def _fetch_page_content(url: str) -> Optional[str]:
         return None
 
 
+# @link:block FnInfraToolManagerToolsWebSearchExtractTextFromHtml_be0221 = Structure
 def _extract_text_from_html(html: str) -> str:
     """从 HTML 提取纯文本（去标签、去脚本/样式）"""
     # 移除 script / style / nav / header / footer
@@ -837,6 +877,7 @@ _INJECTION_PATTERNS = [
 ]
 
 
+# @link:block FnInfraToolManagerToolsWebSearchSanitizeWebContent_1a5265 = Structure
 def _sanitize_web_content(text: str, max_chars: int = 2000) -> str:
     """净化外部网页内容：去格式 → 过滤注入 → 截断"""
     if not text:
@@ -860,6 +901,7 @@ def _sanitize_web_content(text: str, max_chars: int = 2000) -> str:
     return text.strip()
 
 
+# @link:block FnInfraToolManagerToolsWebSearchFetchResultsContent_d186c9 = Structure
 def _fetch_results_content(results: List[Dict[str, str]], max_fetch: int = 3) -> List[Dict[str, str]]:
     """批量抓取搜索结果的页面内容（前 max_fetch 条）"""
     fetched = 0
@@ -878,24 +920,7 @@ def _fetch_results_content(results: List[Dict[str, str]], max_fetch: int = 3) ->
 
 # ── 主入口 ──
 
-# @link:block Web_Search_Emit = Emit · Throttle
-@ToolRegistry.register(
-    "web_search",
-    description=(
-        "搜索互联网并自动抓取页面正文，返回标题+链接+摘要+全文(markdown)。"
-        "使用 crawl4ai 无头浏览器抓取，能处理 JS 重定向。"
-        "自动选择搜索引擎（DuckDuckGo/搜狗/必应/百度），无需 API key。"
-        "用于查找在线信息、文档、解决方案等。"
-    ),
-    params={
-        "query": "搜索关键词",
-        "limit": "可选，返回结果数量（默认5，最大20）",
-        "fetch_content": "可选，是否抓取页面正文（默认true）。设为false则只返回标题和摘要，速度更快",
-    },
-    risk_level="LOW",
-    category="query",
-    core=True,
-)
+# @link:block FnInfraToolManagerToolsWebSearchSearchSearxng_e9bc2f = Structure
 def _search_searxng(query: str, limit: int) -> List[Dict[str, str]]:
     """searXNG 元搜索（自部署实例 JSON API）— 返回结构化结果"""
     import requests as _req
@@ -923,12 +948,31 @@ def _search_searxng(query: str, limit: int) -> List[Dict[str, str]]:
     return results
 
 
+# @link:block Web_Search_Emit = Emit · Throttle
+@ToolRegistry.register(
+    "web_search",
+    description=(
+        "搜索互联网并自动抓取页面正文，返回标题+链接+摘要+全文(markdown)。"
+        "使用 crawl4ai 无头浏览器抓取，能处理 JS 重定向。"
+        "自动选择搜索引擎（DuckDuckGo/搜狗/必应/百度），无需 API key。"
+        "用于查找在线信息、文档、解决方案等。"
+    ),
+    params={
+        "query": "搜索关键词",
+        "limit": "可选，返回结果数量（默认5，最大20）",
+        "fetch_content": "可选，是否抓取页面正文（默认true）。设为false则只返回标题和摘要，速度更快",
+    },
+    risk_level="LOW",
+    category="query",
+    core=True,
+)
 async def web_search(
     query: str,
     limit: Optional[int] = 5,
     fetch_content: Optional[bool] = True,
 ) -> Dict[str, Any]:
     """搜索互联网 — 多端点自动 fallback，可选抓取页面正文（异步包装）"""
+# @link:block FnInfraToolManagerToolsWebSearchSyncSearch_9175d6 = Structure
     def _sync_search():
         if not query or not query.strip():
             return {"error": "搜索关键词不能为空"}
@@ -945,6 +989,7 @@ async def web_search(
 
         errors = []
 
+# @link:block FnInfraToolManagerToolsWebSearchFinalize_128119 = Structure
         def _finalize(results: List[Dict[str, str]], source: str) -> Dict[str, Any]:
             if _fetch:
                 results = _fetch_results_content(results)

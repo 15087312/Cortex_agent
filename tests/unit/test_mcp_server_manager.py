@@ -457,3 +457,79 @@ class TestAutoReconnect:
         mgr._configs["srv"] = MCPServerConfig(name="srv", command="x")
         await mgr.start_all()
         assert set(mgr._tools_index) == {"a", "b"}
+
+
+class TestReplaceServerFunctional:
+    """§138 功能性修复：配置字段保真 / 新连接失败保留旧 / 在途调用排空"""
+
+    async def test_replace_keeps_full_config_and_filters_disabled_tools(self):
+        old = _fake_transport("srv", tools=[_tool("a")])
+        new = _fake_transport("srv", tools=[_tool("b"), _tool("secret")], connect_ok=True)
+        mgr = MCPServerManager([])
+        mgr._transports = {"srv": old}
+        mgr._tools_index = {"a": _tool("a")}
+        mgr._tool_to_server = {"a": "srv"}
+        mgr._configs["srv"] = _cfg(
+            "srv", command="old", transport="streamableHttp", url="http://old",
+            headers={"Authorization": "Bearer old"}, disabled_tools=["secret"],
+            timeout_seconds=7.0, reconnect=True, reconnect_interval=2.0,
+        )
+        with patch("infra.mcp.transport.MCPStreamableHttpTransport", return_value=new):
+            ok = await mgr.replace_server("srv", command="new")
+        assert ok is True
+        cfg = mgr._configs["srv"]
+        assert cfg.command == "new"                       # 显式覆盖
+        assert cfg.headers == {"Authorization": "Bearer old"}
+        assert cfg.disabled_tools == ["secret"]
+        assert cfg.transport == "streamableHttp"
+        assert cfg.url == "http://old"
+        assert cfg.timeout_seconds == 7.0
+        assert cfg.reconnect is True and cfg.reconnect_interval == 2.0
+        assert "b" in mgr._tools_index and "secret" not in mgr._tools_index
+        old.close.assert_awaited_once()
+        await mgr.shutdown()
+
+    async def test_replace_new_connect_failure_keeps_old_connection(self):
+        old = _fake_transport("srv", tools=[_tool("a")])
+        new = _fake_transport("srv", connect_ok=False)
+        mgr = MCPServerManager([])
+        mgr._transports = {"srv": old}
+        mgr._tools_index = {"a": _tool("a")}
+        mgr._tool_to_server = {"a": "srv"}
+        mgr._configs["srv"] = _cfg("srv", command="old")
+        with patch("infra.mcp.transport.MCPStdioTransport", return_value=new):
+            ok = await mgr.replace_server("srv", command="bad-cmd")
+        assert ok is False
+        assert mgr._transports["srv"] is old
+        assert "a" in mgr._tools_index
+        old.close.assert_not_awaited()
+
+    async def test_call_tool_rejected_while_swapping(self):
+        mgr = MCPServerManager([])
+        mgr._transports["srv"] = _fake_transport("srv")
+        mgr._tools_index["a"] = _tool("a")
+        mgr._tool_to_server["a"] = "srv"
+        mgr._swapping.add("srv")
+        r = await mgr.call_tool("a", {})
+        assert r["isError"] is True
+        assert "热替换" in r["content"][0]["text"]
+
+    async def test_inflight_counter_drains(self):
+        gate = asyncio.Event()
+        transport = _fake_transport("srv", tools=[_tool("a")])
+
+        async def slow_call(*args, **kwargs):
+            await gate.wait()
+            return {"isError": False, "content": []}
+
+        transport.call_tool = slow_call
+        mgr = MCPServerManager([])
+        mgr._transports["srv"] = transport
+        mgr._tools_index["a"] = _tool("a")
+        mgr._tool_to_server["a"] = "srv"
+        task = asyncio.create_task(mgr.call_tool("a", {}))
+        await asyncio.sleep(0)
+        assert mgr._inflight.get("srv") == 1
+        gate.set()
+        await task
+        assert mgr._inflight.get("srv", 0) == 0

@@ -50,12 +50,22 @@ class ScheduledTaskManager:
 
 # @link:block FnModulesThinkingScheduledTasksLoop_af9e1a = Structure
     def _loop(self) -> None:
-        while not self._stop.is_set():
-            time.sleep(SCAN_INTERVAL)
+        while not self._stop.wait(SCAN_INTERVAL):
             try:
-                asyncio.run(self._scan())
+                # 优先调度到主事件循环执行，避免跨循环操作 ConnectionManager / WebSocket / SSE Queue
+                main_loop = None
+                try:
+                    from modules.thinking import api_stream
+                    main_loop = getattr(api_stream, "_main_event_loop", None)
+                except Exception:
+                    main_loop = None
+                if main_loop is not None and not main_loop.is_closed() and main_loop.is_running():
+                    fut = asyncio.run_coroutine_threadsafe(self._scan(), main_loop)
+                    fut.result(timeout=60)
+                else:
+                    asyncio.run(self._scan())
             except Exception as e:
-                logger.debug(f"定时任务扫描失败: {e}")
+                logger.warning(f"定时任务扫描失败，本轮提醒可能未触发: {e}", exc_info=True)
 
 # @link:block FnModulesThinkingScheduledTasksScan_0f9673 = Structure
     async def _scan(self) -> None:
@@ -64,7 +74,7 @@ class ScheduledTaskManager:
         try:
             sessions = repo.get_all_sessions(limit=200)
         except Exception as e:
-            logger.debug(f"会话列表获取失败: {e}")
+            logger.warning(f"会话列表获取失败，定时任务不会执行: {e}")
             return
         now = datetime.now()
         for s in sessions:
@@ -79,7 +89,7 @@ class ScheduledTaskManager:
                     if self._due(sid, task, now):
                         await self._fire(sid, task)
             except Exception as e:
-                logger.debug(f"会话 {sid[:8]} 定时任务失败: {e}")
+                logger.warning(f"会话 {sid[:8]} 定时任务失败: {e}")
 
     # ── 调度判定（DeterminFlow 式）──
 

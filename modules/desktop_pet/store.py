@@ -40,7 +40,6 @@ PET_DB_PATH = os.environ.get("PET_DB_PATH") or str(PROJECT_ROOT / "data" / "pet.
 DEFAULT_PERSONA = (
     "你是桌面上的 AI 桌宠助手，像 Siri 一样用语音和用户交流。"
     "性格友善、可爱、贴心。回答要简短自然（通常一两句话），适合语音朗读。"
-    "用户可能会给你送礼物或和你互动，请配合演出、开心地回应。"
     "用中文回答。"
 )
 
@@ -54,9 +53,16 @@ class PetStore:
 # @link:block FnModulesDesktopPetStoreInit_b6419c = Structure
     def __init__(self, db_path: str = PET_DB_PATH):
         self._db_path = db_path
-        os.makedirs(os.path.dirname(db_path), exist_ok=True)
+        parent = os.path.dirname(db_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         self._init_schema()
         self._ensure_default()
+        try:
+            if os.path.exists(self._db_path):
+                os.chmod(self._db_path, 0o600)
+        except OSError:
+            pass
 
 # @link:block FnModulesDesktopPetStoreGetInstance_69b209 = Structure
     @classmethod
@@ -116,6 +122,7 @@ class PetStore:
                     idle_backoff_max REAL NOT NULL DEFAULT 8,
                     voice_enabled INTEGER NOT NULL DEFAULT 0,
                     realtime_voice INTEGER NOT NULL DEFAULT 0,
+                    auto_speak INTEGER NOT NULL DEFAULT 0,
                     active_persona_id INTEGER NOT NULL DEFAULT 1,
                     tools_whitelist TEXT NOT NULL DEFAULT '',
                     updated_at REAL NOT NULL
@@ -145,6 +152,7 @@ class PetStore:
                     persona_id INTEGER PRIMARY KEY,
                     pending_count INTEGER NOT NULL DEFAULT 0,
                     last_history_id INTEGER NOT NULL DEFAULT 0,
+                    last_counted_history_id INTEGER NOT NULL DEFAULT 0,
                     last_extract_time REAL
                 );
                 """
@@ -167,6 +175,7 @@ class PetStore:
             ("idle_backoff_max", "REAL NOT NULL DEFAULT 8"),
             ("voice_enabled", "INTEGER NOT NULL DEFAULT 0"),
             ("realtime_voice", "INTEGER NOT NULL DEFAULT 0"),
+            ("auto_speak", "INTEGER NOT NULL DEFAULT 0"),
             ("active_persona_id", "INTEGER NOT NULL DEFAULT 1"),
             ("tools_whitelist", "TEXT NOT NULL DEFAULT ''"),
         ]
@@ -180,6 +189,16 @@ class PetStore:
         mcols = {r["name"] for r in conn.execute("PRAGMA table_info(pet_memory)")}
         if "persona_id" not in mcols:
             conn.execute("ALTER TABLE pet_memory ADD COLUMN persona_id INTEGER NOT NULL DEFAULT 1")
+        ecols = {r["name"] for r in conn.execute("PRAGMA table_info(pet_memory_extract)")}
+        if "last_counted_history_id" not in ecols:
+            conn.execute(
+                "ALTER TABLE pet_memory_extract ADD COLUMN last_counted_history_id INTEGER NOT NULL DEFAULT 0"
+            )
+            # 旧库兼容：将旧 last_history_id 同步到去重列，避免重复计旧轮次
+            conn.execute(
+                "UPDATE pet_memory_extract SET last_counted_history_id = last_history_id "
+                "WHERE last_counted_history_id = 0 AND last_history_id > 0"
+            )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_pet_memory_persona ON pet_memory(persona_id, id)"
         )
@@ -221,21 +240,20 @@ class PetStore:
     # ── 配置（单行） ──
 
     _DEFAULT_ROW = (
-        DEFAULT_PERSONA, "", "", "", "", "", "direct", 1, 5.0, 1, 8, 512, 3, 8.0, 0, 0, 1, "", 0.0,
+        DEFAULT_PERSONA, "", "", "", "", "", "direct", 1, 5.0, 1, 8, 512, 3, 8.0, 0, 0, 0, 1, "", 0.0,
     )
 
     _CONFIG_KEYS = [
         "persona", "api_url", "api_key", "api_model", "api_format", "api_provider",
         "loop_type", "memory_enabled", "min_think_interval", "tools_enabled",
         "max_history", "max_output_tokens", "max_loop_rounds", "idle_backoff_max",
-        "voice_enabled", "realtime_voice", "active_persona_id", "tools_whitelist",
+        "voice_enabled", "realtime_voice", "auto_speak", "active_persona_id", "tools_whitelist",
     ]
 
 # @link:block FnModulesDesktopPetStoreGetConfig_597da0 = Structure
     def get_config(self) -> Dict[str, Any]:
         conn = self._connect()
         try:
-            self._migrate(conn)
             row = conn.execute("SELECT * FROM pet_config WHERE id = 1").fetchone()
         finally:
             conn.close()
@@ -249,12 +267,12 @@ class PetStore:
                 "min_think_interval": 5.0, "tools_enabled": True,
                 "max_history": 8, "max_output_tokens": 512, "max_loop_rounds": 0,
                 "idle_backoff_max": 8.0, "voice_enabled": False,
-                "realtime_voice": False, "active_persona_id": 1,
+                "realtime_voice": False, "auto_speak": False, "active_persona_id": 1,
                 "tools_whitelist": self._default_tools_whitelist(),
             }
         out = dict(row)
         # 布尔列统一为 bool（get_config 与 update_config 返回结构一致）
-        for key in ("memory_enabled", "tools_enabled", "voice_enabled", "realtime_voice"):
+        for key in ("memory_enabled", "tools_enabled", "voice_enabled", "realtime_voice", "auto_speak"):
             if key in out:
                 out[key] = bool(out[key])
         # tools_whitelist：JSON 数组 → list；空字符串 = 用默认白名单（兼容旧库）
@@ -285,9 +303,9 @@ class PetStore:
                 "INSERT OR IGNORE INTO pet_config (id, persona, api_url, api_key, api_model,"
                 " api_format, api_provider, loop_type, memory_enabled, min_think_interval,"
                 " tools_enabled, max_history, max_output_tokens, max_loop_rounds,"
-                " idle_backoff_max, voice_enabled, realtime_voice, active_persona_id,"
+                " idle_backoff_max, voice_enabled, realtime_voice, auto_speak, active_persona_id,"
                 " tools_whitelist, updated_at)"
-                " VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 self._DEFAULT_ROW,
             )
             conn.commit()
@@ -296,107 +314,74 @@ class PetStore:
 
 # @link:block FnModulesDesktopPetStoreUpdateConfig_84ba85 = Structure
     def update_config(self, patch: Dict[str, Any]) -> Dict[str, Any]:
-        """更新配置（仅更新传入字段），返回合并后的完整配置"""
-        cur = self.get_config()
+        """更新配置（仅更新传入字段，单事务原子写入避免并发丢更新），返回合并后的完整配置"""
         allowed = set(self._CONFIG_KEYS)
+        updates: Dict[str, Any] = {}
         for k, v in patch.items():
             if k not in allowed:
                 continue
-            if k == "memory_enabled":
-                cur[k] = 1 if v else 0
-            elif k == "tools_enabled":
-                cur[k] = 1 if v else 0
-            elif k == "voice_enabled":
-                cur[k] = 1 if v else 0
-            elif k == "realtime_voice":
-                cur[k] = 1 if v else 0
-            elif k in ("min_think_interval",):
+            if k in ("memory_enabled", "tools_enabled", "voice_enabled", "realtime_voice", "auto_speak"):
+                updates[k] = 1 if v else 0
+            elif k == "min_think_interval":
                 try:
-                    cur[k] = max(0.0, float(v or 0))
+                    updates[k] = max(0.0, float(v or 0))
                 except (TypeError, ValueError):
-                    cur[k] = 5.0
+                    updates[k] = 5.0
             elif k == "idle_backoff_max":
-                # 空拍退避倍率上限：≥1，1 = 关闭退避
                 try:
-                    cur[k] = max(1.0, float(v or 1))
+                    updates[k] = max(1.0, float(v or 1))
                 except (TypeError, ValueError):
-                    cur[k] = 8.0
+                    updates[k] = 8.0
             elif k in ("max_history", "max_output_tokens"):
                 try:
-                    cur[k] = max(1, int(v or 1))
+                    updates[k] = max(1, int(v or 1))
                 except (TypeError, ValueError):
-                    cur[k] = self._DEFAULT_ROW[self._CONFIG_KEYS.index(k)]
+                    updates[k] = self._DEFAULT_ROW[self._CONFIG_KEYS.index(k)]
             elif k == "max_loop_rounds":
-                # 0 = 持续思考循环（每次思考后再次思考，直到停止/上下文满）；>0 = 轮数上限
                 try:
-                    cur[k] = max(0, int(v or 0))
+                    updates[k] = max(0, int(v or 0))
                 except (TypeError, ValueError):
-                    cur[k] = 0
+                    updates[k] = 0
             elif k == "active_persona_id":
                 try:
-                    cur[k] = max(1, int(v or 1))
+                    updates[k] = max(1, int(v or 1))
                 except (TypeError, ValueError):
-                    cur[k] = 1
+                    updates[k] = 1
             elif k == "tools_whitelist":
-                # 前端传来工具名数组（或 JSON 字符串）→ 归一为 list，落库时由 _wl_to_json 序列化
                 if isinstance(v, list):
-                    cur[k] = [str(x) for x in v if str(x).strip()]
+                    wl_list = [str(x) for x in v if str(x).strip()]
                 elif isinstance(v, str):
                     try:
                         parsed = json.loads(v)
-                        cur[k] = [str(x) for x in parsed] if isinstance(parsed, list) else []
+                        wl_list = [str(x) for x in parsed] if isinstance(parsed, list) else []
                     except Exception:
-                        cur[k] = []
+                        wl_list = []
                 else:
-                    cur[k] = []
+                    wl_list = []
+                updates[k] = _wl_to_json(wl_list)
             else:
-                cur[k] = str(v or "")
-        self._ensure_default()
+                updates[k] = str(v or "")
+
         conn = self._connect()
         try:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
-                "UPDATE pet_config SET persona=?, api_url=?, api_key=?, api_model=?,"
-                " api_format=?, api_provider=?, loop_type=?, memory_enabled=?,"
-                " min_think_interval=?, tools_enabled=?, max_history=?,"
-                " max_output_tokens=?, max_loop_rounds=?, idle_backoff_max=?, voice_enabled=?,"
-                " realtime_voice=?, active_persona_id=?, tools_whitelist=?, updated_at=? WHERE id=1",
-                (
-                    cur["persona"], cur["api_url"], cur["api_key"], cur["api_model"],
-                    cur["api_format"], cur["api_provider"], cur["loop_type"],
-                    cur["memory_enabled"], cur["min_think_interval"],
-                    cur["tools_enabled"], cur["max_history"],
-                    cur["max_output_tokens"], cur["max_loop_rounds"],
-                    cur["idle_backoff_max"], cur["voice_enabled"], cur["realtime_voice"],
-                    cur.get("active_persona_id", 1),
-                    _wl_to_json(cur.get("tools_whitelist", [])),
-                    time.time(),
-                ),
+                "INSERT OR IGNORE INTO pet_config (id, persona, api_url, api_key, api_model,"
+                " api_format, api_provider, loop_type, memory_enabled, min_think_interval,"
+                " tools_enabled, max_history, max_output_tokens, max_loop_rounds,"
+                " idle_backoff_max, voice_enabled, realtime_voice, auto_speak, active_persona_id,"
+                " tools_whitelist, updated_at)"
+                " VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                self._DEFAULT_ROW,
             )
+            if updates:
+                set_clause = ", ".join(f"{col}=?" for col in updates.keys()) + ", updated_at=?"
+                vals = list(updates.values()) + [time.time()]
+                conn.execute(f"UPDATE pet_config SET {set_clause} WHERE id=1", vals)
             conn.commit()
         finally:
             conn.close()
-        out = dict(cur)
-        out["memory_enabled"] = bool(out["memory_enabled"])
-        out["tools_enabled"] = bool(out["tools_enabled"])
-        out["voice_enabled"] = bool(out.get("voice_enabled", 0))
-        out["realtime_voice"] = bool(out.get("realtime_voice", 0))
-        out["min_think_interval"] = float(out["min_think_interval"])
-        out["idle_backoff_max"] = float(out.get("idle_backoff_max", 8.0))
-        out["max_history"] = int(out["max_history"])
-        out["max_output_tokens"] = int(out["max_output_tokens"])
-        out["max_loop_rounds"] = int(out["max_loop_rounds"])
-        # tools_whitelist 返回给调用方时统一为 list（cur 里可能是 list 或 JSON 字符串）
-        wl = out.get("tools_whitelist")
-        if isinstance(wl, list):
-            out["tools_whitelist"] = wl if wl else self._default_tools_whitelist()
-        else:
-            try:
-                out["tools_whitelist"] = (
-                    json.loads(wl) if wl else self._default_tools_whitelist()
-                )
-            except Exception:
-                out["tools_whitelist"] = self._default_tools_whitelist()
-        return out
+        return self.get_config()
 
     # ── 对话历史 ──
 
@@ -513,22 +498,26 @@ class PetStore:
 
 # @link:block FnModulesDesktopPetStoreDeletePersona_af5f48 = Structure
     def delete_persona(self, pid: int) -> bool:
-        """删除人设及其专属会话；禁止删除最后一个人设。"""
-        personas = self.list_personas()
-        if len(personas) <= 1:
-            return False
+        """删除人设及其专属会话；单事务内防并发删空最后一个人设并清理提炼状态。"""
         conn = self._connect()
         try:
+            conn.execute("BEGIN IMMEDIATE")
+            cnt_row = conn.execute("SELECT COUNT(*) AS c FROM pet_personas").fetchone()
+            if not cnt_row or int(cnt_row["c"] or 0) <= 1:
+                conn.rollback()
+                return False
             row = conn.execute(
                 "SELECT id FROM pet_personas WHERE id = ?", (int(pid),)
             ).fetchone()
             if not row:
+                conn.rollback()
                 return False
             active = conn.execute(
                 "SELECT active_persona_id FROM pet_config WHERE id = 1"
             ).fetchone()
             conn.execute("DELETE FROM pet_history WHERE persona_id = ?", (int(pid),))
             conn.execute("DELETE FROM pet_memory WHERE persona_id = ?", (int(pid),))
+            conn.execute("DELETE FROM pet_memory_extract WHERE persona_id = ?", (int(pid),))
             conn.execute("DELETE FROM pet_personas WHERE id = ?", (int(pid),))
             if active and int(active["active_persona_id"] or 0) == int(pid):
                 nxt = conn.execute("SELECT id, prompt FROM pet_personas ORDER BY id LIMIT 1").fetchone()
@@ -548,19 +537,25 @@ class PetStore:
 
 # @link:block FnModulesDesktopPetStoreGetMemoryExtractState_44c4c2 = Structure
     def get_memory_extract_state(self, persona_id: int) -> Dict[str, Any]:
-        """读取人设的记忆提炼计数状态（不存在返回默认）。"""
+        """读取人设的记忆提炼计数状态（last_history_id 仅表示已提炼水位线）。"""
         conn = self._connect()
         try:
             row = conn.execute(
-                "SELECT pending_count, last_history_id, last_extract_time "
+                "SELECT pending_count, last_history_id, last_counted_history_id, last_extract_time "
                 "FROM pet_memory_extract WHERE persona_id = ?",
                 (int(persona_id),),
             ).fetchone()
             if not row:
-                return {"pending_count": 0, "last_history_id": 0, "last_extract_time": None}
+                return {
+                    "pending_count": 0,
+                    "last_history_id": 0,
+                    "last_counted_history_id": 0,
+                    "last_extract_time": None,
+                }
             return {
                 "pending_count": int(row["pending_count"] or 0),
                 "last_history_id": int(row["last_history_id"] or 0),
+                "last_counted_history_id": int(row["last_counted_history_id"] or 0),
                 "last_extract_time": row["last_extract_time"],
             }
         finally:
@@ -568,28 +563,26 @@ class PetStore:
 
 # @link:block FnModulesDesktopPetStoreBumpMemoryExtractCount_76ac3b = Structure
     def bump_memory_extract_count(self, persona_id: int, history_id: int) -> int:
-        """累加人设的待提炼对话轮次；同一个 history_id 不重复计数。
-
-        Returns:
-            累加后的 pending_count
-        """
+        """累加人设的待提炼对话轮次；使用独立去重列 last_counted_history_id，不污染已提炼水位线 last_history_id。"""
         conn = self._connect()
         try:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT pending_count, last_history_id FROM pet_memory_extract WHERE persona_id = ?",
+                "SELECT pending_count, last_counted_history_id FROM pet_memory_extract WHERE persona_id = ?",
                 (int(persona_id),),
             ).fetchone()
             cur_count = int(row["pending_count"] or 0) if row else 0
-            last_id = int(row["last_history_id"] or 0) if row else 0
-            if history_id <= last_id:
-                # 已计过（防 on_message 多次调用/重复落库）
+            last_counted = int(row["last_counted_history_id"] or 0) if row else 0
+            if history_id <= last_counted:
+                conn.rollback()
                 return cur_count
             cur_count += 1
             conn.execute(
-                "INSERT INTO pet_memory_extract (persona_id, pending_count, last_history_id) "
-                "VALUES (?, ?, ?) ON CONFLICT(persona_id) DO UPDATE SET "
-                "pending_count=excluded.pending_count, last_history_id=excluded.last_history_id",
-                (int(persona_id), cur_count, history_id),
+                "INSERT INTO pet_memory_extract (persona_id, pending_count, last_history_id, last_counted_history_id) "
+                "VALUES (?, ?, 0, ?) ON CONFLICT(persona_id) DO UPDATE SET "
+                "pending_count=excluded.pending_count, "
+                "last_counted_history_id=excluded.last_counted_history_id",
+                (int(persona_id), cur_count, int(history_id)),
             )
             conn.commit()
             return cur_count
@@ -598,13 +591,32 @@ class PetStore:
 
 # @link:block FnModulesDesktopPetStoreResetMemoryExtractCount_b3b5fe = Structure
     def reset_memory_extract_count(self, persona_id: int, last_history_id: int = 0) -> None:
-        """提炼完成后清零计数并推进水位线。"""
+        """提炼完成后推进已提炼水位线，并按水位线后实际剩余 user 轮次重算 pending_count（防并发丢计数）。"""
         conn = self._connect()
         try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT last_history_id, last_counted_history_id FROM pet_memory_extract WHERE persona_id = ?",
+                (int(persona_id),),
+            ).fetchone()
+            prev_extracted = int(row["last_history_id"] or 0) if row else 0
+            prev_counted = int(row["last_counted_history_id"] or 0) if row else 0
+            new_extracted = max(prev_extracted, int(last_history_id))
+            new_counted = max(prev_counted, new_extracted)
+            rem_row = conn.execute(
+                "SELECT COUNT(*) AS c FROM pet_history WHERE persona_id = ? AND role = 'user' AND id > ?",
+                (int(persona_id), new_extracted),
+            ).fetchone()
+            remaining = int(rem_row["c"] or 0) if rem_row else 0
             conn.execute(
-                "UPDATE pet_memory_extract SET pending_count=0, last_history_id=?, "
-                "last_extract_time=? WHERE persona_id=?",
-                (int(last_history_id), time.time(), int(persona_id)),
+                "INSERT INTO pet_memory_extract "
+                "(persona_id, pending_count, last_history_id, last_counted_history_id, last_extract_time) "
+                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(persona_id) DO UPDATE SET "
+                "pending_count=excluded.pending_count, "
+                "last_history_id=excluded.last_history_id, "
+                "last_counted_history_id=excluded.last_counted_history_id, "
+                "last_extract_time=excluded.last_extract_time",
+                (int(persona_id), remaining, new_extracted, new_counted, time.time()),
             )
             conn.commit()
         finally:
@@ -672,11 +684,12 @@ class PetStore:
 
 # @link:block FnModulesDesktopPetStoreClearHistory_69ab1a = Structure
     def clear_history(self, persona_id: Optional[int] = None) -> None:
-        """清空指定人设（默认当前人设）的对话历史。"""
+        """清空指定人设（默认当前人设）的对话历史及对应记忆提炼计数。"""
         pid = int(persona_id) if persona_id else self.get_active_persona_id()
         conn = self._connect()
         try:
             conn.execute("DELETE FROM pet_history WHERE persona_id = ?", (pid,))
+            conn.execute("DELETE FROM pet_memory_extract WHERE persona_id = ?", (pid,))
             conn.commit()
         finally:
             conn.close()
@@ -723,15 +736,15 @@ class PetStore:
             conn.close()
 
 # @link:block FnModulesDesktopPetStoreSearchMemory_11d683 = Structure
-    def search_memory(self, limit: int = 3, persona_id: Optional[int] = None) -> List[Dict[str, Any]]:
+    def search_memory(self, limit: int = 200, persona_id: Optional[int] = None) -> List[Dict[str, Any]]:
         """某个人设的最近记忆候选池（向量排序由 memory.py 完成）。"""
         pid = int(persona_id) if persona_id else self.get_active_persona_id()
         conn = self._connect()
         try:
             rows = conn.execute(
                 "SELECT id, kind, text, created_at FROM pet_memory"
-                " WHERE persona_id = ? ORDER BY created_at DESC LIMIT 200",
-                (pid,),
+                " WHERE persona_id = ? ORDER BY created_at DESC LIMIT ?",
+                (pid, max(1, int(limit))),
             ).fetchall()
         finally:
             conn.close()

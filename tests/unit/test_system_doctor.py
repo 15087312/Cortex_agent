@@ -41,7 +41,10 @@ class TestDoctor:
         names = {c["name"] for c in res["data"]["checks"]}
         assert {"ffmpeg", "llm_keys", "vision_keys", "embedding_models",
                 "whisper", "pyaudio", "pynput", "pyautogui", "pyserial",
-                "flac", "whisper_weights"} <= names
+                "flac", "whisper_weights", "resemblyzer"} <= names
+        assert "vision_local_deps" not in names
+        resem = _by_name(res, "resemblyzer")
+        assert resem["installable"] is True and resem["heavy_memory"] is False
 
     def test_ffmpeg_missing_is_required_with_fix(self, healthy_env, monkeypatch):
         import infra.data_process.core.video_analyzer as va
@@ -80,6 +83,7 @@ class TestDoctor:
         from config.settings import settings as _real
         monkeypatch.setattr(va, "find_ffmpeg_tool", lambda n: f"/x/{n}")
         monkeypatch.setattr(_real, "VISION_API_KEY", "", raising=True)
+        monkeypatch.setattr(_real, "OPENAI_API_KEY", "", raising=True)
         res = _run()
         v = _by_name(res, "vision_keys")
         assert v["ok"] is False
@@ -121,8 +125,17 @@ class TestDoctor:
         assert w["ok"] is False and w["severity"] == "optional"
         assert res["data"]["healthy"] is True   # 可选项不拉低总体
 
+    def test_vision_key_missing_is_optional_cloud_only(self, healthy_env, monkeypatch):
+        """云端视觉密钥未配时按需视觉不可用，但不阻断主系统健康状态。"""
+        monkeypatch.setattr(healthy_env, "VISION_API_KEY", "", raising=True)
+        monkeypatch.setattr(healthy_env, "OPENAI_API_KEY", "", raising=True)
+        res = _run()
+        v = _by_name(res, "vision_keys")
+        assert v["ok"] is False and v["severity"] == "optional"
+        assert res["data"]["healthy"] is True
+
     def test_check_never_raises(self, monkeypatch):
-        """单项检查炸了也要兜住，结果仍 11 项齐全。"""
+        """单项检查炸了也要兜住，结果仍 12 项齐全。"""
         import infra.data_process.core.video_analyzer as va
 
         def _explode(n):
@@ -130,5 +143,5 @@ class TestDoctor:
 
         monkeypatch.setattr(va, "find_ffmpeg_tool", _explode)
         res = _run()
-        assert len(res["data"]["checks"]) == 11
+        assert len(res["data"]["checks"]) == 12
         assert res["success"] is True

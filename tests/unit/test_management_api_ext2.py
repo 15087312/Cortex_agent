@@ -837,3 +837,19 @@ def test_router_via_testclient(monkeypatch, tmp_path):
     assert client.get("/management/api-requests/stats").json()["success"] is True
     assert client.get("/management/health").json()["success"] is True
     store.stop()
+
+
+def test_get_causal_node_detail_scans_beyond_200_events(tmp_causal, monkeypatch):
+    """关联事件查询读 500 条而非旧内联版的 200 条：老事件也能被关联上"""
+    from modules.memory.event_store import EventStore, MemoryEvent
+
+    g, n1, n2 = tmp_causal
+    store = EventStore.get_instance()
+    monkeypatch.setattr(store, "_start_embedding_worker", lambda: None, raising=False)
+    for i in range(230):
+        store.save_event(MemoryEvent(fact=f"填充{i}", causal_node_ids=[]))
+    store.save_event(MemoryEvent(fact="老关联事件", causal_node_ids=[n1.id]))
+
+    out = _run(api_mod.get_causal_node_detail(node_id=n1.id))
+    facts = [e["fact"] for e in out["data"]["linked_events"]]
+    assert "老关联事件" in facts

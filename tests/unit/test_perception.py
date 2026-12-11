@@ -647,10 +647,6 @@ class TestWorldStateManagerSingleton:
         finally:
             ws_mod._world_state_manager = old
 
-    def test_get_world_state_convenience(self):
-        import modules.perception.state.world_state as ws_mod
-        assert isinstance(ws_mod.get_world_state(), WorldState)
-
     def test_singleton_inner_double_check_race(self, monkeypatch):
         """锁内已有实例 → 复用（147->149）"""
         import modules.perception.state.world_state as ws_mod

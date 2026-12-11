@@ -51,10 +51,11 @@ class SpeechRecognizer:
 
 # @link:block FnInfraDataProcessCoreSpeechRecognizerLoadWhisper_084558 = Structure
     async def _load_whisper(self):
-        """加载本地Whisper模型"""
+        """加载本地Whisper模型（放线程池执行，避免阻塞事件循环）"""
+        import asyncio
         try:
             import whisper
-            self.model = whisper.load_model(self.model_name)
+            self.model = await asyncio.to_thread(whisper.load_model, self.model_name)
             logger.info(f"Whisper模型加载成功: {self.model_name}")
         except ImportError:
             raise ImportError(
@@ -102,12 +103,14 @@ class SpeechRecognizer:
             f.write(audio_data)
             temp_path = f.name
         
+        import asyncio
         try:
-            result = self.model.transcribe(
+            result = await asyncio.to_thread(
+                self.model.transcribe,
                 temp_path,
                 language=None if language == "auto" else language,
                 task=task,
-                fp16=False
+                fp16=False,
             )
             
             return {

@@ -31,27 +31,6 @@ def now(monkeypatch):
     return fake
 
 
-# ── 进程级标志 ────────────────────────────────────────────────────────────
-
-def test_boot_has_spoken_default(repo, monkeypatch):
-    monkeypatch.setattr(sr, "_boot_has_spoken", False)
-    assert sr.get_boot_has_spoken() is False
-
-
-def test_boot_has_spoken_set_by_user_message(repo, monkeypatch):
-    monkeypatch.setattr(sr, "_boot_has_spoken", False)
-    repo.create_session("s1")
-    repo.save_message("s1", "user", "你好")
-    assert sr.get_boot_has_spoken() is True
-
-
-def test_boot_has_spoken_not_set_by_assistant(repo, monkeypatch):
-    monkeypatch.setattr(sr, "_boot_has_spoken", False)
-    repo.create_session("s1")
-    repo.save_message("s1", "assistant", "hi")
-    assert sr.get_boot_has_spoken() is False
-
-
 # ── 会话生命周期 ──────────────────────────────────────────────────────────
 
 def test_create_session_idempotent_updates_existing(repo, now):

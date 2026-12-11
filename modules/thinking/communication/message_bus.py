@@ -26,7 +26,6 @@ logger = setup_logger("message_bus")
 # 配置
 MAX_QUEUE_SIZE = 1000
 DEFAULT_TTL = 300  # 5 分钟
-CLEANUP_INTERVAL = 60  # 每 60 秒清理过期消息
 
 
 class MessageType(str, Enum):
@@ -192,7 +191,9 @@ class ModelMessageBus:
         try:
             emitter(event)
         except Exception as e:
-            logger.debug(f"[消息总线] 事件发射器回调失败: {e}")
+            # 该 emitter 承载审批/提问/工具卡片；失败意味着用户看不到卡片，
+            # 请求只能等审批超时（§133.2 结论层）。
+            logger.warning(f"[消息总线] 事件发射器回调失败 session={session_id or 'global'}: {e}", exc_info=True)
 
     # ------------------------------------------------------------------
     # 发送
@@ -219,22 +220,31 @@ class ModelMessageBus:
 
     # @link:block BusBroadcast = Write · Emit
     async def broadcast(self, message: Message) -> str:
-        """广播消息到所有已知接收者"""
+        """广播消息到所有已知接收者（按 session_id 隔离且跳过编排控制通道，防跨会话泄漏与队列淹没）"""
         message.msg_type = MessageType.BROADCAST
+        msg_sid = (message.metadata or {}).get("session_id") or ""
         async with self.lock:
-            # 发送给所有有队列的接收者
-            known_recipients = list(self._queues.keys())
-            for recipient in known_recipients:
-                if recipient != message.sender:  # 不发给自己
-                    msg_copy = Message(
-                        msg_type=MessageType.BROADCAST,
-                        sender=message.sender,
-                        recipient=recipient,
-                        content=message.content,
-                        correlation_id=message.correlation_id,
-                        metadata=message.metadata,
-                    )
-                    self._queues[recipient].append(msg_copy)
+            # 发送给同会话（或全局）活跃接收者，跳过 orchestrator 控制通道避免淹没 thinking_complete
+            known_recipients = []
+            for recipient in list(self._queues.keys()):
+                if recipient == message.sender:
+                    continue
+                if recipient.startswith("orchestrator@") or recipient == "orchestrator":
+                    continue
+                if msg_sid and "@" in recipient:
+                    _, rec_sid = recipient.rsplit("@", 1)
+                    if rec_sid and rec_sid != msg_sid:
+                        continue
+                known_recipients.append(recipient)
+                msg_copy = Message(
+                    msg_type=MessageType.BROADCAST,
+                    sender=message.sender,
+                    recipient=recipient,
+                    content=message.content,
+                    correlation_id=message.correlation_id,
+                    metadata=message.metadata,
+                )
+                self._queues[recipient].append(msg_copy)
 
             self._broadcast_history.append(message)
             self._stats["broadcasts"] += 1
@@ -271,9 +281,10 @@ class ModelMessageBus:
             return response
         except asyncio.TimeoutError:
             logger.warning(f"[消息总线] 请求超时: {correlation_id} ({timeout}s)")
+            return None
+        finally:
             async with self.lock:
                 self._pending_responses.pop(correlation_id, None)
-            return None
 
 # @link:block FnModulesThinkingCommunicationMessageBusSendResponse_146375 = Structure
     async def send_response(self, request_msg: Message, content: Any) -> str:
@@ -366,20 +377,30 @@ class ModelMessageBus:
 
 # @link:block FnModulesThinkingCommunicationMessageBusUnsubscribe_1af6c2 = Structure
     async def unsubscribe(self, recipient_id: str, callback: Callable = None) -> None:
-        """取消订阅"""
+        """取消订阅（同时清理空订阅键与空闲队列，避免历史会话地址无限堆积）"""
         async with self.lock:
             if callback is None:
                 self._subscriptions.pop(recipient_id, None)
             elif recipient_id in self._subscriptions:
-                self._subscriptions[recipient_id] = [
-                    cb for cb in self._subscriptions[recipient_id] if cb is not callback
+                # bound method 每次访问都是新对象，`is` 永远不相等 → 订阅退不掉。
+                # 用 `==` 比较（普通函数仍是身份比较），保证 stop_listening 真注销。
+                remaining = [
+                    cb for cb in self._subscriptions[recipient_id] if cb != callback
                 ]
+                if remaining:
+                    self._subscriptions[recipient_id] = remaining
+                else:
+                    self._subscriptions.pop(recipient_id, None)
+            if recipient_id not in self._subscriptions:
+                q = self._queues.get(recipient_id)
+                if q is not None and len(q) == 0:
+                    self._queues.pop(recipient_id, None)
 
 # @link:block FnModulesThinkingCommunicationMessageBusNotifySubscribers_634a6f = Structure
     async def notify_subscribers(self, recipient_id: str) -> None:
         """通知订阅者有新消息"""
         async with self.lock:
-            callbacks = self._subscriptions.get(recipient_id, [])
+            callbacks = list(self._subscriptions.get(recipient_id, ()))
         for cb in callbacks:
             try:
                 if asyncio.iscoroutinefunction(cb):
@@ -395,14 +416,19 @@ class ModelMessageBus:
 
 # @link:block FnModulesThinkingCommunicationMessageBusCleanup_7e2c51 = Structure
     async def cleanup(self) -> int:
-        """清理过期消息和悬挂的 Future"""
+        """清理过期消息、空历史队列和悬挂的 Future"""
         removed = 0
         async with self.lock:
-            for queue in self._queues.values():
+            stale_queues = []
+            for rid, queue in self._queues.items():
                 while queue and queue[0].expired:
                     queue.popleft()
                     removed += 1
                     self._stats["expired"] += 1
+                if len(queue) == 0 and rid not in self._subscriptions:
+                    stale_queues.append(rid)
+            for rid in stale_queues:
+                self._queues.pop(rid, None)
 
             # 清理已完成或已取消的 Future
             stale_futures = [

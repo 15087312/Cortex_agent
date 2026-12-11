@@ -247,7 +247,10 @@ def test_execute_multi_model_success_no_runner(monkeypatch):
     bus.subscribe = AsyncMock()
     bus.unsubscribe = AsyncMock()
     async def fake_receive(channel):
-        return type("M", (), {"content": {"action": "thinking_complete", "tier": "large", "session_id": "s1"}})()
+        # 与真 ModelMessageBus.receive 一致：返回 List[Message]，不是单条
+        return [type("M", (), {"content": {
+            "action": "thinking_complete", "tier": "large", "session_id": "s1",
+        }})()]
     bus.receive = fake_receive
     bus.peek = AsyncMock(return_value=[])
     monkeypatch.setattr(mb_mod, "get_message_bus", lambda: bus)

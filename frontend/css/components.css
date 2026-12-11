@@ -335,13 +335,13 @@ textarea.input { resize: vertical; min-height: 60px; font-family: var(--font-mon
 .switch .slider::before { content: ''; position: absolute; height: 18px; width: 18px; left: 3px; top: 3px; background: #ffffff; border-radius: 50%; transition: transform var(--duration) var(--ease-in-out); box-shadow: 0 1px 2px rgba(0,0,0,.16); }
 .switch input:checked + .slider { background: var(--link); }
 .switch input:checked + .slider::before { transform: translateX(18px); }
-.setting-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--border-light); }
+.setting-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 10px 0; border-bottom: 1px solid var(--border-light); }
 .setting-row:last-child { border-bottom: none; }
-.setting-row .lbl { flex: 1; min-width: 0; }
+.setting-row .lbl { flex: 1 1 180px; min-width: 140px; }
 .setting-row .lbl .t { font-size: 13px; color: var(--text-primary); }
-.setting-row .lbl .d { font-size: 11px; color: var(--text-muted); margin-top: 2px; }
-.setting-ctl { flex-shrink: 0; display: flex; align-items: center; gap: 8px; }
-.seg { display: flex; background: var(--bg-tertiary); border: 1px solid var(--border-light); border-radius: 10px; padding: 2px; gap: 2px; }
+.setting-row .lbl .d { font-size: 11px; color: var(--text-muted); margin-top: 2px; line-height: 1.45; }
+.setting-ctl { flex: 0 1 auto; max-width: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.seg { display: flex; flex-wrap: wrap; max-width: 100%; background: var(--bg-tertiary); border: 1px solid var(--border-light); border-radius: 10px; padding: 2px; gap: 2px; }
 .seg button { border: none; background: transparent; color: var(--text-secondary); padding: 5px 12px; border-radius: 8px; font-size: 12px; font-weight: 500; cursor: pointer; transition: background var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out); white-space: nowrap; }
 .seg button.on { background: var(--bg-secondary); color: var(--text-primary); box-shadow: var(--shadow-xs); }
 .seg button:hover:not(.on) { color: var(--text-primary); }
@@ -627,11 +627,11 @@ textarea.input { resize: vertical; min-height: 60px; font-family: var(--font-mon
 .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
 
 /* ── Todo 面板（Chat） ── */
-.todo-panel { width: 240px; flex-shrink: 0; border-left: 1px solid var(--border); display: flex; flex-direction: column; background: var(--bg-secondary); }
-.todo-header { padding: 10px 12px; font-size: 13px; font-weight: 600; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); }
-.todo-progress { height: 3px; background: var(--border); }
+.todo-panel { width: 240px; height: 100%; min-height: 0; flex-shrink: 0; border-left: 1px solid var(--border); display: flex; flex-direction: column; background: var(--bg-secondary); overflow: hidden; }
+.todo-header { padding: 10px 12px; font-size: 13px; font-weight: 600; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); flex-shrink: 0; }
+.todo-progress { height: 3px; background: var(--border); flex-shrink: 0; }
 .todo-progress-bar { height: 100%; background: var(--success); transition: width 0.3s; }
-.todo-list { flex: 1; overflow-y: auto; padding: 4px 12px; }
+.todo-list { flex: 1 1 0; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 4px 12px; }
 .todo-item { display: flex; gap: 8px; align-items: flex-start; padding: 7px 0; border-bottom: 1px solid var(--border); cursor: pointer; }
 .todo-item:last-child { border-bottom: none; }
 .todo-icon { font-size: 14px; line-height: 1.2; flex-shrink: 0; }
@@ -639,6 +639,50 @@ textarea.input { resize: vertical; min-height: 60px; font-family: var(--font-mon
 .todo-text.done { text-decoration: line-through; color: var(--text-muted); }
 .todo-empty { text-align: center; padding: 24px; color: var(--text-muted); font-size: 12px; }
 .todo-empty-hint { font-size: 11px; }
+
+/* ── 上下文预览面板（Chat） ── */
+.chat-ctx-chip { display: inline-flex; align-items: center; gap: 3px; height: 24px; padding: 0 8px; border-radius: 999px; border: 1px solid var(--border); background: var(--bg-tertiary); color: var(--text-secondary); font-size: 11px; font-family: var(--font-mono); cursor: pointer; transition: all var(--duration-fast) var(--ease-in-out); }
+.chat-ctx-chip:hover { color: var(--text-primary); border-color: var(--link); }
+.chat-ctx-chip.warn { color: var(--warning); border-color: var(--warning); }
+.chat-ctx-chip.danger { color: var(--danger); border-color: var(--danger); }
+.chat-btn-icon.active { background: var(--bg-tertiary); color: var(--text-primary); }
+.context-panel { width: clamp(240px, 30vw, 320px); height: 100%; min-height: 0; flex-shrink: 0; border-left: 1px solid var(--border); display: flex; flex-direction: column; background: var(--bg-secondary); overflow: hidden; }
+.ctx-head { padding: 10px 12px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--border); flex-shrink: 0; }
+.ctx-title { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; }
+.ctx-head-actions { display: flex; gap: 2px; }
+/* 块级滚动容器（避免 flex-column + overflow-y:auto 在 WebEngine/Safari 中压扁子块或吃掉底部边距） */
+.ctx-body { flex: 1 1 0; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; padding: 10px 12px 16px; display: block; font-size: 12px; }
+.ctx-body > * + * { margin-top: 12px; }
+.ctx-cap-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; color: var(--text-secondary); }
+.ctx-cap-row b { font-family: var(--font-mono); color: var(--text-primary); }
+.ctx-cap-row b.warn { color: var(--warning); }
+.ctx-cap-row b.danger { color: var(--danger); }
+.ctx-track { height: 7px; border-radius: 999px; background: var(--bg-tertiary); overflow: hidden; }
+.ctx-fill { height: 100%; border-radius: 999px; background: var(--link); transition: width 0.3s ease; }
+.ctx-fill.warn { background: var(--warning); }
+.ctx-fill.danger { background: var(--danger); }
+.ctx-meta { color: var(--text-muted); font-size: 11px; margin-top: 5px; font-family: var(--font-mono); }
+.ctx-muted { color: var(--text-muted); font-size: 11px; }
+.ctx-stats { display: flex; flex-direction: column; gap: 3px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-tertiary); }
+.ctx-note { display: flex; gap: 6px; align-items: flex-start; padding: 7px 8px; border-radius: var(--radius); background: rgba(255, 255, 255, 0.03); color: var(--text-muted); font-size: 11px; line-height: 1.5; }
+.ctx-note svg { flex-shrink: 0; margin-top: 2px; }
+.ctx-error { color: var(--danger); font-size: 11px; }
+.ctx-messages { display: block; border: 1px solid var(--border); border-radius: var(--radius); overflow: visible; }
+.ctx-msg { border-bottom: 1px solid var(--border); }
+.ctx-msg:last-child { border-bottom: none; }
+.ctx-msg:first-child .ctx-msg-head { border-top-left-radius: var(--radius); border-top-right-radius: var(--radius); }
+.ctx-msg:last-child .ctx-msg-head { border-bottom-left-radius: var(--radius); border-bottom-right-radius: var(--radius); }
+.ctx-msg:last-child .ctx-msg-body { border-bottom-left-radius: var(--radius); border-bottom-right-radius: var(--radius); }
+.ctx-msg-head { display: flex; align-items: center; gap: 6px; padding: 6px 8px; cursor: pointer; user-select: none; }
+.ctx-msg-head:hover { background: var(--bg-tertiary); }
+.ctx-role { font-weight: 600; font-size: 11px; min-width: 46px; }
+.ctx-role.role-system { color: var(--text-muted); }
+.ctx-role.role-user { color: var(--link); }
+.ctx-role.role-assistant { color: var(--success); }
+.ctx-source-tag { color: var(--text-muted); font-size: 10px; flex: 1; }
+.ctx-msg-tokens { font-family: var(--font-mono); font-size: 10px; color: var(--text-muted); }
+.ctx-msg-body { margin: 0; padding: 8px; max-height: 280px; overflow: auto; white-space: pre-wrap; word-break: break-word; font-family: var(--font-mono); font-size: 10px; line-height: 1.5; color: var(--text-secondary); background: var(--bg-tertiary); border-top: 1px solid var(--border); }
+.ctx-msg.src-next_input .ctx-msg-body { color: var(--text-muted); font-style: italic; }
 
 /* ── Chat 主区域布局 ── */
 .chat-layout { display: flex; flex-direction: row; width: 100%; min-width: 0; height: 100%; overflow: hidden; }

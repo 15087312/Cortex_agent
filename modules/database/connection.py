@@ -49,40 +49,44 @@ class DatabaseManager:
         self._engine = None
         self._session_factory: Any = None
         self._tables_created = False
+        self._lock = _threading.RLock()
 
     # @link:block DbInit = Guard · Write
     def initialize(self):
         """初始化数据库"""
         if self._engine is not None:
             return
-        
-        url = config.get_url()
-        
-        self._engine = create_engine(
-            url,
-            connect_args={"check_same_thread": False, "timeout": 30},
-            poolclass=NullPool,
-            echo=False
-        )
-        
-        # 启用 WAL 模式：支持并发读写，不锁库
+        with self._lock:
+            if self._engine is not None:
+                return
+
+            url = config.get_url()
+
+            self._engine = create_engine(
+                url,
+                connect_args={"check_same_thread": False, "timeout": 30},
+                poolclass=NullPool,
+                echo=False
+            )
+
+            # 启用 WAL 模式：支持并发读写，不锁库
 # @link:block FnModulesDatabaseConnectionSetSqlitePragma_71e73b = Structure
-        @event.listens_for(self._engine, "connect")
-        def set_sqlite_pragma(dbapi_conn, connection_record):
-            cursor = dbapi_conn.cursor()
-            cursor.execute("PRAGMA journal_mode=WAL")
-            cursor.execute("PRAGMA busy_timeout=5000")
-            cursor.close()
-        
-        logger.debug(f"SQLite 数据库初始化 (WAL模式): {config.sqlite_path}")
-        
-        self._session_factory = sessionmaker(
-            bind=self._engine,
-            autocommit=False,
-            autoflush=False
-        )
-        
-        self.create_tables()
+            @event.listens_for(self._engine, "connect")
+            def set_sqlite_pragma(dbapi_conn, connection_record):
+                cursor = dbapi_conn.cursor()
+                cursor.execute("PRAGMA journal_mode=WAL")
+                cursor.execute("PRAGMA busy_timeout=30000")
+                cursor.close()
+
+            logger.debug(f"SQLite 数据库初始化 (WAL模式): {config.sqlite_path}")
+
+            self._session_factory = sessionmaker(
+                bind=self._engine,
+                autocommit=False,
+                autoflush=False
+            )
+
+            self.create_tables()
     
 # @link:block FnModulesDatabaseConnectionCreateTables_6c823d = Structure
     def create_tables(self):
@@ -111,7 +115,12 @@ class DatabaseManager:
                     conn.commit()
                     logger.info(f"迁移: {table}.{column} 已添加")
             except Exception as e:
-                logger.debug(f"迁移 {table}.{column} 跳过 (可能已存在): {e}")
+                msg = str(e)
+                # 新库还没有这张表、或重复执行已加过列，都是良性；其它失败会让查询缺列
+                if "no such table" in msg or "duplicate column" in msg or "already exists" in msg:
+                    logger.debug(f"[DB迁移] {table}.{column} 跳过 (表不存在或列已存在)")
+                else:
+                    logger.warning(f"[DB迁移] {table}.{column} 添加失败: {e}", exc_info=True)
 
         # 添加查询索引
         index_migrations = [
@@ -127,7 +136,10 @@ class DatabaseManager:
                     conn.execute(text(sql))
                     conn.commit()
             except Exception as e:
-                logger.debug(f"索引创建跳过 (可能已存在): {e}")
+                if "no such table" in str(e):
+                    logger.debug(f"[DB迁移] 索引跳过 (表不存在): {sql}")
+                else:
+                    logger.warning(f"[DB迁移] 索引创建失败: {sql}: {e}", exc_info=True)
     
     # @link:block DbConn
     @contextmanager
@@ -156,11 +168,13 @@ class DatabaseManager:
 # @link:block FnModulesDatabaseConnectionClose_610cef = Structure
     def close(self):
         """关闭数据库"""
-        if self._engine:
-            self._engine.dispose()
-            self._engine = None
-            self._session_factory = None
-            logger.info("数据库连接已关闭")
+        with self._lock:
+            if self._engine:
+                self._engine.dispose()
+                self._engine = None
+                self._session_factory = None
+                self._tables_created = False
+                logger.info("数据库连接已关闭")
 
 
 import threading as _threading

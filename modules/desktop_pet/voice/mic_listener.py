@@ -88,6 +88,7 @@ class BackendMicListener:
         self._calibration_frames = int(max(0.0, float(calibration_ms if calibration_ms is not None else 700)) / self.FRAME_MS)
         self._calib_rms: list = []
         self._heard_anything = False   # 本次 start 后是否识别到过文字（测试/排查用）
+        self.last_rejected_reason: str = ""
 
     # ── 属性 ──
 
@@ -107,6 +108,7 @@ class BackendMicListener:
             "running": self._running,
             "state": self._state,
             "last_error": self.last_error,
+            "last_rejected_reason": self.last_rejected_reason,
             "energy_threshold": round(self._threshold(), 1),
             "noise_floor": round(self._noise_floor, 1),
             "calibrating": len(self._calib_rms) > 0 and self._noise_floor <= 0,
@@ -153,6 +155,8 @@ class BackendMicListener:
             self._state = "idle"
             self.last_error = ""
             self._heard_anything = False
+            self._noise_floor = 0.0
+            self._calib_rms = []
             self._thread = threading.Thread(target=self._capture_loop, name="pet-mic", daemon=True)
             self._thread.start()
             self._asr_thread = threading.Thread(target=self._asr_loop, name="pet-mic-asr", daemon=True)
@@ -169,45 +173,45 @@ class BackendMicListener:
             if not self._running:
                 return
             self._running = False
+            thread, self._thread = self._thread, None
+            asr_thread, self._asr_thread = self._asr_thread, None
+            stream, self._stream = self._stream, None
+            pa, self._pa = self._pa, None
         # 顺序很重要（实测 macOS）：先等采集线程自己退出，再关流/pyaudio。
-        # - 先 stop_stream()：正在 read() 的线程会永久阻塞在「不会再来的下一帧」
-        # - 先 terminate()：线程踩到已释放的 PortAudio 对象 → Bus error 带走进程
-        # 设置 _running=False 后，线程会在下一帧（约 30ms）自然退出。
-        thread = self._thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=1.0)
         if thread is not None and thread.is_alive():
-            # 仍卡在 read()：只能靠 stop_stream 打断，再给它一点时间
             try:
-                if self._stream is not None:
-                    self._stream.stop_stream()
+                if stream is not None:
+                    stream.stop_stream()
             except Exception as e:
                 logger.debug(f"停止麦克风流失败: {e}")
             thread.join(timeout=1.0)
-            if thread.is_alive():
-                logger.warning("麦克风采集线程未在 2s 内退出，跳过关闭设备以免崩溃")
-                self._stream = None
-                self._pa = None
-                self._thread = None
-                self._state = "idle"
-                return
-        try:
-            if self._stream is not None:
-                self._stream.close()
-        except Exception as e:
-            logger.debug(f"关闭麦克风流失败: {e}")
-        try:
-            if self._pa is not None:
-                self._pa.terminate()
-        except Exception:
-            pass
-        self._stream = None
-        self._pa = None
-        self._thread = None
+        if thread is None or not thread.is_alive():
+            try:
+                if stream is not None:
+                    stream.close()
+            except Exception as e:
+                logger.debug(f"关闭麦克风流失败: {e}")
+            try:
+                if pa is not None:
+                    pa.terminate()
+            except Exception:
+                pass
+        else:
+            logger.warning("麦克风采集线程未在 2s 内退出，跳过关闭设备以免崩溃")
+        # 排空队列后推入退出哨兵，确保 _asr_thread 及时退出
+        while True:
+            try:
+                self._asr_queue.get_nowait()
+            except queue.Empty:
+                break
         try:
             self._asr_queue.put_nowait(b"")
         except queue.Full:
             pass
+        if asr_thread is not None and asr_thread.is_alive():
+            asr_thread.join(timeout=2.0)
         self._state = "idle"
         logger.info("麦克风监听已停止")
 
@@ -254,7 +258,7 @@ class BackendMicListener:
                 data = stream.read(self._frame, exception_on_overflow=False)
             except Exception as e:
                 if self._running:
-                    logger.debug(f"读取麦克风失败: {e}")
+                    logger.warning(f"读取麦克风失败，本帧音频丢弃: {e}")
                     time.sleep(0.1)
                 continue
             if not data:
@@ -299,12 +303,8 @@ class BackendMicListener:
                     last_voice_at = started_at
                     utterance = list(preroll)
                     preroll = []
+                    # 仅进入候选说话状态，不立即打断 TTS；待声纹确认为主人后再打断
                     self._state = "listening"
-                    if self._on_speech_start:
-                        try:
-                            self._on_speech_start()
-                        except Exception as e:
-                            logger.debug(f"on_speech_start 回调失败: {e}")
                 continue
 
             # 正在说话
@@ -337,6 +337,7 @@ class BackendMicListener:
 # @link:block FnModulesDesktopPetVoiceMicListenerAsrLoop_343dde = Structure
     def _asr_loop(self) -> None:
         from modules.desktop_pet.voice.asr import transcribe_pcm
+        from modules.perception.voiceprint_gate import evaluate_voiceprint
 
         while True:
             try:
@@ -351,20 +352,44 @@ class BackendMicListener:
                 return
             self._state = "transcribing"
             try:
+                # 门控前移到 ASR 之前：先验主人声纹，非主人直接丢弃，不产生文本也不打断 TTS
+                vp = evaluate_voiceprint(
+                    pcm,
+                    mode="always_on",
+                    owner_required=True,
+                    sample_rate=self._sample_rate,
+                    is_raw_pcm=True,
+                )
+                if not vp.get("allowed"):
+                    self.last_rejected_reason = str(vp.get("reason") or "not_owner")
+                    logger.info(
+                        f"常开麦克风丢弃非主人音频 (reason={self.last_rejected_reason}, "
+                        f"sim={vp.get('similarity', 0.0):.3f})"
+                    )
+                    continue
+
+                # 确认为主人后立即打断正在播放的 TTS
+                if self._on_speech_start:
+                    try:
+                        self._on_speech_start()
+                    except Exception as e:
+                        logger.warning(f"on_speech_start 回调失败，TTS 打断可能失效: {e}")
+
                 text = transcribe_pcm(
                     pcm,
                     sample_rate=self._sample_rate,
                     language=self._language,
                 )
             except Exception as e:
-                logger.debug(f"语音识别异常: {e}")
+                logger.warning(f"语音识别异常，本段语音丢弃: {e}")
                 text = None
             finally:
                 self._state = "idle"
             if text:
                 self._heard_anything = True
-                logger.info(f"麦克风识别: {text[:80]}")
+                logger.info(f"麦克风识别(主人): {text[:80]}")
                 try:
                     self._on_utterance(text)
                 except Exception as e:
-                    logger.debug(f"on_utterance 回调失败: {e}")
+                    # 已经打印"麦克风识别"，但识别结果没进对话 → 必须告警
+                    logger.warning(f"on_utterance 回调失败，本段语音丢弃: {e}", exc_info=True)

@@ -1,19 +1,15 @@
 """流式工作流引擎 (StreamingWorkflowEngine) 单元测试
 
 验证工作流与实时流式（Token 增量、工具进度、状态差集）的完美协同。
+桩节点定义在本文件内：生产模块不再保留演示用的 mock 节点。
 """
 import asyncio
 from typing import Any, Dict, List
 
-import pytest
-
 from modules.thinking.core.workflow_streaming import (
-    ContextPrepNode,
     EventType,
     NodeContext,
-    StreamingModelNode,
     StreamingNode,
-    StreamingToolNode,
     StreamingWorkflowEngine,
     WorkflowStreamEvent,
 )
@@ -21,6 +17,45 @@ from modules.thinking.core.workflow_streaming import (
 
 def _run(coro):
     return asyncio.run(coro)
+
+
+class _PrepNode(StreamingNode):
+    async def execute(self, state: Dict[str, Any], ctx: NodeContext) -> Dict[str, Any]:
+        await ctx.emit(EventType.TOOL_CHUNK, {"stage": "retrieval", "message": "检索记忆"})
+        return {
+            "prompt": f"【系统提示】专家\n【用户问题】{state.get('question', '')}",
+            "turn_count": state.get("turn_count", 0) + 1,
+        }
+
+
+class _ModelNode(StreamingNode):
+    def __init__(self, node_id="model", chunks=None, tool_call=None):
+        super().__init__(node_id)
+        self.chunks = chunks or [("默认思考", True), ("默认回答", False)]
+        self.tool_call = tool_call
+
+    async def execute(self, state: Dict[str, Any], ctx: NodeContext) -> Dict[str, Any]:
+        thought, text = [], []
+        for content, is_thinking in self.chunks:
+            ev = EventType.LLM_THINKING_CHUNK if is_thinking else EventType.LLM_TEXT_CHUNK
+            await ctx.emit(ev, {"delta": content, "is_thinking": is_thinking})
+            (thought if is_thinking else text).append(content)
+        delta: Dict[str, Any] = {"thought": "".join(thought), "output": "".join(text)}
+        if self.tool_call and not state.get("tool_executed"):
+            await ctx.emit(EventType.TOOL_CALL, self.tool_call)
+            delta["pending_tool_call"] = self.tool_call
+        return delta
+
+
+class _ToolNode(StreamingNode):
+    async def execute(self, state: Dict[str, Any], ctx: NodeContext) -> Dict[str, Any]:
+        call = state.get("pending_tool_call") or {"call_id": "call_1", "tool": "search"}
+        await ctx.emit(EventType.TOOL_CHUNK, {"call_id": call["call_id"], "stdout": "执行中"})
+        result = {"status": "ok", "items_found": 3, "view": "card"}
+        await ctx.emit(EventType.TOOL_RESULT, {
+            "call_id": call["call_id"], "tool": call["tool"], "result": result,
+        })
+        return {"tool_executed": True, "tool_result": result, "pending_tool_call": None}
 
 
 def test_streaming_workflow_event_to_dict_and_sse():
@@ -45,18 +80,10 @@ def test_streaming_workflow_event_to_dict_and_sse():
 def test_linear_streaming_pipeline_produces_incremental_chunks():
     """验证线性流式工作流能够逐步产生流式 Token 帧，并在节点完成时原子更新状态"""
     engine = StreamingWorkflowEngine(session_id="test_stream_1")
-    prep_node = ContextPrepNode("prep")
-    model_node = StreamingModelNode(
-        "model",
-        mock_chunks=[
-            ("先思考任务背景", True),
-            ("开始回答：", False),
-            ("这是第一点内容", False),
-        ],
-    )
-
-    engine.add_node(prep_node)
-    engine.add_node(model_node)
+    engine.add_node(_PrepNode("prep"))
+    engine.add_node(_ModelNode("model", chunks=[
+        ("先思考任务背景", True), ("开始回答：", False), ("这是第一点内容", False),
+    ]))
     engine.set_entry_point("prep")
     engine.add_edge("prep", "model")
 
@@ -68,7 +95,6 @@ def test_linear_streaming_pipeline_produces_incremental_chunks():
 
     events = _run(collect_events())
 
-    # 1. 验证事件序列与类型
     ev_types = [e.event for e in events]
     assert EventType.WORKFLOW_START.value in ev_types
     assert EventType.NODE_START.value in ev_types
@@ -77,15 +103,12 @@ def test_linear_streaming_pipeline_produces_incremental_chunks():
     assert EventType.NODE_END.value in ev_types
     assert EventType.WORKFLOW_END.value in ev_types
 
-    # 2. 验证序列号单调递增
     seqs = [e.seq for e in events]
     assert seqs == sorted(seqs)
-    assert len(seqs) == len(set(seqs))  # 无重复 seq
+    assert len(seqs) == len(set(seqs))
 
-    # 3. 验证持久化事件日志完整保留
     assert len(engine.durable_event_log) == len(events)
 
-    # 4. 验证最终状态原子合并
     end_ev = [e for e in events if e.event == EventType.WORKFLOW_END.value][0]
     final_state = end_ev.payload["final_state"]
     assert final_state["turn_count"] == 1
@@ -95,34 +118,22 @@ def test_linear_streaming_pipeline_produces_incremental_chunks():
 
 
 def test_conditional_edge_react_tool_loop():
-    """验证工作流支持带条件边的 ReAct 工具调用循环：
-    prep -> model -> [若触发工具 -> tool -> model -> 结束]
-    """
+    """验证工作流支持带条件边的 ReAct 工具调用循环"""
     engine = StreamingWorkflowEngine(session_id="test_react_loop")
-    prep_node = ContextPrepNode("prep")
-    # 第一次运行 model 会触发工具调用，第二次不再触发
-    model_node = StreamingModelNode(
+    engine.add_node(_PrepNode("prep"))
+    engine.add_node(_ModelNode(
         "model",
-        mock_chunks=[("决定调用搜索工具", True)],
-        tool_call_to_trigger={"tool": "web_search", "args": {"q": "python"}},
-    )
-    tool_node = StreamingToolNode("tool")
-
-    engine.add_node(prep_node)
-    engine.add_node(model_node)
-    engine.add_node(tool_node)
-
+        chunks=[("决定调用搜索工具", True)],
+        tool_call={"call_id": "call_1", "tool": "web_search", "args": {"q": "python"}},
+    ))
+    engine.add_node(_ToolNode("tool"))
     engine.set_entry_point("prep")
     engine.add_edge("prep", "model")
 
-    # 条件边：如果模型生成了 pending_tool_call 则跳转工具节点，否则结束
     def route_after_model(state: Dict[str, Any]):
-        if state.get("pending_tool_call"):
-            return "tool"
-        return None
+        return "tool" if state.get("pending_tool_call") else None
 
     engine.add_conditional_edge("model", route_after_model)
-    # 工具节点跑完后结束流程（或者可循环回 model）
     engine.add_edge("tool", None)
 
     async def collect_events():
@@ -138,7 +149,6 @@ def test_conditional_edge_react_tool_loop():
     assert EventType.TOOL_CHUNK.value in ev_types
     assert EventType.TOOL_RESULT.value in ev_types
 
-    # 验证工具卡片内容与最终状态
     tool_results = [e for e in events if e.event == EventType.TOOL_RESULT.value]
     assert len(tool_results) == 1
     assert tool_results[0].payload["tool"] == "web_search"
@@ -153,8 +163,7 @@ def test_conditional_edge_react_tool_loop():
 def test_streaming_mute_replay_mode():
     """验证回放或静默模式下（is_live=False），瞬态帧不发射，仅记录骨架状态"""
     engine = StreamingWorkflowEngine(session_id="test_mute")
-    model_node = StreamingModelNode("model", mock_chunks=[("思考中", True), ("回答", False)])
-    engine.add_node(model_node)
+    engine.add_node(_ModelNode("model", chunks=[("思考中", True), ("回答", False)]))
     engine.set_entry_point("model")
 
     async def collect_events():
@@ -165,12 +174,10 @@ def test_streaming_mute_replay_mode():
 
     events = _run(collect_events())
 
-    # 在 Mute 模式下，中间的 llm/thinking_chunk 和 llm/text_chunk 不推流
     ev_types = [e.event for e in events]
     assert EventType.LLM_THINKING_CHUNK.value not in ev_types
     assert EventType.LLM_TEXT_CHUNK.value not in ev_types
 
-    # 但结构化生命周期事件与最终状态仍然完整保留
     assert EventType.WORKFLOW_START.value in ev_types
     assert EventType.NODE_START.value in ev_types
     assert EventType.NODE_END.value in ev_types
@@ -195,7 +202,6 @@ def test_node_error_handling_in_stream():
         return events
 
     events = _run(collect_events())
-
     ev_types = [e.event for e in events]
     assert EventType.NODE_ERROR.value in ev_types
     err_ev = [e for e in events if e.event == EventType.NODE_ERROR.value][0]

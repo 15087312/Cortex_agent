@@ -135,9 +135,10 @@ class TestPerceptionPool:
         assert "窗口状态" in frag.content
 
     def test_dedup_duplicate(self, pool):
+        # 生产已取消去重：重复事件要保留以体现频率/顺序（见 PerceptionPool.add 注释）
         pool.add("screen.window", "window", "当前窗口: Chrome - GitHub")
-        pool.add("screen.window", "window", "当前窗口: Chrome - GitHub")  # duplicate
-        assert len(pool._items) == 1
+        pool.add("screen.window", "window", "当前窗口: Chrome - GitHub")
+        assert len(pool._items) == 2
 
     def test_skip_empty_description(self, pool):
         pool.add("screen.diff", "screen", "")
@@ -268,8 +269,9 @@ class TestPerceptionIntegrator:
 
     def test_format_screen_diff(self):
         from modules.perception.integration import PerceptionIntegrator
-        desc = PerceptionIntegrator._format_description("screen.diff", {
-            "change_ratio": 0.5,
+        # 差异事件现走 difference.detected，描述由差异源提供
+        desc = PerceptionIntegrator._format_description("difference.detected", {
+            "description": "屏幕大幅变化 (50% 面积)",
         })
         assert "大幅变化" in desc or "50%" in desc
 

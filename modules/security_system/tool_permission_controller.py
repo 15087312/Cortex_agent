@@ -235,10 +235,14 @@ class ToolPermissionController:
                     base = self._identity_whitelist(tier, role, DEFAULT_TOOL_WHITELISTS)
                 bl = rt.get("blacklist") or []
                 if bl and isinstance(bl, list):
-                    base = [t for t in base if t not in bl]
+                    # 先展开 "*" 与 "tag:..." 再剔除黑名单，否则后续 _expand_tags 会把黑名单工具加回
+                    base = self._expand_tags(base)
+                    bl_set = set(bl)
+                    base = [t for t in base if t not in bl_set]
                 return base
         except Exception as e:
-            logger.debug(f"[权限] 角色工具覆盖读取失败，回退默认白名单: {e}")
+            # 配置被忽略且回退白名单可能更宽松，必须告警（§133 权限回退）
+            logger.warning(f"[权限] 角色工具覆盖读取失败，回退默认白名单（配置被忽略）: {e}", exc_info=True)
 
         return self._identity_whitelist(tier, role, DEFAULT_TOOL_WHITELISTS)
 
@@ -250,13 +254,23 @@ class ToolPermissionController:
 
         try:
             all_ids = get_identities()
-            for key, idata in all_ids.items():
-                wt = idata.get("tool_whitelist")
-                if wt and isinstance(wt, list) and len(wt) > 0:
-                    if idata.get("tier") == tier:
-                        return list(wt)
+            if role:
+                for key, idata in all_ids.items():
+                    wt = idata.get("tool_whitelist")
+                    if wt and isinstance(wt, list) and len(wt) > 0:
+                        if (
+                            idata.get("tier") == tier
+                            and (key == role or idata.get("role") == role or key.endswith(f"_{role}"))
+                        ):
+                            return list(wt)
+            else:
+                for key, idata in all_ids.items():
+                    wt = idata.get("tool_whitelist")
+                    if wt and isinstance(wt, list) and len(wt) > 0:
+                        if idata.get("tier") == tier:
+                            return list(wt)
         except Exception as e:
-            logger.debug(f"[权限] 身份白名单读取失败，回退默认: {e}")
+            logger.warning(f"[权限] 身份白名单读取失败，回退默认白名单: {e}", exc_info=True)
 
         if tier == "large":
             return list(default_whitelists.get("large", []))
@@ -271,16 +285,27 @@ class ToolPermissionController:
 
 # @link:block FnModulesSecuritySystemToolPermissionControllerExpandTags_ca5969 = Structure
     def _expand_tags(self, whitelist: List[str]) -> List[str]:
-        """展开 tag: 前缀"""
+        """展开 tag: 前缀与 * 通配符（保持顺序并去重）"""
         from infra.tool_manager.tool_registry import ToolRegistry
 
         result: list = []
+        seen: set = set()
         for item in whitelist:
-            if item.startswith("tag:"):
+            if item == "*":
+                for name, info in ToolRegistry._tools.items():
+                    if info.source != "security" and name not in seen:
+                        seen.add(name)
+                        result.append(name)
+            elif item.startswith("tag:"):
                 tag = item[4:]
-                result.extend(ToolRegistry.get_tools_by_tag(tag))
+                for name in ToolRegistry.get_tools_by_tag(tag):
+                    if name not in seen:
+                        seen.add(name)
+                        result.append(name)
             else:
-                result.append(item)
+                if item not in seen:
+                    seen.add(item)
+                    result.append(item)
         return result
 
 # @link:block FnModulesSecuritySystemToolPermissionControllerApplyTierFilter_c34138 = Structure
@@ -448,27 +473,29 @@ class ToolPermissionController:
                             identity = inst.identity
                             if hasattr(identity, 'permissions'):
                                 return identity.permissions
-                if instances:
+                elif instances:
                     identity = instances[0].identity
                     if hasattr(identity, 'permissions'):
                         return identity.permissions
 
-            # 尝试从 YAML 配置的 identity.permissions 读取
+            # 尝试从 YAML 配置的 identity.permissions 读取（先精确匹配 caller_role，再回退 caller_tier）
             try:
                 from infra.security_gate import get_identities
                 from infra.security_gate import get_model_permissions_cls as _get_mp_cls
                 ModelPermissions = _get_mp_cls()
                 all_ids = get_identities() if ModelPermissions is not None else {}
+                tier_fallback_cats = None
                 for key, idata in all_ids.items():
                     perm_dict = idata.get("permissions")
                     if perm_dict and isinstance(perm_dict, dict):
                         cats = perm_dict.get("allowed_tool_categories", [])
                         if cats and isinstance(cats, list):
-                            # 按 tier/key 匹配
                             if caller_role and (key == caller_role or key.endswith(f"_{caller_role}")):
                                 return ModelPermissions(allowed_tool_categories=cats)
-                            if caller_tier and idata.get("tier") == caller_tier:
-                                return ModelPermissions(allowed_tool_categories=cats)
+                            if tier_fallback_cats is None and not caller_role and caller_tier and idata.get("tier") == caller_tier:
+                                tier_fallback_cats = cats
+                if tier_fallback_cats is not None:
+                    return ModelPermissions(allowed_tool_categories=tier_fallback_cats)
             except Exception as yaml_err:
                 # 单层 YAML 解析失败不致命（外层还有 template_key 回退），但必须留痕
                 logger.warning(
@@ -508,11 +535,20 @@ class ToolPermissionController:
     # ── 控制工具可见性 ──────────────────────────────────────────────────
 
 # @link:block FnModulesSecuritySystemToolPermissionControllerGetControlTools_9c79cc = Structure
-    def get_control_tools(self, tier: str, mode: str,
-                          delegation_available: bool) -> List[Dict[str, Any]]:
+    def get_control_tools(
+        self,
+        tier: str,
+        mode: str,
+        delegation_available: bool,
+        *,
+        skills_enabled: bool = True,
+        has_delegations: bool = True,
+        is_narrowed: bool = True,
+    ) -> List[Dict[str, Any]]:
         """返回该 tier+mode 可用的控制工具名列表
 
-        由激活的 Skill 的 ToolRules 控制 delegate_task 等工具的可见性。
+        支持按运行时状态（技能总开关、是否已有下级委托、是否处于工具自限、nocheck 模式）动态裁剪，
+        避免每轮无条件挂载当前状态无法使用的控制工具。默认参数保持全量兼容单测。
         """
         from infra.security_gate import get_control_tools as _get_ct
         _ct = _get_ct()
@@ -535,19 +571,22 @@ class ToolPermissionController:
         READ_CONTEXT_TOOL = _ct["read_context"]
         NARROW_MY_TOOLS_TOOL = _ct["narrow_my_tools"]
         RESET_MY_TOOLS_TOOL = _ct["reset_my_tools"]
+        SET_MEMORY_FOCUS_TOOL = _ct["set_memory_focus"]
 
-        tools = [CONTINUE_THINKING_TOOL, QUERY_TOOL_DETAILS_TOOL,
-                 NARROW_MY_TOOLS_TOOL, RESET_MY_TOOLS_TOOL]
+        tools = [CONTINUE_THINKING_TOOL, QUERY_TOOL_DETAILS_TOOL, NARROW_MY_TOOLS_TOOL]
+        if is_narrowed:
+            tools.append(RESET_MY_TOOLS_TOOL)
 
         if delegation_available and tier in ("large", "supervisor"):
             tools.append(DELEGATE_TASK_TOOL)
             if DELEGATE_PIPELINE_TOOL is not None:
                 tools.append(DELEGATE_PIPELINE_TOOL)
-            tools.append(STOP_TASK_TOOL)
-            tools.append(QUERY_DELEGATION_TOOL)
-            tools.append(RESUME_DELEGATION_TOOL)
-            # 深入查看下级具体执行过程（large/supervisor 可查自己下属专家的过程）
-            tools.append(INSPECT_DELEGATION_TOOL)
+            if has_delegations:
+                tools.append(STOP_TASK_TOOL)
+                tools.append(QUERY_DELEGATION_TOOL)
+                tools.append(RESUME_DELEGATION_TOOL)
+                # 深入查看下级具体执行过程（large/supervisor 可查自己下属专家的过程）
+                tools.append(INSPECT_DELEGATION_TOOL)
             # 读取黑板记忆/委托上下文（large/supervisor 有记忆与委托链，expert 不直接读）
             tools.append(READ_CONTEXT_TOOL)
         if delegation_available and tier in ("large", "supervisor"):
@@ -556,10 +595,19 @@ class ToolPermissionController:
             tools.append(CREATE_AGENT_TOOL)
             tools.append(UPDATE_PERSONA_TOOL)
         if tier == "large":
+            tools.append(RESPOND_TO_USER_TOOL)
+            if skills_enabled:
+                tools.extend([
+                    REQUEST_SKILL_TOOL,
+                    LIST_SKILLS_TOOL,
+                    STOP_SKILL_TOOL,
+                ])
+            if mode != "nocheck":
+                tools.append(REQUEST_MODE_CHANGE_TOOL)
             tools.extend([
-                RESPOND_TO_USER_TOOL, REQUEST_SKILL_TOOL,
-                LIST_SKILLS_TOOL, STOP_SKILL_TOOL,
-                REQUEST_MODE_CHANGE_TOOL, ASK_USER_INTENT_TOOL,
+                ASK_USER_INTENT_TOOL,
+                # 记忆焦点会改变后续每轮自动注入的历史事件，只给 large
+                SET_MEMORY_FOCUS_TOOL,
             ])
         return tools
 

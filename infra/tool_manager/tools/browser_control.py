@@ -100,6 +100,14 @@ def _resolve(page_id: str, ref_or_selector: str) -> str:
     category="browser",
 )
 def browser_open(url: str, page_id: str = "default") -> Dict[str, Any]:
+    from urllib.parse import urlparse
+    from infra.tool_manager.tools.web_fetch import _is_private_ip
+
+    if not url or not str(url).startswith(("http://", "https://")):
+        return {"error": "URL 必须以 http:// 或 https:// 开头（禁止 file:// 等本地协议）"}
+    parsed = urlparse(url)
+    if not parsed.hostname or _is_private_ip(parsed.hostname):
+        return {"error": f"禁止访问内网或本地地址（SSRF 防护）: {parsed.hostname or url}"}
     try:
         page = _get_page(page_id)
         page.goto(url, timeout=30000)
@@ -324,6 +332,7 @@ def browser_close(page_id: str = "") -> Dict[str, Any]:
         if page_id and page_id in _pages:
             _pages[page_id].close()
             del _pages[page_id]
+            _ref_map.pop(page_id, None)
             return {"ok": True, "closed": page_id}
         for p in _pages.values():
             try:
@@ -331,6 +340,7 @@ def browser_close(page_id: str = "") -> Dict[str, Any]:
             except Exception as _swallowed_err:
                 logger.debug(f"[browser_close] ignored Exception: {_swallowed_err}")
         _pages.clear()
+        _ref_map.clear()
         if _browser:
             _browser.close()
             _browser = None

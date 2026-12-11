@@ -3,7 +3,7 @@
 **Language**: [English](./README.en.md) | [简体中文](./README.md)
 
 > This directory collects the project's bug-fix records, split by module from the original
-> `docs/ERRORS_AND_FIXES.en.md` (107 sections). Sections §108–§135 were added later
+> `docs/ERRORS_AND_FIXES.en.md` (107 sections). Sections §108–§135, §142–§144 were added later
 > (§78/§127/§129/§132/§134 were merged into their duplicate-topic sections).
 > Section numbers match the original, so
 > historical references (`ERRORS_AND_FIXES.md §N`) still work—the old path is now a redirect.
@@ -180,7 +180,14 @@ in code comments and other docs therefore remain valid.
 | §128 | Thinking/Model | Delegation "dispatched then nothing": bus routed by model_id causes cross-session crosstalk | [01-backend-thinking](./01-backend-thinking.en.md) |
 | §130 | Process/Methodology | Development & debugging lessons from the delegation "no response" bug | [09-process-docs](./09-process-docs.en.md) |
 | §131 | Realtime | Ask-user hang and fix regression: event break, per-session routing, fail-closed approvals, ref-counted suspension (merged former §132) | [06-realtime-streaming](./06-realtime-streaming.en.md) |
-| §131 | Realtime | §131's fix regressed multi-session isolation + parallel-approval security gaps: per-session routing, fail-closed approvals, ref-counted suspension | [06-realtime-streaming](./06-realtime-streaming.en.md) |
 | §133 | Process/Methodology | Two audit passes driven by earlier failures and fake-green test remediation (merged former §134) | [09-process-docs](./09-process-docs.en.md) |
 | §108 | Pages/Styling | Session list / input widened by long text — missing units in Vue inline sizes + flex children without min-width:0 (frontend styling) | [05-frontend-ui](./05-frontend-ui.en.md) |
 | §135 | Memory/Causal | Conscience feedback merged into memory summary — no per-turn standalone model call | [02-backend-memory](./02-backend-memory.en.md) |
+| §142 | Process/Methodology | Full-repo dead-code audit: AST scan + per-function pros/cons + batched execution | [09-process-docs](./09-process-docs.en.md) |
+| §143 | Process/Methodology | Detect silent excepts and always-True code: trace consumers, compare promise vs guarantee | [09-process-docs](./09-process-docs.en.md) |
+| §144 | Process/Methodology | Functional review of deletions: coverage check; the only gap (screen.diff) judged not worth restoring | [09-process-docs](./09-process-docs.en.md) |
+| §145 | Process/Methodology | Context capacity: all-mock green, real-machine failure — DB verbatim cross-check, reverse verification, wait for effects not flags (methodology) | [09-process-docs](./09-process-docs.en.md) |
+| §146 | Process/Methodology | Removing living dead code (single L3 + demo nodes) + research on continuous_think value / 300s wait / subagent dispatch (methodology) | [09-process-docs](./09-process-docs.en.md) |
+| §147 | Process/Methodology | Wiring anti-fabrication rule + forced-closure fallback: live tests caught greedy regex, reverse verification against fake-green (methodology) | [09-process-docs](./09-process-docs.en.md) |
+| §148 | Process/Methodology | Todo clear path and session cleanup; context-preview scrolling fix | [09-process-docs](./09-process-docs.en.md) |
+| §149 | Process/Startup | Abnormal startup exit: stale dead PID watchdog insta-kill + dual-backend port-8080 race + late single-instance lock | [09-process-docs](./09-process-docs.en.md) |

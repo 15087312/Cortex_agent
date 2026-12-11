@@ -7,9 +7,12 @@ UI交互器 - 基于图像分析的UI元素检测和点击
 3. 基于元素位置点击
 4. 随机偏移（模拟人类行为）
 """
+import io
+import re
+import sys
 import time
 import random
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 from dataclasses import dataclass
 from utils.logger import setup_logger
 
@@ -72,6 +75,36 @@ class UIInteractor:
         self._init_dependencies()
     
 # @link:block FnModulesOutputSystemUiInteractorInitDependencies_b695a3 = Structure
+    @staticmethod
+    def _parse_bounds(bounds: Any) -> Tuple[int, int, int, int]:
+        """解析视觉模型返回的 bounds，兼容 ``[x1,y1,x2,y2]`` 与 ``{x,y,width,height}``"""
+        try:
+            if isinstance(bounds, (list, tuple)) and len(bounds) >= 4:
+                x1, y1, x2, y2 = (int(float(bounds[0])), int(float(bounds[1])),
+                                  int(float(bounds[2])), int(float(bounds[3])))
+                return x1, y1, max(0, x2 - x1), max(0, y2 - y1)
+            if isinstance(bounds, dict):
+                return (int(float(bounds.get("x", 0))), int(float(bounds.get("y", 0))),
+                        int(float(bounds.get("width", 0))), int(float(bounds.get("height", 0))))
+        except (TypeError, ValueError):
+            pass
+        return 0, 0, 0, 0
+
+    @staticmethod
+    def _screen_scale(image_data: bytes) -> float:
+        """截图会被缩放到 1280px 宽，检测坐标需换算回真实屏幕坐标才能点准"""
+        try:
+            from PIL import Image
+            import pyautogui
+            with Image.open(io.BytesIO(image_data)) as img:
+                shot_width = img.width
+            real_width = pyautogui.size().width
+            if shot_width > 0 and real_width > shot_width:
+                return real_width / shot_width
+        except Exception as e:
+            logger.warning(f"屏幕缩放比例计算失败，按 1.0 处理，点击坐标可能偏移: {e}")
+        return 1.0
+
     def _init_dependencies(self) -> None:
         """初始化依赖"""
         if self.controller is None:
@@ -146,27 +179,40 @@ class UIInteractor:
         element_types: List[str] = None
     ) -> List[UIElement]:
         """检测UI元素"""
-        if image_data is None:
+        captured = image_data is None
+        if captured:
             image_data = self.capture_screen()
-        
+
         if image_data is None or self.image_analyzer is None:
             return []
-        
+
         try:
             from infra.data_process.core.image_analyzer import ImageAnalyzer
             analyzer = ImageAnalyzer()
             await analyzer.initialize()
-            
+
             result = await analyzer.detect_ui_elements(image_data, element_types)
-            
+
+            # 内部截图被缩小过，换算回真实屏幕坐标（外部传入图片不做换算）
+            scale = self._screen_scale(image_data) if captured else 1.0
             elements = []
             for item in result.get("elements", []):
-                bounds = item.get("bounds", {})
-                x = bounds.get("x", 0)
-                y = bounds.get("y", 0)
-                w = bounds.get("width", 0)
-                h = bounds.get("height", 0)
-                
+                x, y, w, h = self._parse_bounds(item.get("bounds", {}))
+                if scale != 1.0:
+                    x, y = int(x * scale), int(y * scale)
+                    w, h = int(w * scale), int(h * scale)
+                    # 视觉模型偶尔给出超出屏幕的幻觉坐标，裁剪到真实屏幕范围
+                    try:
+                        import pyautogui
+                        screen_size = pyautogui.size()
+                        screen_w, screen_h = screen_size.width, screen_size.height
+                        x = max(0, min(x, screen_w))
+                        y = max(0, min(y, screen_h))
+                        w = max(0, min(w, screen_w - x))
+                        h = max(0, min(h, screen_h - y))
+                    except Exception:
+                        pass
+
                 element = UIElement(
                     element_type=item.get("type", "unknown"),
                     text=item.get("text", ""),
@@ -176,7 +222,7 @@ class UIInteractor:
                     center_y=y + h // 2
                 )
                 elements.append(element)
-            
+
             return elements
         except Exception as e:
             logger.error(f"检测UI元素失败: {e}")
@@ -247,23 +293,66 @@ class UIInteractor:
         )
     
 # @link:block FnModulesOutputSystemUiInteractorFindAndClick_581f0b = Structure
-    def find_and_click(
+    async def find_and_click(
         self,
         text: str,
         element_type: str = None,
         wait_time: float = 1.0
     ) -> ClickResult:
-        """查找包含文本的元素并点击（基于图像）"""
+        """查找包含指定文本的真实 UI 元素并点击（截图 → 视觉检测 → 文本匹配 → 点击）"""
+        import asyncio
+
         logger.info(f"查找并点击: {text}")
-        
-        time.sleep(wait_time)
-        
+        if wait_time > 0:
+            await asyncio.sleep(wait_time)
+
+        needle = (text or "").strip().lower()
+        if not needle:
+            return ClickResult(success=False, element=text, x=0, y=0,
+                               mode="text", message="元素文本为空")
+
+        try:
+            elements = await self.detect_ui_elements(
+                element_types=[element_type] if element_type else None
+            )
+        except Exception as e:
+            logger.error(f"查找元素「{text}」失败: {e}")
+            return ClickResult(success=False, element=text, x=0, y=0,
+                               mode="text", message=f"UI 元素检测失败: {e}")
+
+        if not elements:
+            return ClickResult(success=False, element=text, x=0, y=0,
+                               mode="text", message="未检测到 UI 元素")
+
+        # 精确匹配优先，其次子串匹配（忽略大小写/首尾空白）
+        target = next((e for e in elements if e.text and e.text.strip().lower() == needle), None)
+        if target is None:
+            target = next((e for e in elements if e.text and needle in e.text.strip().lower()), None)
+        if target is None:
+            # 视觉模型每次识别的文案可能略有出入（如 "ai_backend — PyCharm" vs "AI_backend"），
+            # 用关键词重合度兜底，仍以精确/子串优先，避免误点。
+            tokens = [t for t in re.split(r"[\s\-_—·/]+", needle) if len(t) >= 2]
+            if tokens:
+                scored = [
+                    (sum(1 for t in tokens if t in (e.text or "").lower()), e)
+                    for e in elements if e.text
+                ]
+                best_score, best = max(scored, key=lambda item: item[0], default=(0, None))
+                if best_score > 0:
+                    target = best
+        if target is None:
+            seen = ", ".join((e.text or e.element_type) for e in elements[:10])
+            return ClickResult(success=False, element=text, x=0, y=0, mode="text",
+                               message=f"未找到文本为「{text}」的元素（检测到: {seen}）")
+
+        clicked = self.click_element(target)
+        label = f"{target.element_type}: {target.text}" if target.text else target.element_type
         return ClickResult(
-            success=False,
-            element=text,
-            x=0, y=0,
-            mode="mock",
-            message="基于图像的UI元素查找功能需接入视觉模型（如Qwen-VL、LLaVA）"
+            success=clicked.success,
+            element=label,
+            x=clicked.x, y=clicked.y,
+            mode="text",
+            message=clicked.message,
         )
     
 # @link:block FnModulesOutputSystemUiInteractorTypeAtElement_41b9b4 = Structure
@@ -283,7 +372,9 @@ class UIInteractor:
         time.sleep(0.1)
         
         if clear_first:
-            self.controller.hotkey('cmd', 'a')
+            # 全选快捷键按平台区分：macOS 用 cmd，Windows/Linux 用 ctrl
+            modifier = 'cmd' if sys.platform == 'darwin' else 'ctrl'
+            self.controller.hotkey(modifier, 'a')
             time.sleep(0.05)
             self.controller.press('backspace')
             time.sleep(0.05)
@@ -298,7 +389,7 @@ class UIInteractor:
         
         x, y = element.center_x, element.center_y
         result = self.controller.move_to(x, y, duration=0.2)
-        return result.success
+        return bool(result.success) if hasattr(result, "success") else bool(result)
     
 # @link:block FnModulesOutputSystemUiInteractorScrollAtElement_52f6f5 = Structure
     def scroll_at_element(

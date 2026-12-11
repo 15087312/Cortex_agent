@@ -1,7 +1,14 @@
 """
 中模型调用客户端 - API 调用（32B 级）
 """
-from .base_model import BaseModelClient, ChatMessage, ChatResponse, ToolCall
+from .base_model import (
+    BaseModelClient,
+    ChatMessage,
+    ChatResponse,
+    ToolCall,
+    attach_turn_images_to_api_messages,
+    consume_turn_images_for_tier,
+)
 import asyncio
 import json
 from typing import Dict, List, Optional, Any
@@ -54,7 +61,7 @@ class MediumModelClient(BaseModelClient):
             self._api_format = tier_cfg["api_format"]
         # 接线 config.providers 格式层（headers/请求体/URL 归一化统一由 Provider 负责）
         from config.providers.registry import get_provider
-        self._provider = get_provider(self.model_name, key, url, self._api_format, settings.MEDIUM_MODEL_PROVIDER)
+        self._provider = get_provider(self.model_name, self.api_key, self.api_url, self._api_format, settings.MEDIUM_MODEL_PROVIDER)
         # 注入 OpenRouter 路由的上游供应商偏好（设置页「OpenRouter 供应商」，仅 openrouter 生效）
         self._provider.openrouter_supplier = settings.MEDIUM_MODEL_OPENROUTER_SUPPLIER
         self._chat_url = self._provider.chat_url()
@@ -98,6 +105,11 @@ class MediumModelClient(BaseModelClient):
             if msg.tool_call_id:
                 d["tool_call_id"] = msg.tool_call_id
             api_messages.append(d)
+
+        # 中模型（supervisor 档）直连多模态图片：受 MEDIUM_MODEL_ENABLE_IMAGE 开关控制
+        turn_images = consume_turn_images_for_tier("supervisor")
+        if turn_images:
+            attach_turn_images_to_api_messages(api_messages, self._api_format, turn_images)
 
         if model != self._provider.model_name:
             self._provider.model_name = model

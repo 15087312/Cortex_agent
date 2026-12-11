@@ -16,7 +16,6 @@
 _analyze_image_bundle），单测可 monkeypatch；不依赖真实 ffmpeg 即可测逻辑。
 """
 import json
-import math
 import os
 import shutil
 import subprocess
@@ -60,7 +59,7 @@ def bundled_tool_dirs() -> List[str]:
     if base:
         dirs.append(os.path.join(base, "ffmpeg"))
     vendor = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "vendor", "ffmpeg"
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))), "vendor", "ffmpeg"
     )
     dirs.append(vendor)   # 不存在无害，isfile 会过滤
     return dirs

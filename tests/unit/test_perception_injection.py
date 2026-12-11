@@ -88,10 +88,6 @@ class TestRealPerceptionPipeline:
                 event_type="screen.window",
                 payload={"title": "T", "app_name": "A", "source_type": "window"},
             ))
-            bus.publish(PerceptionEvent(
-                event_type="screen.diff",
-                payload={"changed": True, "intensity": 70, "source_type": "screen_diff"},
-            ))
             await asyncio.sleep(0.2)
             from modules.thinking.context.sources.perception_source import PerceptionSource
             frag = await PerceptionSource().collect()
@@ -99,7 +95,8 @@ class TestRealPerceptionPipeline:
 
         content = asyncio.run(run())
         assert "窗口状态" in content or "当前窗口" in content, f"窗口感知未进入感知池: {content}"
-        assert "屏幕" in content, f"屏幕感知未进入感知池: {content}"
+        # 屏幕差异是内部触发信号，不进 AI 感知池
+        assert "大幅变化" not in content
 
     def test_all_perception_sources_pipeline(self):
         """覆盖所有感知源类型（窗口/屏幕/OCR/语音/差异）"""

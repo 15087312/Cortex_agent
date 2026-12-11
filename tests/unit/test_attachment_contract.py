@@ -11,7 +11,6 @@ import io
 import pytest
 
 from modules.thinking.attachment_handler import (
-    ChatAttachment,
     parse_attachments,
     validate_attachments,
 )
@@ -26,22 +25,6 @@ def _png_b64() -> str:
     buf = io.BytesIO()
     Image.new("RGB", (4, 4), (255, 0, 0)).save(buf, format="PNG")
     return base64.b64encode(buf.getvalue()).decode()
-
-
-# ── ChatAttachment schema ─────────────────────────────────────────────
-
-def test_chat_attachment_model():
-    a = ChatAttachment(type="image/png", name="t.png", data="data:image/png;base64,AAA=")
-    assert a.type == "image/png"
-    assert a.name == "t.png"
-    assert a.data == "data:image/png;base64,AAA="
-
-
-def test_chat_attachment_defaults():
-    a = ChatAttachment()
-    assert a.type == ""
-    assert a.name == ""
-    assert a.data == ""
 
 
 # ── validate_attachments：合法形状 ─────────────────────────────────────

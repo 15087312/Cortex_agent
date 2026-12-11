@@ -36,9 +36,7 @@ logger = setup_logger("mcp_screen_source")
 
 # 屏幕差异检测的默认配置
 _DEFAULT_INTERVAL = 1.0          # 检测间隔（秒），和 ExistentialHeartbeat 一致
-_CHANGE_THRESHOLD = 0.01         # 最小变化面积比例 (1%)
 _HIGH_CHANGE_THRESHOLD = 0.15    # 高变化阈值 (15%) 触发高强度差异
-_IDLE_RESET_INTERVAL = 30        # 连续无变化超过 N 秒后重置强度
 _PERCEPTION_EVENT_IDLE_INTERVAL = 2.0  # 事件发布最小间隔（秒），避免刷屏
 # MCP 工具调用超时。原 10s 小于最坏截图链路耗时（取帧+ping），会把"慢"误判成"无响应"。
 _RESPONSE_TIMEOUT = 20.0

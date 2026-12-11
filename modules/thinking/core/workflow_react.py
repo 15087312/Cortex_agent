@@ -16,7 +16,6 @@ import asyncio
 import inspect
 import json
 import time
-from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from infra.model.base_model import ChatMessage
@@ -48,6 +47,14 @@ _CONTROL_CALL_NAMES = frozenset({
     "reset_my_tools",
 })
 
+_ALL_CONTROL_TOOL_NAMES = _CONTROL_CALL_NAMES | frozenset({
+    "delegate_task",
+    "delegate_pipeline",
+    "query_tool_details",
+    "create_agent",
+    "update_persona",
+})
+
 _CONTROL_RESULT_TOOLS = (
     "request_skill",
     "stop_skill",
@@ -59,35 +66,8 @@ _CONTROL_RESULT_TOOLS = (
     "read_context",
     "narrow_my_tools",
     "reset_my_tools",
+    "set_memory_focus",
 )
-
-
-@dataclass
-class ReActLoopState:
-    """ReAct 内循环状态载荷"""
-    session_id: str
-    model_id: str
-    tier: str
-    system_prompt: str
-    user_prompt: str
-    messages: List[ChatMessage] = field(default_factory=list)
-    tools_with_control: List[Any] = field(default_factory=list)
-
-    turn: int = 0
-    max_turns: int = 15
-    is_finished: bool = False
-    final_output: str = ""
-    rejection_count: int = 0
-
-    current_content: str = ""
-    current_reasoning: str = ""
-    current_tool_calls: List[Any] = field(default_factory=list)
-
-    normal_calls: List[Any] = field(default_factory=list)
-    control_calls: List[Any] = field(default_factory=list)
-    delegate_calls: List[Any] = field(default_factory=list)
-    query_calls: List[Any] = field(default_factory=list)
-    role_calls: List[Any] = field(default_factory=list)
 
 
 # @link:block FnModulesThinkingCoreWorkflowReactSafeEmitBg_c4a708 = Structure
@@ -126,16 +106,26 @@ class ReActInferenceNode(StreamingNode):
         model_id = state.get("model_id", "")
         user_prompt = state.get("user_prompt", "")
         runner = self.runner_ref
+        base_msg_count = int(state.get("base_msg_count") or 0)
 
         if runner is not None:
             runner._status = "tool_loop"
             runner._react_loop = {"turn": turn, "max": max_turns, "tool": ""}
             if messages and inspect.isfunction(getattr(type(runner), "_save_resume_context", None)):
-                runner._save_resume_context(messages)
+                try:
+                    runner._save_resume_context(messages, turn=turn, base_len=base_msg_count)
+                except TypeError:
+                    runner._save_resume_context(messages)
             if inspect.iscoroutinefunction(getattr(runner, "_maybe_summarize_context", None)):
                 if await runner._maybe_summarize_context(messages, user_prompt):
+                    # 摘要压缩重置了消息结构，base_len 清零以保留压缩后完整快照
+                    base_msg_count = 0
+                    state["base_msg_count"] = 0
                     if inspect.isfunction(getattr(type(runner), "_save_resume_context", None)):
-                        runner._save_resume_context(messages)
+                        try:
+                            runner._save_resume_context(messages, turn=turn, base_len=0)
+                        except TypeError:
+                            runner._save_resume_context(messages)
             # 检查执行模式是否被外部变更
             try:
                 from config.settings import settings as _mode_settings
@@ -431,6 +421,17 @@ class ReActToolExecutionNode(StreamingNode):
                     "tool": getattr(tc, "name", ""),
                 })
 
+            # 工具执行完毕立即落盘断点：即使下一轮 LLM 推理超时也不丢失本轮已完成工具结果
+            if messages and inspect.isfunction(getattr(type(self.runner_ref), "_save_resume_context", None)):
+                try:
+                    self.runner_ref._save_resume_context(
+                        messages,
+                        turn=turn,
+                        base_len=int(state.get("base_msg_count") or 0),
+                    )
+                except TypeError:
+                    self.runner_ref._save_resume_context(messages)
+
             if early_return is not None:
                 return {
                     "messages": messages,
@@ -439,7 +440,7 @@ class ReActToolExecutionNode(StreamingNode):
                     "final_output": early_return,
                 }
 
-            return {
+            next_state: Dict[str, Any] = {
                 "messages": messages,
                 "expert_errors": expert_errors,
                 "normal_calls": [],
@@ -448,6 +449,75 @@ class ReActToolExecutionNode(StreamingNode):
                 "query_calls": [],
                 "role_calls": [],
             }
+
+            # 动态挂载本轮通过 query_tool_details 查询的非核心工具 schema（须在角色可见白名单内），
+            # 或在 narrow_my_tools / reset_my_tools 后立即刷新本轮 tools_with_control
+            try:
+                has_narrow_change = any(
+                    getattr(tc, "name", "") in ("narrow_my_tools", "reset_my_tools")
+                    for tc in control_calls
+                )
+                if has_narrow_change and hasattr(self.runner_ref, "_visible_tool_whitelist"):
+                    from infra.security_gate import get_tool_permission_controller
+                    from config.settings import settings as _settings
+                    vis_now = self.runner_ref._visible_tool_whitelist()
+                    refreshed = mcp.get_tools_for_api(vis_now, core_only=True)
+                    existing_ctl = [
+                        t for t in (state.get("tools_with_control") or [])
+                        if isinstance(t, dict) and t.get("function", {}).get("name") in _ALL_CONTROL_TOOL_NAMES
+                    ]
+                    if getattr(self.runner_ref, "_narrowed_tools", None) is not None or any(
+                        getattr(tc, "name", "") == "narrow_my_tools" for tc in control_calls
+                    ):
+                        ctl_names = {t["function"]["name"] for t in existing_ctl}
+                        if "reset_my_tools" not in ctl_names:
+                            from infra.security_gate import get_control_tools as _get_ct
+                            _rst = _get_ct().get("reset_my_tools")
+                            if _rst:
+                                existing_ctl.append(_rst)
+                    next_state["tools_with_control"] = list(refreshed) + existing_ctl
+                elif query_calls:
+                    from infra.tool_manager.tool_registry import ToolRegistry
+                    vis_set = (
+                        set(self.runner_ref._visible_tool_whitelist())
+                        if hasattr(self.runner_ref, "_visible_tool_whitelist")
+                        else None
+                    )
+                    cur_tools = list(state.get("tools_with_control") or [])
+                    existing_names = {
+                        t.get("function", {}).get("name")
+                        for t in cur_tools
+                        if isinstance(t, dict)
+                    }
+                    added = False
+                    for tc in query_calls:
+                        raw_args = getattr(tc, "arguments", "") or ""
+                        q_args = json.loads(raw_args) if isinstance(raw_args, str) and raw_args.strip() else (
+                            raw_args if isinstance(raw_args, dict) else {}
+                        )
+                        tname = str(q_args.get("tool_name", "")).strip()
+                        if not tname or tname in existing_names:
+                            continue
+                        if vis_set is not None and tname not in vis_set:
+                            continue
+                        tinfo = ToolRegistry.get_tool(tname)
+                        if tinfo is not None:
+                            cur_tools.append({
+                                "type": "function",
+                                "function": {
+                                    "name": tinfo.name,
+                                    "description": tinfo.description,
+                                    "parameters": tinfo.to_json_schema(),
+                                },
+                            })
+                            existing_names.add(tname)
+                            added = True
+                    if added:
+                        next_state["tools_with_control"] = cur_tools
+            except Exception as _dyn_err:
+                logger.debug(f"[ReActSubflow] 动态刷新 tools_with_control 跳过: {_dyn_err}")
+
+            return next_state
 
         # 2. 独立测试兜底路径（无完整 ModelRunner 实例时）
         from infra.tool_manager.tool_registry import ToolRegistry

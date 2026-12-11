@@ -193,3 +193,31 @@ def test_delete_accepts_dict_id():
     tid = lst["items"][-1]["id"]
     r = todo("delete", json.dumps([{"id": tid}]))
     assert r["deleted"] == 1
+
+
+def test_clear_action_removes_file():
+    """clear 必须删源文件，而不只是写空列表（否则会话文件继续堆积）"""
+    import os
+    from infra.tool_manager.tools import todo as todo_mod
+    todo("create", json.dumps([{"content": "a"}, {"content": "b"}]), session_id="clr")
+    path = todo_mod._todos_path("clr")
+    assert os.path.exists(path)
+    r = todo("clear", session_id="clr")
+    assert r == {"action": "clear", "deleted": 2}
+    assert not os.path.exists(path)
+    assert todo("list", session_id="clr")["items"] == []
+    assert todo("clear", session_id="clr")["deleted"] == 0  # 幂等
+
+
+def test_session_clear_removes_todo_source(monkeypatch):
+    """清空消息/删除会话走同一清理入口，任务不得复活"""
+    import os
+    import modules.thinking.chat_gateway as cg
+    monkeypatch.setattr("modules.thinking.projections.clear_projections", lambda sid: None, raising=False)
+    monkeypatch.setattr("modules.thinking.context.preview.clear_context_snapshot", lambda sid: None, raising=False)
+    monkeypatch.setattr("modules.thinking.pending_requests.clear", lambda sid: None, raising=False)
+    from infra.tool_manager.tools import todo as todo_mod
+    todo("create", json.dumps([{"content": "别复活"}]), session_id="gone")
+    assert os.path.exists(todo_mod._todos_path("gone"))
+    cg._clear_session_projections("gone")
+    assert not os.path.exists(todo_mod._todos_path("gone"))

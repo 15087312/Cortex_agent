@@ -146,7 +146,7 @@ async def test_hot_cache_expired_recomputes(graph, store, monkeypatch):
     assert first.success
     now = [time.time()]
     monkeypatch.setattr("modules.memory.depth_recall.time.time", lambda: now[0])
-    key = "为什么后果乙:2"
+    key = "为什么后果乙:2:0.2"  # 缓存 key 含 min_confidence（默认取配置）
     s._hot_cache[key] = (first, now[0] - s._hot_cache_ttl - 10)
     second = await s.deep_recall("为什么后果乙", depth_level=2)
     assert second is not first
@@ -369,8 +369,17 @@ def test_causal_relevance_no_event_causal_ids(graph):
     assert s._causal_relevance(ev, {node.id}) >= 0.0
 
 
-def test_causal_relevance_empty_text_with_labels(graph, monkeypatch):
-    """文本为空且节点存在于 get_instance 图 → 429 return 0.0"""
+def test_causal_relevance_empty_text_with_labels(graph, monkeypatch, take_over):
+    """文本为空且节点存在于 get_instance 图 → 429 return 0.0
+
+    全量跑时真实 embedding 可能已被别的测试加载，空文本也会算出高相似度；
+    这里固定 embedding 端口为未加载状态，确保走文本兜底路径。
+    """
+    class _Eng:
+        _loaded = False
+        _attempted = True
+
+    take_over("embedding_engine", lambda: _Eng())
     monkeypatch.setattr("modules.memory.causal_graph.CausalGraph.get_instance",
                         staticmethod(lambda: graph))
     node = CausalNode(label="标签")
@@ -498,3 +507,31 @@ def test_incremental_update_anchor_missing(graph, store):
     s = _sched(graph, store, None)
     s._incremental_update(result, set())
     assert s._update_stats == {"linked": 0, "boosted": 0}
+
+
+async def test_deep_recall_min_confidence_default_uses_setting(graph, store, monkeypatch):
+    """缺省 min_confidence 取 CAUSAL_MIN_CONFIDENCE，不再硬编码 0.2"""
+    import modules.memory.depth_recall as dr
+
+    nodes = _make_chain(graph, ["根因甲", "后果乙"])
+    store.save_event(MemoryEvent(
+        fact="根因甲导致后果乙", keywords=["后果乙"],
+        causal_node_ids=[nodes["后果乙"].id],
+    ))
+    s = _sched(graph, store, FakeRetrieval([]))
+    seen = {}
+
+    def _trace_up(nid, **kw):
+        seen["v"] = kw.get("min_confidence")
+        return []
+
+    monkeypatch.setattr(dr, "_get_min_confidence", lambda: 0.77)
+    monkeypatch.setattr(s._tree, "trace_up", _trace_up)
+    monkeypatch.setattr(s._tree, "trace_down", lambda *a, **k: [])
+
+    await s.deep_recall("为什么后果乙")
+    assert seen["v"] == 0.77
+
+    seen.clear()
+    await s.deep_recall("为什么后果乙", min_confidence=0.33)
+    assert seen["v"] == 0.33

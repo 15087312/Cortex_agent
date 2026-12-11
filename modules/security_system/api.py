@@ -80,8 +80,9 @@ async def get_security_status():
 @router.get("/audit")
 async def get_audit_logs(limit: int = 50):
     """获取审计日志"""
+    safe_limit = max(1, min(1000, int(limit)))
     api = get_security_api()
-    logs = api.get_audit_logs(limit)
+    logs = api.get_audit_logs(safe_limit)
     return {"success": True, "data": {"logs": logs, "count": len(logs)}}
 
 
@@ -91,11 +92,11 @@ async def set_security_switch(
     level: str,
     enable: bool
 ):
-    """设置安全开关"""
+    """设置安全开关（路由已由 require_api_key 鉴权，显式传递 user_auth=True）"""
     api = get_security_api()
     try:
         sec_level = SecurityLevel(level)
-        result = api.set_security_switch(sec_level, enable)
+        result = api.set_security_switch(sec_level, enable, user_auth=True)
         return {"success": True, "data": {"result": result}}
     except ValueError:
         raise AppError(ErrorCode.BAD_REQUEST, f"无效的安全级别: {level}")

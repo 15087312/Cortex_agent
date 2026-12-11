@@ -24,16 +24,6 @@ from modules.memory.event_retrieval import EventRetrieval
 from utils.logger import get_logger
 logger = get_logger(__name__)
 
-# ── 触发词 ──
-_TRIGGER_PATTERNS = [
-    r"为什么", r"原因", r"后果", r"结果", r"规律",
-    r"类似情况", r"如果当时", r"假如", r"否则",
-    r"how it (happened|came about)",
-    r"what (caused|led to|triggered)",
-    r"what (if|would happen)",
-    r"root cause", r"pattern",
-]
-
 # ── 查询意图分类 ──
 _INTENT_PATTERNS: Dict[str, List[str]] = {
     "trace":     [r"为什么", r"原因", r"root cause", r"溯源", r"起因", r"导致", r"造成"],
@@ -93,6 +83,7 @@ def _get_min_event_relevance() -> float:
 
 _intent_cache: Dict[str, Tuple[str, float]] = {}
 _intent_cache_ttl: float = 60.0
+_MAX_INTENT_CACHE: int = 1024
 
 
 # @link:block FnModulesMemoryDepthRecallClassifyIntent_fd14cb = Structure
@@ -104,6 +95,12 @@ def classify_intent(query: str) -> str:
         intent, ts = cached
         if now - ts < _intent_cache_ttl:
             return intent
+    if len(_intent_cache) >= _MAX_INTENT_CACHE:
+        expired = [k for k, (_, ts) in _intent_cache.items() if now - ts >= _intent_cache_ttl]
+        for k in expired:
+            _intent_cache.pop(k, None)
+        while len(_intent_cache) >= _MAX_INTENT_CACHE:
+            _intent_cache.pop(next(iter(_intent_cache)), None)
     q = query.lower()
     for intent, patterns in _INTENT_PATTERNS.items():
         for p in patterns:
@@ -198,13 +195,14 @@ class DepthRecallScheduler:
         retrieval: EventRetrieval = None,
     ):
         self._graph = graph or CausalGraph.get_instance()
-        self._tree = tree or CausalTree(self._graph)
         self._store = store or EventStore.get_instance()
+        self._tree = tree or CausalTree(self._graph, store=self._store)
         self._retrieval = retrieval or EventRetrieval.get_instance()
 
-        # 缓存热门因果树结果
+        # 缓存热门因果树结果（带容量上限）
         self._hot_cache: Dict[str, Tuple[DeepRecallResult, float]] = {}
         self._hot_cache_ttl = _get_hot_cache_ttl()
+        self._max_hot_cache = 256
 
         # 增量更新统计（供日志）
         self._update_stats: Dict[str, int] = {"linked": 0, "boosted": 0}
@@ -221,14 +219,18 @@ class DepthRecallScheduler:
         query: str,
         max_results: int = 10,
         depth_level: int = 1,      # 1=标准, 2=深度
-        min_confidence: float = 0.2,
+        min_confidence: Optional[float] = None,
         task_type: str = "",
     ) -> DeepRecallResult:
         """执行深度回忆（完整的三步闭环）"""
+        # 缺省取用户配置（CAUSAL_MIN_CONFIDENCE）；显式传参保持覆盖权。
+        # 此前硬编码 0.2 导致配置项存在但不生效。
+        if min_confidence is None:
+            min_confidence = _get_min_confidence()
         logger.info(f"[DepthRecall] query='{query}' depth={depth_level}")
 
-        # 热缓存
-        cache_key = f"{query}:{depth_level}"
+        # 热缓存（阈值变化必须让旧缓存失效，否则改配置后仍命中旧结果）
+        cache_key = f"{query}:{depth_level}:{min_confidence}"
         if cache_key in self._hot_cache:
             result, ts = self._hot_cache[cache_key]
             if time.time() - ts < self._hot_cache_ttl:
@@ -303,19 +305,27 @@ class DepthRecallScheduler:
             return self._fallback(query, max_results, "no_causal_chains")
 
         # 补全锚点：溯源链(backward)尾部补锚点、预测链(forward)头部补锚点，
-        # 让单跳因果显示完整路径（如 "人手不足 → 项目延期" 而非孤零零一个节点）
+        # 复制 nodes 避免原地修改缓存中的 CausalChain
         anchor = result.anchor
+        normalized_chains: List[CausalChain] = []
         for c in chains:
+            nodes_copy = list(c.nodes)
             if c.direction == "forward":
-                if c.nodes and c.nodes[0].id != anchor.id:
-                    c.nodes.insert(0, anchor)
-            elif c.nodes and c.nodes[-1].id != anchor.id:
-                c.nodes.append(anchor)
+                if nodes_copy and nodes_copy[0].id != anchor.id:
+                    nodes_copy.insert(0, anchor)
+            elif nodes_copy and nodes_copy[-1].id != anchor.id:
+                nodes_copy.append(anchor)
+            normalized_chains.append(CausalChain(
+                nodes=nodes_copy,
+                edges=list(c.edges),
+                confidence=c.confidence,
+                direction=c.direction,
+            ))
 
         # 按节点序列去重（不同入口可能产出相同链路，避免重复刷屏）
         seen: set = set()
         unique_chains: List[CausalChain] = []
-        for c in chains:
+        for c in normalized_chains:
             key = tuple(n.id for n in c.nodes)
             if key not in seen:
                 seen.add(key)
@@ -342,8 +352,15 @@ class DepthRecallScheduler:
                 involved_node_ids.add(node.id)
         self._incremental_update(result, involved_node_ids)
 
-        # 缓存
-        self._hot_cache[cache_key] = (result, time.time())
+        # 缓存（带容量上限）
+        now_ts = time.time()
+        if len(self._hot_cache) >= self._max_hot_cache:
+            expired = [k for k, (_, ts) in self._hot_cache.items() if now_ts - ts >= self._hot_cache_ttl]
+            for k in expired:
+                self._hot_cache.pop(k, None)
+            while len(self._hot_cache) >= self._max_hot_cache:
+                self._hot_cache.pop(next(iter(self._hot_cache)), None)
+        self._hot_cache[cache_key] = (result, now_ts)
 
         logger.info(
             f"[DepthRecall] 完成: {len(chains)} 因果链, {len(supporting)} 佐证事件"
@@ -653,8 +670,10 @@ class DepthRecallScheduler:
 # @link:block FnModulesMemoryDepthRecallInvalidateCache_b38c16 = Structure
     def invalidate_cache(self, query: str = None):
         if query:
-            self._hot_cache.pop(f"{query}:1", None)
-            self._hot_cache.pop(f"{query}:2", None)
+            # 缓存 key 含 min_confidence 后缀，按前缀失效，避免阈值变化后漏删
+            prefix = f"{query}:"
+            for key in [k for k in self._hot_cache if k.startswith(prefix)]:
+                self._hot_cache.pop(key, None)
         else:
             self._hot_cache.clear()
         self._tree.invalidate_cache()

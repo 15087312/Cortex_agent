@@ -42,15 +42,17 @@ def init_screen_permission():
             import tempfile
             with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
                 tmp = f.name
-            result = subprocess.run(
-                ["screencapture", "-x", "-R", "0,0,1,1", tmp],
-                timeout=3, capture_output=True,
-            )
-            ok = result.returncode == 0 and os.path.getsize(tmp) > 0
             try:
-                os.unlink(tmp)
-            except OSError as _swallowed_err:
-                logger.debug(f"[init_screen_permission] ignored OSError: {_swallowed_err}")
+                result = subprocess.run(
+                    ["screencapture", "-x", "-R", "0,0,1,1", tmp],
+                    timeout=3, capture_output=True,
+                )
+                ok = result.returncode == 0 and os.path.getsize(tmp) > 0
+            finally:
+                try:
+                    os.unlink(tmp)
+                except OSError as _swallowed_err:
+                    logger.debug(f"[init_screen_permission] ignored OSError: {_swallowed_err}")
             SCREENSHOT_ENABLED = ok
         except Exception:
             SCREENSHOT_ENABLED = False
@@ -66,23 +68,63 @@ def init_screen_permission():
 _DAEMON_PROC = None
 _daemon_lock = threading.Lock()
 _daemon_checked = False
+_MIN_DAEMON_VERSION = 2
+
+
+def _retire_outdated_daemon() -> None:
+    """若 socket 上存在旧版（< _MIN_DAEMON_VERSION）常驻截图 daemon，平滑替换以免长期拖慢取帧。"""
+    try:
+        from utils.screen_capture_daemon_client import (
+            SOCKET_PATH,
+            get_daemon_info,
+            request_shutdown,
+        )
+        info = get_daemon_info(timeout=1.0)
+        if not info:
+            return
+        ver = int(info.get("version") or 1)
+        if ver >= _MIN_DAEMON_VERSION:
+            return
+        old_pid = info.get("pid")
+        logger.info(f"[屏幕截图] 检测到旧版截图 daemon (pid={old_pid}, v{ver} < v{_MIN_DAEMON_VERSION})，准备平滑升级")
+        if not request_shutdown(timeout=1.0) and isinstance(old_pid, int) and old_pid > 1 and old_pid != os.getpid():
+            # v1 daemon 未实现 shutdown RPC：校验命令行确为 screen_capture_daemon.py 后发送 SIGTERM
+            import signal
+            import subprocess
+            try:
+                ps = subprocess.run(
+                    ["ps", "-p", str(old_pid), "-o", "command="],
+                    capture_output=True, text=True, timeout=2,
+                )
+                if "screen_capture_daemon.py" in (ps.stdout or ""):
+                    os.kill(old_pid, signal.SIGTERM)
+            except Exception as e:
+                logger.debug(f"[_retire_outdated_daemon] 终止旧 daemon 失败: {e}")
+        # 等待旧 socket 释放（最多 1.5s）
+        import time
+        for _ in range(15):
+            if not os.path.exists(SOCKET_PATH):
+                break
+            time.sleep(0.1)
+    except Exception as e:
+        logger.debug(f"[_retire_outdated_daemon] 忽略异常: {e}")
 
 
 # @link:block FnUtilsScreenCaptureEnsureDaemonRunning_8f9c2b = Structure
 def ensure_daemon_running() -> bool:
     """确保常驻截图 daemon 在运行。
 
-    启动一次后按需保活：daemon 退出（或 socket 消失）时自动拉起。
-    macOS 上 daemon 继承本进程归属（如 PyCharm），屏幕录制权限只需授权一次。
-    失败（如平台不支持/启动异常）静默回退，不影响本地截图。
+    启动一次后按需保活：daemon 退出（或 socket 消失）时自动拉起；
+    发现旧版 daemon 占用 socket 时自动平滑替换到新版（原生 Quartz 引擎）。
     """
     global _DAEMON_PROC, _daemon_checked
     if sys.platform != "darwin":
         return False
     with _daemon_lock:
-        # 已在运行（进程活着 + socket 存在）→ 直接复用
+        # 已在运行（进程活着）→ 直接复用
         if _DAEMON_PROC is not None and _DAEMON_PROC.poll() is None:
             return True
+        _retire_outdated_daemon()
         try:
             import subprocess
             daemon_path = os.path.join(
@@ -161,9 +203,8 @@ def capture_screen(max_width: int = 1280) -> Optional[str]:
 
 # @link:block FnUtilsScreenCaptureGrabImage_e91cf0 = Structure
 def _grab_image(max_width: int, region: tuple = None):
-    """抓取并处理图像（缩放/裁剪）。macOS 跳过 ImageGrab。"""
+    """抓取并处理图像（缩放/裁剪）。macOS 跳过 ImageGrab（X11 报错）与废弃的 Quartz。"""
     if sys.platform == "darwin":
-        # ImageGrab 在 macOS 无 X11，会打印 could not create image from display
         try:
             img = _try_screencapture()
         except Exception:

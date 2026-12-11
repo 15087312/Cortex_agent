@@ -152,15 +152,6 @@ class KnowledgeStore:
                     cls._instance = cls(**kwargs)
         return cls._instance
 
-# @link:block FnModulesKnowledgeStoreResetInstance_fb7ead = Structure
-    @classmethod
-    def reset_instance(cls) -> None:
-        """释放单例（切换配置 / 测试隔离用）"""
-        with cls._instance_lock:
-            if cls._instance is not None:
-                cls._instance.close()
-            cls._instance = None
-
 # @link:block FnModulesKnowledgeStoreClose_5a5e3f = Structure
     def close(self) -> None:
         with self._write_lock:
@@ -586,18 +577,19 @@ class KnowledgeStore:
         import numpy as np
         import faiss
         try:
-            idx = self._ensure_index(len(vector))
-            if idx is None or idx.ntotal == 0:
-                return []
-            q = np.array([vector], dtype=np.float32)
-            faiss.normalize_L2(q)
-            scores, labels = idx.search(q, min(top_k, idx.ntotal))
-            out = []
-            for score, label in zip(scores[0], labels[0]):
-                cid = self._id_map.get(str(int(label))) if label >= 0 else None
-                if cid:
-                    out.append((cid, float(score)))
-            return out
+            with self._write_lock:
+                idx = self._ensure_index(len(vector))
+                if idx is None or idx.ntotal == 0:
+                    return []
+                q = np.array([vector], dtype=np.float32)
+                faiss.normalize_L2(q)
+                scores, labels = idx.search(q, min(top_k, idx.ntotal))
+                out = []
+                for score, label in zip(scores[0], labels[0]):
+                    cid = self._id_map.get(str(int(label))) if label >= 0 else None
+                    if cid:
+                        out.append((cid, float(score)))
+                return out
         except Exception as e:
             logger.warning(f"[knowledge] 向量检索失败: {e}")
             return []
@@ -625,8 +617,8 @@ class KnowledgeStore:
                 ).fetchall()
                 return [(r["chunk_id"], -float(r["s"])) for r in rows]
             except sqlite3.Error as e:
-                logger.debug(f"[knowledge] FTS 查询失败，降级: {e}")
-                self._fts = False
+                # 瞬时错误（如查询语法/锁超时）只对本次查询降级，不永久关闭 FTS5
+                logger.debug(f"[knowledge] FTS 查询失败，本次降级为词项交集: {e}")
 
         # 降级：词项交集打分
         conds = " OR ".join(["terms LIKE ?"] * len(terms))

@@ -18,6 +18,17 @@ def graph(tmp_path):
 
 
 @pytest.fixture
+def no_embedding_loaded(take_over):
+    """隔离重量级 embedding 模型：全量跑时它可能被别的测试加载，
+    导致'空文本'用例意外走向量路径（相似度 ~1.0）而非文本兜底路径。"""
+    class _Eng:
+        _loaded = False
+        _attempted = True
+
+    take_over("embedding_engine", lambda: _Eng())
+
+
+@pytest.fixture
 def store(tmp_path):
     return EventStore(
         db_path=str(tmp_path / "mem.db"),
@@ -238,7 +249,7 @@ def test_causal_relevance_no_labels(graph):
     assert scheduler._causal_relevance(ev, {"nope"}) == 0.0
 
 
-def test_causal_relevance_empty_text(graph):
+def test_causal_relevance_empty_text(graph, no_embedding_loaded):
     node = CausalNode(label="标签")
     graph.save_node(node)
     ev = MemoryEvent(fact="", thought="", lesson="", keywords=[])

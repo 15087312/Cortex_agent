@@ -91,7 +91,9 @@ class PromptComposer:
             try:
                 from config.settings import settings as _s
                 override = _s.get_system_override(req.role)
-            except Exception:
+            except Exception as e:
+                # 用户配置的 system override 被静默丢弃 → LLM 按默认提示词运行
+                logger.warning(f"[PromptComposer] 读取 role={req.role} 的系统提示词覆盖失败: {e}", exc_info=True)
                 override = ""
         if override:
             return override
@@ -125,8 +127,8 @@ class PromptComposer:
                 custom = get_identities().get(role_key)
                 if custom:
                     data = custom
-            except Exception as _swallowed_err:
-                logger.debug(f"[_get_role] ignored Exception: {_swallowed_err}")
+            except Exception as e:
+                logger.warning(f"[_get_role] 自定义身份读取失败 role={role_key}: {e}", exc_info=True)
         expertise = data.get("expertise", []) or []
         if isinstance(expertise, str):
             expertise = [s.strip() for s in expertise.split(",") if s.strip()]

@@ -287,11 +287,11 @@ class DiskCache:
     def get_stats(self) -> dict:
         """获取缓存统计"""
         try:
-            if self._cache:
-                stats = self._cache.statistics()
+            if self._cache is not None:
+                hits, misses = self._cache.stats()
                 return {
-                    "hits": stats.get("hits", 0),
-                    "misses": stats.get("misses", 0),
+                    "hits": hits,
+                    "misses": misses,
                     "size": self._cache.volume(),
                     "connected": True,
                     "mode": "diskcache"

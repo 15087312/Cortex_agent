@@ -56,20 +56,16 @@ def test_detect_api_with_key_openai(monkeypatch):
     assert inst._detect_available_model() == "openai"
 
 
-def test_detect_unknown_backend_falls_back_to_local(monkeypatch):
-    """未知 VISION_BACKEND 值容错回退到本地检测，不直接判死"""
-    import sys
+def test_detect_local_backend_ignored_cloud_only(monkeypatch):
+    """本地视觉模型已移除：即使旧配置残留 VISION_BACKEND='local'，有云端 Key 走 openai，无 Key 返回 unavailable。"""
     inst = _fresh()
     from config.settings import settings
-    monkeypatch.setattr(settings, "VISION_BACKEND", "不存在的后端")
+    monkeypatch.setattr(settings, "VISION_BACKEND", "local")
     monkeypatch.setattr(settings, "VISION_API_KEY", "")
     monkeypatch.setattr(settings, "OPENAI_API_KEY", "")
-    monkeypatch.setattr(settings, "VISION_LOCAL_MODEL", "")
-    # 不真实加载 mlx_vlm/transformers/llava：会拉起 torch 等重库，与已加载的
-    # faiss/onnxruntime 双 OpenMP 冲突 → 测试进程 GIL 死锁（整批随机挂起）。
-    for m in ("mlx_vlm", "transformers", "llava", "qwen_vl_utils"):
-        monkeypatch.setitem(sys.modules, m, None)
     assert inst._detect_available_model() == "unavailable"
+    monkeypatch.setattr(settings, "VISION_API_KEY", "sk-cloud")
+    assert inst._detect_available_model() == "openai"
 
 
 # ── _analyze_openai base_url 归一化（§26 回归）──────────────────────────────
@@ -177,86 +173,15 @@ def test_analyze_unavailable_returns_error():
 
 def test_analyze_qwen_vl(monkeypatch):
     import asyncio
-    inst = _fresh()
-    inst.model_type = "qwen_vl"
-    inst._initialized = True
-    inst._device = "cpu"
+# ── 仅云端视觉：显式传非法本地后端类型应明确拒绝 ─────────────────────────
 
-    class FakeProc:
-        def apply_chat_template(self, *a, **k):
-            return "tpl"
-        def __call__(self, *a, **k):
-            class _In(dict):
-                input_ids = ["ids"]
-                def __init__(self, **kw):
-                    super().__init__(kw)
-                def to(self, d):
-                    return self
-            return _In()
-
-    class FakeModel:
-        def generate(self, **k):
-            class Out:
-                def __len__(self):
-                    return 5
-            return [[1, 2, 3]]
-
-    inst.processor = FakeProc()
-    inst.model = FakeModel()
-
-    import modules.thinking  # noqa
-    # batch_decode 需要返回 "描述"
-    def fake_decode(ids, **k):
-        return ["一张测试图片"]
-    inst.processor.batch_decode = fake_decode
-
-    # 不真实加载 torch/qwen_vl_utils（conftest 已全局拦截，避免测试进程 GIL 死锁）
-    import sys
-    import types
-    fake_torch = types.ModuleType("torch")
-    class _NG:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-    fake_torch.no_grad = lambda: _NG()
-    monkeypatch.setitem(sys.modules, "torch", fake_torch)
-    fake_qvu = types.ModuleType("qwen_vl_utils")
-    fake_qvu.process_vision_info = lambda messages: ([], [])
-    monkeypatch.setitem(sys.modules, "qwen_vl_utils", fake_qvu)
-
-    import infra.data_process.core.image_analyzer as ia_mod
-    r = asyncio.run(inst._analyze_qwen_vl(_png_bytes(), "描述"))
-    assert "一张测试图片" in r["description"]
-
-
-# ── 本地视觉：_analyze_mlx_vlm（mock mlx_vlm）──────────────────────────────
-
-def test_analyze_mlx_vlm(monkeypatch):
+def test_initialize_rejects_removed_local_backends():
     import asyncio
-    import sys as _sys
-    import types
-    inst = _fresh()
-    inst.model_type = "mlx_vlm"
-    inst._initialized = True
-    inst._mlx_model_name = "fake-model"
-    inst._mlx_config = None
-
-    mlx_mod = types.ModuleType("mlx_vlm")
-    mlx_mod.load = lambda n: None
-    mlx_mod.generate = lambda *a, **k: types.SimpleNamespace(text="视觉描述内容")
-    inst._mlx_generate = mlx_mod.generate
-    mlx_mod.utils = types.ModuleType("mlx_vlm.utils")
-    mlx_mod.utils.load_config = lambda n: {}
-    mlx_mod.prompt_utils = types.ModuleType("mlx_vlm.prompt_utils")
-    mlx_mod.prompt_utils.apply_chat_template = lambda *a, **k: "tpl"
-    monkeypatch.setitem(_sys.modules, "mlx_vlm", mlx_mod)
-    monkeypatch.setitem(_sys.modules, "mlx_vlm.utils", mlx_mod.utils)
-    monkeypatch.setitem(_sys.modules, "mlx_vlm.prompt_utils", mlx_mod.prompt_utils)
-
-    r = asyncio.run(inst._analyze_mlx_vlm(_png_bytes(), "描述"))
-    assert "视觉描述内容" in r["description"]
+    for removed in ("mlx_vlm", "qwen_vl", "llava"):
+        inst = _fresh()
+        inst.model_type = removed
+        with pytest.raises(ValueError):
+            asyncio.run(inst.initialize())
 
 
 # ── detect_ui_elements 降级 ────────────────────────────────────────────────

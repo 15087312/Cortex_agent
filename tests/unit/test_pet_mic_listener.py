@@ -107,15 +107,14 @@ def test_short_noise_burst_is_dropped(monkeypatch):
 
 
 def test_onset_needs_three_consecutive_frames(monkeypatch):
-    starts = []
-    listener = _listener(on_speech_start=lambda: starts.append(1))
-    # 断续的两帧响 → 不算开口
+    listener = _listener()
+    # 断续的两帧响 → 不算开口，也不会入队；连续 3 帧响 → 进入候选说话状态并在静音后入队
     _run(
         listener,
         [QUIET, LOUD, QUIET, LOUD, QUIET] + [LOUD] * 11 + SILENCE_TAIL,
         monkeypatch,
     )
-    assert starts == [1]
+    assert len(_queued(listener)) == 1
 
 
 def test_speech_start_callback_error_does_not_kill_capture(monkeypatch):
@@ -342,10 +341,23 @@ def _asr_listener():
     return listener
 
 
+def _allow_owner_vp(monkeypatch):
+    monkeypatch.setattr(
+        "modules.perception.voiceprint_gate.evaluate_voiceprint",
+        lambda *a, **kw: {
+            "enabled": True, "allowed": True, "identified": True, "is_owner": True,
+            "speaker": "主人", "role": "owner", "similarity": 0.92, "reason": "owner_matched",
+        },
+    )
+
+
 def test_asr_loop_transcribes_and_reports(monkeypatch):
     heard = []
+    starts = []
     listener = _asr_listener()
     listener._on_utterance = heard.append
+    listener._on_speech_start = lambda: starts.append(1)
+    _allow_owner_vp(monkeypatch)
     monkeypatch.setattr(
         "modules.desktop_pet.voice.asr.transcribe_pcm", lambda pcm, **kw: "把灯关掉"
     )
@@ -355,6 +367,7 @@ def test_asr_loop_transcribes_and_reports(monkeypatch):
     listener._asr_loop()
 
     assert heard == ["把灯关掉"]
+    assert starts == [1]
     assert listener._heard_anything is True
     assert listener.state == "idle"
 
@@ -363,6 +376,7 @@ def test_asr_loop_swallows_backend_errors(monkeypatch):
     heard = []
     listener = _asr_listener()
     listener._on_utterance = heard.append
+    _allow_owner_vp(monkeypatch)
 
     def boom(pcm, **kw):
         raise RuntimeError("whisper down")
@@ -377,6 +391,7 @@ def test_asr_loop_swallows_backend_errors(monkeypatch):
 
 def test_asr_loop_survives_callback_error(monkeypatch):
     listener = _asr_listener()
+    _allow_owner_vp(monkeypatch)
 
     def boom(text):
         raise RuntimeError("engine gone")
@@ -394,6 +409,7 @@ def test_asr_loop_survives_callback_error(monkeypatch):
 def test_asr_loop_drains_queue_before_exit(monkeypatch):
     """_running=False 后不能立刻丢队列里剩下的音频"""
     listener = _asr_listener()
+    _allow_owner_vp(monkeypatch)
     calls = []
     monkeypatch.setattr(
         "modules.desktop_pet.voice.asr.transcribe_pcm",

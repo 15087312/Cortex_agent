@@ -10,9 +10,12 @@ caffeinate（utils.power）等常驻子进程此前只有模块内句柄、退�
 「卫星进程绑定后端」互补：登记表覆盖后端直接拉起的子进程，watchdog 覆盖
 外部拉起的卫星进程。
 """
+import logging
 import subprocess
 import threading
 from typing import List, Optional, Tuple
+
+logger = logging.getLogger("process_registry")
 
 _lock = threading.Lock()
 _children: List[Tuple[str, subprocess.Popen]] = []
@@ -55,8 +58,18 @@ def shutdown_all_children(timeout: float = 3.0) -> None:
                     proc.wait(timeout=timeout)
                 except subprocess.TimeoutExpired:
                     proc.kill()
-        except Exception:
+                    try:
+                        proc.wait(timeout=1.0)
+                    except (subprocess.TimeoutExpired, OSError):
+                        pass
+        except Exception as e:
+            logger.warning(f"终止子进程 {name} 失败: {e}", exc_info=True)
             try:
                 proc.kill()
-            except Exception:
-                pass
+                try:
+                    proc.wait(timeout=1.0)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+            except Exception as e2:
+                # 连 SIGKILL 都失败 = 进程很可能残留，必须 error 级告警
+                logger.error(f"子进程 {name} 无法杀死，可能残留: {e2}", exc_info=True)

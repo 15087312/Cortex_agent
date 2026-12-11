@@ -42,7 +42,6 @@ class Settings(BaseSettings):
         "EXECUTION_MODE",
         "WORKSPACE_DIR", # 工作区目录（空字符串 = 不限制；非空 = 限制文件/命令操作在该目录内）
         "CORTEX_MODE",   # 对话模式: agent(智能体) / chatonly(纯对话)
-        "THINKING_ENGINE_MODE", # 思考内核引擎: continuous(传统循环) / workflow(工作流状态图)
         "USER_NAME",     # 用户称呼（大模型如何称呼用户）
         "USER_LANGUAGE", # 用户界面语言（AI 回复语言跟随此设置）
 
@@ -62,6 +61,7 @@ class Settings(BaseSettings):
         "PERSONA_PROMPTS",# 自定义人设提示词（JSON: {role: prompt}）
         "SYSTEM_PROMPT_OVERRIDES",  # 完整系统提示词覆盖（JSON: {role: prompt}，高级设置）
         "OUTPUT_TTS_ENABLED",    # TTS 语音输出总开关
+        "PET_TTS_VOICE",         # 桌宠 Kokoro 音色: female=晓艺 / male=云析 / 直接写 voice id
         "CHAT_CONTEXT_MAX_MESSAGES", # 会话上下文最大消息条数
         "CHAT_CONTEXT_MAX_TOKENS",   # 会话上下文最大 Token 数
         "CHAT_SUMMARY_TRIGGER_TOKENS", # 触发自动总结的上下文 Token 阈值
@@ -111,16 +111,17 @@ class Settings(BaseSettings):
         # ── 声纹识别 ──
         "VOICEPRINT_ENABLED", "VOICEPRINT_THRESHOLD", "VOICEPRINT_AUTO_REGISTER",
 
-        # ── 视觉模型 ──
+        # ── 视觉模型与本地模型开机预加载 ──
         "VISION_BACKEND", "VISION_API_FORMAT", "VISION_API_URL", "VISION_API_KEY",
-        "VISION_API_MODEL", "VISION_LOCAL_MODEL", "VISION_MLX_MODEL",
+        "VISION_API_MODEL",
+        "EMBEDDING_PRELOAD_ON_STARTUP",
         "CHAT_IMAGE_MODE",
 
         # ── 桌面宠物 ──
         "DESKTOP_PET_ENABLED",
 
         # ── 通用/桌面端设置（持久化到 settings.json，供桌面端消费）──
-        "LAUNCH_AT_STARTUP", "PREVENT_SLEEP", "SHOW_FILENAME_IN_GALLERY",
+        "LAUNCH_AT_STARTUP", "PREVENT_SLEEP",
         "ALLOW_GEOLOCATION", "SHORTCUT_KEYS", "STORAGE_PATH",
 
         # ── 视频识别（图片视觉模型 + ffmpeg 分段采样）──
@@ -248,32 +249,26 @@ class Settings(BaseSettings):
 
 
 
-    # 视觉模型配置
-    # VISION_BACKEND: 后端选择 — api / local
-    #   api:           云端 API（OpenAI / DashScope / 兼容接口）
-    #   local:         本地模型（从 data/models/vision/ 自动检测）
-    VISION_BACKEND: str = "local"
+    # 视觉模型配置（仅支持云端 API，不再加载本地视觉模型）
+    VISION_BACKEND: str = "api"
     VISION_API_URL: str = ""                       # 视觉 API 地址（留空则复用 OPENAI_API_BASE_URL）
     VISION_API_KEY: str = ""                       # 视觉 API Key（留空则复用 OPENAI_API_KEY）
     VISION_API_FORMAT: str = ""                    # API 格式: openai / dashscope / 留空自动检测
-    VISION_API_MODEL: str = ""                     # 云端视觉模型名（如 gpt-4o, qwen-vl-max）
-    VISION_LOCAL_MODEL: str = ""                   # 本地模型路径（留空自动检测）
-    VISION_MLX_MODEL: str = ""                     # MLX 模型名（保留兼容，不再使用）
+    VISION_API_MODEL: str = ""                     # 云端视觉模型名（如 gpt-4o, deepseek/deepseek-v4.1-flash）
 
     # 对话图片处理模式:
-    #   "describe": 用独立视觉模型（ImageAnalyzer）把图片转成文字描述注入上下文（默认）
-    #   "direct":   图片直接附给大模型（要求总指挥 LARGE_MODEL 本身是多模态模型）
+    #   当视觉 API 与文本 API 一致时，自动按标准多模态格式随文本消息一起发送；
+    #   当视觉 API 与文本 API 不一致时，仅保留按需视觉工具，对话上传图片按本配置处理（describe/direct）。
     CHAT_IMAGE_MODE: str = "describe"
 
-    # 默认模型名（不建议修改，优先用上面的 VISION_* 配置）
+    # 默认视觉模型名回退（优先用上面的 VISION_API_MODEL）
     IMAGE_MODEL_NAME: str = ""
-    QWEN_VL_MODEL_NAME: str = "Qwen/Qwen2-VL-2B-Instruct"  # 本地视觉模型（transformers 路径）
-    QWEN_VL_MLX_MODEL_NAME: str = "mlx-community/Qwen2-VL-7B-Instruct-4bit"  # Apple Silicon MLX 路径
 
     # Embedding/RAG 配置
     EMBEDDING_MODEL: str = "paraphrase-multilingual-MiniLM-L12-v2"
     EMBEDDING_CACHE_FOLDER: str = "data/memory/embeddings/models"
     EMBEDDING_LOCAL_FILES_ONLY: bool = False
+    EMBEDDING_PRELOAD_ON_STARTUP: bool = True  # True=启动时后台预加载 Embedding；False=按需首次检索再加载（省 ~500MB 启动内存）
     EMBEDDING_PRELOAD_BLOCKING: bool = False  # False=后台异步预热（大幅提速冷启动）；True=阻塞等待加载完成
     HF_MIRROR: str = ""
 
@@ -318,6 +313,25 @@ class Settings(BaseSettings):
     # 系统配置
     # Q-9: Require explicit environment configuration in production
     APP_ENV: str = "development"
+
+    # ── 可观测性（OpenTelemetry GenAI 规范 + 本地 SQLite Trace 瀑布库）──
+    OBSERVABILITY_TRACE_ENABLED: bool = True
+    OBSERVABILITY_TRACE_DB_PATH: str = str(Path(__file__).resolve().parents[1] / "data" / "traces.db")
+    OTEL_EXPORTER_OTLP_ENDPOINT: str = ""
+
+    # ── Context Engineering / Prompt Caching & Observation Masking ──
+    PROMPT_CACHE_PREFIX_STABLE: bool = True
+    PROMPT_CACHE_ANTHROPIC_EPHEMERAL: bool = True
+    OBSERVATION_MASKING_ENABLED: bool = True
+    OBSERVATION_MASKING_THRESHOLD_CHARS: int = 4096
+
+    # ── 安全护栏（默认兼容本机回环；非回环未配 Key 强制 fail-closed）──
+    AUTH_FAIL_CLOSED: bool = False
+    PLUGIN_AUTHORING_HTTP_ENABLED: bool = False
+    EXEC_SANDBOX_MODE: str = "host"                 # host（本机默认）/ docker（无网只读隔离容器）
+    EXEC_SANDBOX_DOCKER_IMAGE: str = "python:3.11-slim"
+    WRITE_IDEMPOTENCY_ENABLED: bool = True
+    WRITE_IDEMPOTENCY_TTL_SECONDS: int = 300
     DEBUG: bool = False
     LOG_LEVEL: str = "INFO"
     MAX_WORKERS: int = 10
@@ -334,13 +348,6 @@ class Settings(BaseSettings):
     # "agent":    完整多模型编排路线（默认，走 modules/thinking/api_stream）
     # "chatonly": 简化单模型对话路线（走 backend/，懒加载，不影响其他模块）
     CORTEX_MODE: str = "agent"
-
-    # 思考内核引擎模式 — 由 ModelRunner 在初始化思考循环时读取
-    # "continuous": 经典多轮短思考命令式循环 (ContinuousThinker)
-    # "workflow":   状态图与事件流式工作流内核 (WorkflowThinker，已全面作为默认引擎)
-    THINKING_ENGINE_MODE: str = "workflow"
-
-    # 安全审查模式: "llm"=安全专家LLM审批, "user"=用户手动审批, "auto"=LLM可用时用LLM否则拒绝
 
     # 上下文窗口配置
     # CONTEXT_WINDOW_SIZE: 大模型上下文窗口大小（token 数）
@@ -449,20 +456,6 @@ class Settings(BaseSettings):
         except Exception:
             return ""
 
-    # @link:block Settings_SetPersona = Guard
-    def set_persona(self, role: str, prompt: str) -> str:
-        """设置指定角色的自定义人设（prompt 为空则清除），写入 ~/.cortex/personas.yaml"""
-        prompt = (prompt or "").strip()
-# @link:block FnConfigSettingsM_350ac0 = Structure
-        def _m(data):
-            personas = data.setdefault("personas", {})
-            if prompt:
-                personas[role] = prompt
-            else:
-                personas.pop(role, None)
-            return personas.get(role, "")
-        return self._modify_personas_yaml(_m)
-
 # @link:block FnConfigSettingsComposePersona_fbfdbf = Structure
     @staticmethod
     def _compose_persona(personality: str, speaking_style: str = "",
@@ -549,20 +542,6 @@ class Settings(BaseSettings):
                 "persona": personas.get(role, ""),
                 "system_override": (data.get("system_overrides", {}).get(role) or "").strip(),
             }
-        return self._modify_personas_yaml(_m)
-
-    # @link:block Settings_SetSystemOverride = Guard
-    def set_system_override(self, role: str, prompt: str) -> str:
-        """设置指定角色的完整系统提示词覆盖（prompt 为空则清除），写入 yaml"""
-        prompt = (prompt or "").strip()
-# @link:block FnConfigSettingsM_3f0736 = Structure
-        def _m(data):
-            overrides = data.setdefault("system_overrides", {})
-            if prompt:
-                overrides[role] = prompt
-            else:
-                overrides.pop(role, None)
-            return overrides.get(role, "")
         return self._modify_personas_yaml(_m)
 
 # @link:block FnConfigSettingsGetRoleTools_871fa3 = Structure
@@ -710,8 +689,9 @@ class Settings(BaseSettings):
         try:
             import modules.thinking.identity as _ident
             _ident._merged_identities = None
-        except Exception as _swallowed_err:
-            logger.debug(f"[_invalidate_identity_cache] ignored Exception: {_swallowed_err}")
+        except Exception as e:
+            # YAML 已写入但缓存没失效 → 新 agent/persona 要重启才生效
+            logger.warning(f"[_invalidate_identity_cache] 身份缓存未失效，本次变更可能不生效: {e}", exc_info=True)
 
 # @link:block FnConfigSettingsSetAgentActive_86c624 = Structure
     def set_agent_active(self, role: str, active: bool) -> None:
@@ -720,22 +700,6 @@ class Settings(BaseSettings):
         def _m(data):
             active_map = data.setdefault("agent_active", {})
             active_map[role] = active
-        self._modify_personas_yaml(_m)
-        self._invalidate_identity_cache()
-
-# @link:block FnConfigSettingsDeactivateSameTier_5286ed = Structure
-    def deactivate_same_tier(self, role: str, tier: str, builtin_roles: dict) -> None:
-        """同层只保留一个激活：停用同层其他 agent（总指挥层专用）"""
-# @link:block FnConfigSettingsM_97e529 = Structure
-        def _m(data):
-            active_map = data.setdefault("agent_active", {})
-            for key, info in builtin_roles.items():
-                if key != role and info.get("tier") == tier:
-                    active_map[key] = False
-            # 自定义 agent
-            for ca in data.get("custom_agents", {}).values():
-                if isinstance(ca, dict) and ca.get("role") != role and ca.get("tier") == tier:
-                    active_map[ca["role"]] = False
         self._modify_personas_yaml(_m)
         self._invalidate_identity_cache()
 
@@ -774,13 +738,6 @@ class Settings(BaseSettings):
             # presets = {id: {name, personas, ...}}；按 key 迭代（旧代码对 values() 的 dict 解包会 500）
             return [{"id": pid, **preset} for pid, preset in presets.items()] if presets else []
         return []
-
-# @link:block FnConfigSettingsGetPersonaPreset_acebf9 = Structure
-    def get_persona_preset(self, preset_id: str) -> Optional[dict]:
-        """获取指定人设预设"""
-        data = self._load_personas_yaml()
-        preset = data.get("persona_presets", {}).get(preset_id)
-        return preset if isinstance(preset, dict) else None
 
 # @link:block FnConfigSettingsSavePersonaPreset_b37cbc = Structure
     def save_persona_preset(self, preset_id: str, name: str, personas: dict) -> dict:
@@ -945,17 +902,63 @@ class Settings(BaseSettings):
         # 不可达：elif 条件是恒真式（A or A'），保留作防御
         return self.IMAGE_MODEL_NAME  # pragma: no cover
 
-# @link:block FnConfigSettingsEffectiveVisionLocalModel_b04f16 = Structure
-    @property
-    def effective_vision_local_model(self) -> str:
-        """本地 transformers 模型名（VISION_LOCAL_MODEL → QWEN_VL_MODEL_NAME）"""
-        return self.VISION_LOCAL_MODEL or self.QWEN_VL_MODEL_NAME
+# @link:block FnConfigSettingsVisionMatchesTextApi_4e81d2 = Structure
+    def vision_matches_text_api(
+        self,
+        tier: str = "large",
+        *,
+        api_url: str = "",
+        api_key: str = "",
+        model_name: str = "",
+    ) -> bool:
+        """判断云端视觉 API 与指定文本模型 API 是否为同一服务与同一模型。
 
-# @link:block FnConfigSettingsEffectiveVisionMlxModel_b8cd3d = Structure
-    @property
-    def effective_vision_mlx_model(self) -> str:
-        """MLX 模型名（VISION_MLX_MODEL → QWEN_VL_MLX_MODEL_NAME）"""
-        return self.VISION_MLX_MODEL or self.QWEN_VL_MLX_MODEL_NAME
+        - 一致时：图片/截图可直接随文本消息按标准多模态格式（image_url / image）一并发送，
+          无需单独再调一次视觉模型。
+        - 不一致时：不再自动调用视觉模型，仅保留按需工具（如 understand_screen）。
+        """
+        def _norm_url(u: str) -> str:
+            s = (u or "").strip().rstrip("/").lower()
+            for suffix in ("/chat/completions", "/messages", "/responses"):
+                if s.endswith(suffix):
+                    s = s[: -len(suffix)].rstrip("/")
+            return s
+
+        def _norm_key(k: str) -> str:
+            s = (k or "").strip()
+            if s.lower().startswith("bearer "):
+                s = s[7:].strip()
+            return s
+
+        def _norm_model(m: str) -> str:
+            return (m or "").strip().lower()
+
+        v_url = _norm_url(self.effective_vision_api_url)
+        v_key = _norm_key(self.effective_vision_api_key)
+        v_model = _norm_model(self.effective_vision_api_model)
+        if not (v_url and v_key and v_model):
+            return False
+
+        tier_map = {
+            "large": "large", "orchestrator": "large",
+            "medium": "supervisor", "supervisor": "supervisor",
+            "small": "expert", "expert": "expert",
+        }
+        norm_tier = tier_map.get(str(tier or "large").lower(), "large")
+        base = self.resolve_model_tier(norm_tier)
+        fallback_url = base.get("base_url") or self.OPENAI_API_BASE_URL or ""
+        fallback_key = base.get("api_key") or self.OPENAI_API_KEY or ""
+        fallback_model = base.get("model") or ""
+        if api_url or api_key or model_name:
+            t_url = _norm_url(api_url or fallback_url)
+            t_key = _norm_key(api_key or fallback_key)
+            t_model = _norm_model(model_name or fallback_model)
+        else:
+            t_url = _norm_url(fallback_url)
+            t_key = _norm_key(fallback_key)
+            t_model = _norm_model(fallback_model)
+
+        return bool(t_url and t_key and t_model and v_url == t_url and v_key == t_key and v_model == t_model)
 
 # @link:block FnConfigSettingsValidateServerPort_793d8c = Structure
     @field_validator("SERVER_PORT")
@@ -1075,8 +1078,8 @@ class Settings(BaseSettings):
     PERCEPTION_ENABLED: bool = True
 
     # ── 被动感知（环境数据采集） ──────────────────────────
-    # 负责从环境中采集原始数据：截图、OCR、对话监控、语音
-    PERCEPTION_SCREEN_ENABLED: bool = True             # 屏幕感知（帧差+OCR+UI+窗口）
+    # 负责从环境中采集原始数据：窗口切换、对话监控、语音
+    PERCEPTION_SCREEN_ENABLED: bool = True             # 屏幕窗口感知（1Hz 活动窗口检测）
     PERCEPTION_MCP_ENABLED: bool = True                # MCP 资源感知（通过 MCP 协议获取外部数据）
     PERCEPTION_VOICE_ENABLED: bool = False             # 语音感知（麦克风+Whisper STT）
     PERCEPTION_VOICE_MODE: str = "hotkey"              # 语音触发模式: hotkey=热键开关 / wakeword=唤醒词监听
@@ -1097,6 +1100,10 @@ class Settings(BaseSettings):
     PERCEPTION_VOICE_API_KEY: str = ""                 # 云端 STT API Key
     PERCEPTION_VOICE_API_URL: str = ""                 # 云端 STT 地址（留空用 https://api.openai.com/v1/audio/transcriptions）
     PERCEPTION_VOICE_API_MODEL: str = ""               # 云端 STT 模型名（留空用 whisper-1）
+
+    # ── 文件变化感知 ────────────────────────────────
+    PERCEPTION_FILE_WATCH_DIRS: str = ""               # 逗号分隔；空 = 监听项目根目录
+    PERCEPTION_FILE_WATCH_INTERVAL: float = 2.0        # 轮询间隔（秒）
 
     # ── 实时语音（全双工） ──────────────────────────
     PERCEPTION_VOICE_REALTIME: bool = False             # 实时语音总开关（true=全双工管线替代半双工 VoiceDetector）
@@ -1152,6 +1159,10 @@ class Settings(BaseSettings):
     OUTPUT_TTS_API_MODEL: str = ""                       # 云端 TTS 模型名（留空用 tts-1）
     OUTPUT_TTS_API_VOICE: str = ""                       # 云端 TTS 音色（留空用 alloy）
 
+    # 桌宠本地 TTS 音色（Kokoro 中文 voice）：female=晓艺 zf_xiaoyi / male=云析 zm_yunxi
+    # 也接受直接写 voice id（如 zf_xiaoni）；环境变量 PET_TTS_KOKORO_VOICE 优先。
+    PET_TTS_VOICE: str = "female"
+
     # ── 主动感知（差异检测 → 触发响应） ────────────────────
     # 负责分析被动感知数据，检测变化并触发思考/搭话等响应
     DIFFERENCE_DETECTOR_ENABLED: bool = True           # 差异检测器（1Hz 心跳扫描）
@@ -1164,7 +1175,6 @@ class Settings(BaseSettings):
     SCREEN_DIFF_CHANGE_THRESHOLD: float = 0.01         # 最小变化面积比例 (1%)
 
     # ── 因果系统配置 ──
-    CAUSAL_MAX_NODES: int = 500             # 因果图最大节点数
     CAUSAL_MIN_COOCCUR: int = 2             # 共现统计最小阈值
     CAUSAL_HOT_CACHE_TTL: int = 300         # 热缓存 TTL（秒）
     CAUSAL_CONFIDENCE_BOOST_DELTA: float = 0.05  # 每次回忆边置信度增量
@@ -1265,8 +1275,9 @@ class Settings(BaseSettings):
                 lib.get("causal") or self._causal_db_path_for(
                     data.get("current", "默认"), str(Path(self.MEMORY_DB_PATH).parent)),
             )
-        except Exception as _swallowed_err:
-            logger.debug(f"[_apply_current_memory_lib] ignored Exception: {_swallowed_err}")
+        except Exception as e:
+            # 失败会让所有记忆读写继续走旧/默认路径，调用方却以为已切换
+            logger.warning(f"[_apply_current_memory_lib] 应用记忆库失败，沿用旧路径: {e}", exc_info=True)
 
 # @link:block FnConfigSettingsLoadUserConfig_3963a3 = Structure
     def _load_user_config(self):
@@ -1284,6 +1295,10 @@ class Settings(BaseSettings):
         except (json.JSONDecodeError, OSError) as e:
             import sys
             print(f"[WARNING] 用户配置文件解析失败 ({self._USER_CONFIG_PATH}): {e}", file=sys.stderr)
+            return
+        if not isinstance(user_config, dict):
+            import sys
+            print(f"[WARNING] 用户配置文件不是 JSON 对象，已忽略 ({self._USER_CONFIG_PATH})", file=sys.stderr)
             return
 
         overridden = []
@@ -1349,11 +1364,24 @@ class Settings(BaseSettings):
                                 data[key] = values[key]
                             else:
                                 data[key] = getattr(self, key)
-                    # 原子写：先写临时文件再替换，防读端读到半写
-                    tmp = path.with_suffix(".tmp")
-                    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+                    # 原子写：先写 0o600 临时文件再替换，防读端读到半写或明文密钥权限过宽，失败清理 .tmp
                     import os as _os
-                    _os.replace(tmp, path)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = path.with_suffix(".tmp")
+                    try:
+                        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+                        try:
+                            _os.chmod(tmp, 0o600)
+                        except OSError:
+                            pass
+                        _os.replace(tmp, path)
+                    except Exception:
+                        try:
+                            if tmp.exists():
+                                tmp.unlink()
+                        except OSError:
+                            pass
+                        raise
         except Exception as e:
             import sys
             print(f"[ERROR] 用户配置保存失败: {e}", file=sys.stderr)
@@ -1394,8 +1422,9 @@ class Settings(BaseSettings):
                         return data
                 # 无配置或 libs 为空 → 返回默认库（不必重试）
                 break
-            except Exception:
-                # 读到半写/损坏内容 → 稍等后重试一次
+            except Exception as e:
+                # 读到半写/损坏内容 → 稍等后重试一次；最终回退默认库必须可诊断
+                logger.warning(f"[get_memory_libs] 记忆库配置读取失败，重试中: {e}")
                 time.sleep(0.05)
         return {
             "current": "默认",
@@ -1426,29 +1455,29 @@ class Settings(BaseSettings):
         try:
             import modules.memory.event_store as es_mod
             es_mod.EventStore._instance = None
-        except Exception as _swallowed_err:
-            logger.debug(f"[_reset_memory_singletons] ignored Exception: {_swallowed_err}")
+        except Exception as e:
+            logger.warning(f"[_reset_memory_singletons] 重置记忆单例失败，该组件可能仍指向旧库: {e}", exc_info=True)
         try:
             import modules.memory.event_retrieval as er_mod
             er_mod.EventRetrieval._instance = None
             # 检索单例只剩这一份（get_event_retrieval() 与类访问器同一个对象），
             # 以前那套模块级 _retrieval_instance 已经并进来，不用再各重置一次
-        except Exception as _swallowed_err:
-            logger.debug(f"[_reset_memory_singletons] ignored Exception: {_swallowed_err}")
+        except Exception as e:
+            logger.warning(f"[_reset_memory_singletons] 重置记忆单例失败，该组件可能仍指向旧库: {e}", exc_info=True)
         # Embedding 模型与记忆库无关（同一个模型），切库保留实例，避免反复重载模型
         # （旧 backend 时代因两套单例需重置；合并后唯一单例可复用）
         # 事件提取器缓存旧 EventStore，需一并重置
         try:
             import modules.memory.event_reducer as red_mod
             red_mod._reducer_instance = None
-        except Exception as _swallowed_err:
-            logger.debug(f"[_reset_memory_singletons] ignored Exception: {_swallowed_err}")
+        except Exception as e:
+            logger.warning(f"[_reset_memory_singletons] 重置记忆单例失败，该组件可能仍指向旧库: {e}", exc_info=True)
         # 因果图跟记忆库走：切换库后重置 CausalGraph 单例，按新 CAUSAL_DB_PATH 重新加载
         try:
             import modules.memory.causal_graph as cg_mod
             cg_mod.CausalGraph._instance = None
-        except Exception as _swallowed_err:
-            logger.debug(f"[_reset_memory_singletons] ignored Exception: {_swallowed_err}")
+        except Exception as e:
+            logger.warning(f"[_reset_memory_singletons] 重置记忆单例失败，该组件可能仍指向旧库: {e}", exc_info=True)
 
 # @link:block FnConfigSettingsSwitchMemoryLib_57f78c = Structure
     def switch_memory_lib(self, name: str) -> bool:
@@ -1579,13 +1608,6 @@ class Settings(BaseSettings):
                 conn.close()
         except Exception:
             return 0
-
-# @link:block FnConfigSettingsSqliteUrl_373cb7 = Structure
-    @property
-    def sqlite_url(self) -> str:
-        """获取 SQLite 连接 URL"""
-        return f"sqlite:///{self.SQLITE_PATH}"
-
 
 # 全局配置实例
 try:

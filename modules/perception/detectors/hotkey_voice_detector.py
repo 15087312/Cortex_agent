@@ -28,7 +28,7 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 
-from modules.perception.detectors.base import PerceptionDetector
+from modules.perception.detectors.base import PerceptionDetector, dependency_available
 from modules.perception.detectors.voice_detector import extract_instruction
 from modules.perception.events.types import PerceptionEvent, PerceptionEventType
 from utils.logger import setup_logger
@@ -98,15 +98,14 @@ class HotkeyVoiceDetector(PerceptionDetector):
 
 # @link:block FnModulesPerceptionDetectorsHotkeyVoiceDetectorCheckAvailability_6288c3 = Structure
     def _check_availability(self) -> bool:
-        try:
-            import pynput  # noqa: F401
-            import pyaudio  # noqa: F401
-            import speech_recognition  # noqa: F401
-            import whisper  # noqa: F401
-            return True
-        except ImportError as e:
-            logger.debug(f"热键语音依赖不可用: {e}")
+        missing = [
+            name for name in ("pynput", "pyaudio", "speech_recognition", "whisper")
+            if not dependency_available(name)
+        ]
+        if missing:
+            logger.debug(f"热键语音依赖不可用: {', '.join(missing)}")
             return False
+        return True
 
 # @link:block FnModulesPerceptionDetectorsHotkeyVoiceDetectorIsAvailable_274151 = Structure
     def is_available(self) -> bool:
@@ -267,7 +266,7 @@ class HotkeyVoiceDetector(PerceptionDetector):
             try:
                 text = self._transcribe_raw(b"".join(recent))
             except Exception as e:
-                logger.debug(f"结束词检测转写失败 (非致命): {e}")
+                logger.warning(f"结束词检测转写失败，可能无法自动停止录音: {e}")
                 continue
 
             if text and self._end_word in text:
@@ -299,7 +298,7 @@ class HotkeyVoiceDetector(PerceptionDetector):
         except sr.UnknownValueError:
             return ""
         except Exception as e:
-            logger.debug(f"Whisper 识别失败: {e}")
+            logger.warning(f"Whisper 识别失败，本段语音丢弃: {e}")
             return ""
 
 # @link:block FnModulesPerceptionDetectorsHotkeyVoiceDetectorProcessFrames_e8c7c6 = Structure
@@ -312,6 +311,35 @@ class HotkeyVoiceDetector(PerceptionDetector):
             return
 
         audio_bytes = b"".join(frames)
+
+        # 门控前移到 ASR 之前：热键为手动触发模式（有主人时仅允许主人，无主人时放行）
+        speaker = None
+        similarity = 0.0
+        owner_verified = False
+        speaker_role = None
+        try:
+            from modules.perception.voiceprint_gate import evaluate_voiceprint
+            vp = evaluate_voiceprint(
+                audio_bytes,
+                mode="manual",
+                owner_required=True,
+                sample_rate=SAMPLE_RATE,
+                is_raw_pcm=True,
+            )
+            if not vp.get("allowed"):
+                logger.info(
+                    f"热键语音在 ASR 前被声纹门控拦截 (reason={vp.get('reason', 'not_owner')}, "
+                    f"sim={vp.get('similarity', 0.0):.3f})"
+                )
+                return
+            speaker = vp.get("speaker")
+            similarity = float(vp.get("similarity") or 0.0)
+            owner_verified = bool(vp.get("is_owner", False))
+            speaker_role = vp.get("role")
+        except Exception as _vp_err:
+            logger.warning(f"[HotkeyVoiceDetector] 声纹校验异常，fail-closed 拦截: {_vp_err}")
+            return
+
         text = self._transcribe_raw(audio_bytes)
         if not text:
             logger.info("未识别到有效语音")
@@ -322,18 +350,26 @@ class HotkeyVoiceDetector(PerceptionDetector):
             logger.info(f"无有效指令: raw={text[:50]!r}")
             return
 
-        logger.info(f"热键语音识别: text={clean[:80]}")
+        logger.info(f"热键语音识别: speaker={speaker or '-'} text={clean[:80]}")
+
+        ev_payload: Dict[str, Any] = {
+            "text": clean,
+            "raw": text,
+            "language": self._language,
+            "mode": "hotkey",
+            "owner_verified": owner_verified,
+        }
+        if speaker_role:
+            ev_payload["speaker_role"] = speaker_role
+        if speaker:
+            ev_payload["speaker"] = speaker
+            ev_payload["speaker_similarity"] = similarity
 
         event = PerceptionEvent(
             event_type=PerceptionEventType.SPEECH_DETECTED,
             source="voice_hotkey",
             importance=0.8,
-            payload={
-                "text": clean,
-                "raw": text,
-                "language": self._language,
-                "mode": "hotkey",
-            },
+            payload=ev_payload,
         )
         with self._events_lock:
             self._events.append(event)

@@ -95,7 +95,9 @@ async def speech_output(text: str = Body(..., embed=True)):
         engine = TTSEngine()
         audio_path = await engine.synthesize(text)
         if audio_path:
-            return {"success": True, "data": {"audio_url": audio_path, "text": text, "message": "TTS 合成成功"}}
+            from pathlib import Path as _Path
+            audio_url = f"/audio/{_Path(audio_path).name}"
+            return {"success": True, "data": {"audio_url": audio_url, "text": text, "message": "TTS 合成成功"}}
         return {"success": True, "data": {"audio_url": None, "text": text, "message": "TTS 未启用或依赖不可用（OUTPUT_TTS_ENABLED=false 或未安装 gTTS）"}}
     except Exception:
         raise AppError(ErrorCode.INTERNAL_ERROR, "输出系统错误")
@@ -308,7 +310,7 @@ async def ui_click(request: UIClickRequest):
     """点击UI元素或指定位置"""
     try:
         if request.element_text:
-            result = ui_interactor.find_and_click(request.element_text, request.element_type)
+            result = await ui_interactor.find_and_click(request.element_text, request.element_type)
         elif request.x is not None and request.y is not None:
             result = ui_interactor.click_at_position(request.x, request.y, request.random_offset, request.offset_range)
         else:

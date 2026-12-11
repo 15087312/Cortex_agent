@@ -56,6 +56,19 @@ def store(tmp_path, monkeypatch):
 
 
 @pytest.fixture
+def real_bank(tmp_path, monkeypatch):
+    """真 PetMemoryBank（tmp_path 隔离）：断言人设记忆真被删/真统计。"""
+    import modules.desktop_pet.memory_bank as mb
+
+    monkeypatch.setattr(mb, "_PET_MEMORY_ROOT", tmp_path)
+    bank = mb.PetMemoryBank()
+    monkeypatch.setattr(
+        mb.PetMemoryBank, "get_instance", classmethod(lambda cls: bank)
+    )
+    return bank
+
+
+@pytest.fixture
 def engine(monkeypatch):
     e = FakeEngine()
     monkeypatch.setattr(PetEngine, "_instance", e, raising=False)
@@ -94,13 +107,6 @@ def test_last_reply_degrades_when_engine_broken(monkeypatch, store):
     app.include_router(pet_api.router)
     with TestClient(app) as c:
         assert c.get("/stream/pet/last-reply").json() == {"success": True, "data": None}
-
-
-def test_actions_come_from_action_catalog(client):
-    data = client.get("/stream/pet/actions").json()
-    assert data["success"] is True
-    assert data["data"]["categories"]
-    assert isinstance(data["data"]["actions"], list)
 
 
 # ── 拖动位移 ──
@@ -164,15 +170,6 @@ def test_chat_streams_tokens_and_done(client):
     assert "event: token" in body
     assert '"token": "你"' in body
     assert "event: done" in body
-
-
-def test_chat_action_id_maps_to_prompt(client, engine):
-    from modules.desktop_pet.actions import public_actions
-
-    target = public_actions()[0]
-    with client.stream("POST", "/stream/pet/chat", json={"action_id": target["id"]}) as r:
-        "".join(r.iter_text())
-    assert engine.stream_calls[-1]["text"] == target["prompt"]
 
 
 def test_chat_empty_text_triggers_proactive_system_prompt(client, engine):
@@ -258,13 +255,29 @@ def test_put_config_switches_persona(client, store):
     assert store.get_active_persona_id() == pid
 
 
-def test_put_config_refreshes_voice_only_for_existing_engine(client, engine):
+def test_put_config_refreshes_voice_only_for_existing_engine(client, engine, monkeypatch):
+    monkeypatch.setattr(
+        "modules.desktop_pet.voice.voice_policy.evaluate_voice_policy",
+        lambda **kw: {
+            "owner_configured": True, "owner_name": "主人", "voiceprint_enabled": True,
+            "requested_always_on": True, "always_on_allowed": True,
+            "effective_mode": "always_on", "blocked_reason": "",
+        },
+    )
     client.put("/stream/pet/config", json={"realtime_voice": True})
     assert engine.refresh_calls == 1
 
 
 def test_put_config_without_engine_instance_does_not_create_one(client, monkeypatch, store):
     monkeypatch.setattr(PetEngine, "_instance", None, raising=False)
+    monkeypatch.setattr(
+        "modules.desktop_pet.voice.voice_policy.evaluate_voice_policy",
+        lambda **kw: {
+            "owner_configured": True, "owner_name": "主人", "voiceprint_enabled": True,
+            "requested_always_on": True, "always_on_allowed": True,
+            "effective_mode": "always_on", "blocked_reason": "",
+        },
+    )
     r = client.put("/stream/pet/config", json={"realtime_voice": True}).json()
     assert r["success"] is True
     assert PetEngine._instance is None
@@ -298,13 +311,15 @@ def test_persona_crud_flow(client, store, monkeypatch):
     assert client.post("/stream/pet/personas/9999/activate").json()["success"] is False
 
 
-def test_persona_delete_cleans_memory_and_protects_last(client, store, monkeypatch):
-    bank = MagicMock()
-    monkeypatch.setattr("modules.desktop_pet.memory_bank.PetMemoryBank.get_instance", classmethod(lambda cls: bank))
-
+def test_persona_delete_cleans_memory_and_protects_last(client, store, real_bank):
     pid = store.add_persona("猫娘", "你是猫娘")["id"]
+    # 真写一条记忆，删人设后断言真库里没了（旧版只 assert MagicMock 被调用）
+    from modules.memory.event_store import MemoryEvent
+
+    real_bank.store(pid).save_event(MemoryEvent(fact="记住我喜欢猫"))
+    assert real_bank.stats(pid)["memory_events"] >= 1
     assert client.delete("/stream/pet/personas/{}".format(pid)).json()["success"] is True
-    bank.delete_persona.assert_called_once_with(pid)
+    assert real_bank.stats(pid)["memory_events"] == 0
 
     last = store.get_active_persona_id()
     r = client.delete("/stream/pet/personas/{}".format(last)).json()
@@ -444,6 +459,14 @@ def test_voice_websocket_rejected_when_disabled(client, store, monkeypatch):
 
 def test_voice_websocket_hands_off_to_handler(client, store, monkeypatch):
     store.update_config({"realtime_voice": True})
+    monkeypatch.setattr(
+        "modules.desktop_pet.voice.voice_policy.evaluate_voice_policy",
+        lambda **kw: {
+            "owner_configured": True, "owner_name": "主人", "voiceprint_enabled": True,
+            "requested_always_on": True, "always_on_allowed": True,
+            "effective_mode": "always_on", "blocked_reason": "",
+        },
+    )
     seen = {}
 
     class FakeHandler:
@@ -457,8 +480,22 @@ def test_voice_websocket_hands_off_to_handler(client, store, monkeypatch):
     monkeypatch.setattr(
         "modules.desktop_pet.voice.ws_handler.VoiceWebSocketHandler", FakeHandler
     )
-    with client.websocket_connect("/stream/pet/voice") as ws:
+    from config.settings import settings as _settings
+    key = getattr(_settings, "SIMPLE_API_KEY", "") or ""
+    auth = f"?api_key={key}" if key else ""
+    with client.websocket_connect(f"/stream/pet/voice{auth}") as ws:
         assert ws.receive_text() == "hello"
+
+
+def test_voice_websocket_rejects_bad_api_key(client, store, monkeypatch):
+    """实时语音 WS 握手必须走 api_key 校验（不能因为浏览器麦克风通道而免鉴权）"""
+    from config.settings import settings as _settings
+    if not (getattr(_settings, "SIMPLE_API_KEY", "") or ""):
+        pytest.skip("未配置 API key 时无需鉴权")
+    store.update_config({"realtime_voice": True})
+    with pytest.raises(Exception):
+        with client.websocket_connect("/stream/pet/voice?api_key=wrong") as ws:
+            ws.receive_text()
 
 
 def test_chat_converts_tool_sentinel_to_sse_frame(client, engine):

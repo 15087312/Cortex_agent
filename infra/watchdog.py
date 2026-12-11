@@ -28,10 +28,14 @@ frontend —— cortex 自身并不使用。留在 cortex 下会让 infra → co
 特性: 两者都不可用时自动禁用（手动独立运行不受影响）。
 """
 import json
+import logging
 import os
 import sys
+import tempfile
 import threading
 import time
+
+logger = logging.getLogger("watchdog")
 
 _ENV_KEY = "CORTEX_PARENT_PID"
 _BACKEND_ENV_KEY = "CORTEX_BACKEND_PID"
@@ -64,19 +68,47 @@ def _read_backend_pid_file() -> int:
     try:
         with open(_BACKEND_PID_FILE, "r", encoding="utf-8") as f:
             return int(json.load(f).get("pid") or 0)
-    except Exception:
+    except FileNotFoundError:
+        # 正常状态：后端尚未启动，或已正常退出并清理了发现文件。
+        # 这不是异常，尤其 bind_backend(fail_after>0) 会轮询读取，不能刷 warning。
+        return 0
+    except Exception as e:
+        logger.warning(f"[watchdog] PID 文件读取失败，按未绑定处理: {e}")
         return 0
 
 
 # @link:block FnInfraWatchdogWriteBackendPidFile_d4abaf = Structure
 def write_backend_pid_file(pid: int) -> None:
-    """后端启动时调用：把自身 PID 写入发现文件"""
+    """后端启动时调用：原子把自身 PID 写入发现文件（避免并发读写截断/拼接损坏 JSON）"""
+    tmp_path = None
     try:
-        os.makedirs(os.path.dirname(_BACKEND_PID_FILE), exist_ok=True)
-        with open(_BACKEND_PID_FILE, "w", encoding="utf-8") as f:
-            json.dump({"pid": int(pid), "ts": time.time()}, f)
-    except Exception:
-        pass
+        parent_dir = os.path.dirname(_BACKEND_PID_FILE)
+        os.makedirs(parent_dir, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".backend_pid_", suffix=".tmp", dir=parent_dir)
+        fd_owned = True
+        try:
+            f = os.fdopen(fd, "w", encoding="utf-8")
+            fd_owned = False  # fd 所有权已移交文件对象，避免异常时重复 close
+            with f:
+                json.dump({"pid": int(pid), "ts": time.time()}, f)
+        except Exception:
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise
+        os.replace(tmp_path, _BACKEND_PID_FILE)
+        tmp_path = None
+    except Exception as e:
+        # 写失败 = 所有卫星进程无法锚定后端，静默等于埋下孤儿进程
+        logger.warning(f"[watchdog] PID 文件写入失败，卫星进程可能无法锚定后端: {e}")
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 # @link:block FnInfraWatchdogClearBackendPidFile_d274ed = Structure
@@ -89,20 +121,28 @@ def clear_backend_pid_file(pid: int = 0) -> None:
         os.unlink(_BACKEND_PID_FILE)
     except FileNotFoundError:
         pass
-    except Exception:
-        pass
+    except Exception as e:
+        # 正常退出时没删掉 PID 文件 → 下次后端启动的卫星可能读到陈旧 PID 自杀
+        logger.warning(f"[watchdog] PID 文件清理失败，可能残留陈旧锚点: {e}")
 
 
 # @link:block FnInfraWatchdogResolveBackendPid_5ac1c8 = Structure
 def _resolve_backend_pid() -> int:
-    """解析要绑定的后端 PID：环境变量优先，其次 PID 文件。0 = 不可用"""
+    """解析要绑定的后端 PID：环境变量优先，其次 PID 文件。0 = 不可用
+
+    PID 文件可能因上次后端异常退出（kill -9 / os._exit）残留陈旧死 PID；
+    若不校验存活，新启动的卫星进程会立即绑到死 PID，2s 后被 _bind_watch 误杀。
+    """
     raw = os.environ.get(_BACKEND_ENV_KEY, "").strip()
     if raw:
         try:
             return int(raw)
         except (TypeError, ValueError):
             pass
-    return _read_backend_pid_file()
+    pid = _read_backend_pid_file()
+    if pid > 1 and not _parent_alive(pid):
+        return 0
+    return pid
 
 
 # @link:block FnInfraWatchdogBindWatch_13e70b = Structure
@@ -141,19 +181,22 @@ def bind_backend(interval: float = _DEFAULT_INTERVAL, fail_after: float = 30.0) 
     with _bound_lock:
         if _bound:
             return True
-        backend_pid = _resolve_backend_pid()
+    backend_pid = _resolve_backend_pid()
+    if backend_pid <= 1 or backend_pid == os.getpid():
+        if fail_after <= 0:
+            return False
+        # 锁外等待后端启动（定期重读文件），避免阻塞其它调用线程
+        deadline = time.time() + fail_after
+        while time.time() < deadline:
+            time.sleep(0.5)
+            backend_pid = _resolve_backend_pid()
+            if backend_pid > 1 and backend_pid != os.getpid():
+                break
         if backend_pid <= 1 or backend_pid == os.getpid():
-            if fail_after <= 0:
-                return False
-            # 等待后端启动（定期重读文件），超时放弃
-            deadline = time.time() + fail_after
-            while time.time() < deadline:
-                time.sleep(0.5)
-                backend_pid = _resolve_backend_pid()
-                if backend_pid > 1:
-                    break
-            if backend_pid <= 1 or backend_pid == os.getpid():
-                return False
+            return False
+    with _bound_lock:
+        if _bound:
+            return True
         _bound = True
     threading.Thread(
         target=_bind_watch, args=(backend_pid, interval), daemon=True, name="backend-watchdog"
@@ -188,22 +231,3 @@ def enable(interval: float = _DEFAULT_INTERVAL) -> bool:
     threading.Thread(target=_watch, daemon=True, name="orphan-watchdog").start()
     _started = True
     return True
-
-
-# @link:block FnInfraWatchdogRequireCortexSysPath_e4161e = Structure
-def require_cortex_sys_path() -> bool:
-    """脚本直跑时把项目根加进 sys.path（让 `import cortex` / `import utils` 可用）。
-
-    server.py / main.py / pet_launch.py 等以 `python frontend/xxx.py` 直跑时
-    sys.path[0] 是 frontend/，项目根不在路径上 —— 之前的 watchdog import
-    被 try/except 静默吞掉，防残留从未生效。返回是否修改了 sys.path。
-    """
-    if "cortex.watchdog" in sys.modules:
-        return False
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    try:
-        if root not in sys.path:
-            sys.path.insert(0, root)
-        return True
-    except Exception:
-        return False

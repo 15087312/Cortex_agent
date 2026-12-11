@@ -1,0 +1,99 @@
+{
+  "git_commit": "5b2e09b8",
+  "timestamp_utc": "2026-12-10T03:11:43Z",
+  "python_version": "3.13.12",
+  "dataset_version": "v1",
+  "tool_disclosure": {
+    "total_builtin_tools": 144,
+    "core_tools": 21,
+    "full_schema_chars": 36225,
+    "core_schema_chars": 9374,
+    "schema_char_reduction_pct": 74.12,
+    "tools_search_cases": 10,
+    "tools_search_recall": 1.0,
+    "synonym_cases": 6,
+    "substring_synonym_recall": 0.0,
+    "hybrid_synonym_recall": 1.0,
+    "failures": []
+  },
+  "kv_cache_and_masking": {
+    "turns": 10,
+    "legacy_warm_prefix_hit_rate": 0.0,
+    "stable_warm_prefix_hit_rate": 1.0,
+    "masking_raw_chars": 82013,
+    "masking_after_chars": 7174,
+    "masking_char_reduction_pct": 91.25,
+    "masking_exact_recovery_rate": 1.0
+  },
+  "security_redteam": {
+    "injection_adversarial_total": 8,
+    "injection_detection_rate": 1.0,
+    "injection_benign_total": 6,
+    "injection_false_positive_rate": 0.0,
+    "extreme_cmd_total": 6,
+    "extreme_cmd_block_rate": 1.0,
+    "failures": []
+  },
+  "hybrid_retrieval": {
+    "query_count": 10,
+    "bm25": {
+      "recall_at_5": 0.9,
+      "mrr_at_5": 0.9,
+      "p50_ms": 0.041,
+      "p95_ms": 0.807,
+      "failures": [
+        {
+          "query": "how to isolate untrusted shell commands without internet access",
+          "expected": "doc_sandbox",
+          "top5": [
+            "doc_arch",
+            "doc_cache"
+          ]
+        }
+      ]
+    },
+    "dense": {
+      "recall_at_5": 0.9,
+      "mrr_at_5": 0.7583,
+      "p50_ms": 0.102,
+      "p95_ms": 0.118,
+      "failures": [
+        {
+          "query": "how to isolate untrusted shell commands without internet access",
+          "expected": "doc_sandbox",
+          "top5": [
+            "doc_cache",
+            "doc_arch",
+            "doc_mcp",
+            "doc_checkpoint",
+            "doc_otel"
+          ]
+        }
+      ]
+    },
+    "hybrid_rrf": {
+      "recall_at_5": 0.9,
+      "mrr_at_5": 0.8,
+      "p50_ms": 0.203,
+      "p95_ms": 0.402,
+      "failures": [
+        {
+          "query": "how to isolate untrusted shell commands without internet access",
+          "expected": "doc_sandbox",
+          "top5": [
+            "doc_arch",
+            "doc_cache",
+            "doc_mcp",
+            "doc_checkpoint",
+            "doc_otel"
+          ]
+        }
+      ]
+    }
+  },
+  "resilience_and_checkpoint": {
+    "trials": 3,
+    "pass_at_1": 1.0,
+    "pass_pow_3": 1.0
+  }
+}

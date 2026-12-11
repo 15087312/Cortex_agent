@@ -972,6 +972,8 @@ class REPL(Screen):
                 self._manage_config(config_args)
             else:
                 self._show_config()
+        elif cmd.action == "memory":
+            asyncio.create_task(self._show_memory())
         else:
             self.notify(f"未知命令: {text}", severity="warning")
 
@@ -995,6 +997,21 @@ class REPL(Screen):
             )
         else:
             self.notify("无法获取状态", severity="error", timeout=3)
+
+    async def _show_memory(self):
+        """显示事件记忆状态（经 API 读后端，而非 TUI 进程本地库）"""
+        data = await self.api.get_memory()
+        if not data:
+            self.notify("无法获取记忆状态", severity="error", timeout=3)
+            return
+        ml = self._ml
+        if not ml:
+            return
+        ml.write(
+            f"[dim]📚 事件记忆: {data.get('event_count', 0)} 条 | "
+            f"FAISS 向量: {data.get('faiss_vectors', 0)}[/dim]\n"
+            f"  [dim]{data.get('type', '')}[/dim]"
+        )
 
 # @link:block FnCliTuiScreensReplShowSessions_251cfa = Structure
     @work
@@ -1181,6 +1198,8 @@ class REPL(Screen):
             self._rollback_and_delete_session(session_id)
         elif action == "continue":
             self._switch_session(session_id)
+        elif action == "fork":
+            self._fork_session(session_id)
 
 # @link:block FnCliTuiScreensReplDeleteSession_4949dd = Structure
     @work
@@ -1273,65 +1292,13 @@ class REPL(Screen):
             logger.error(f"回滚+删除会话失败: {e}")
             self.notify(f"操作失败: {e}", severity="error", timeout=3)
 
-# @link:block FnCliTuiScreensReplRollbackFileChanges_18fb9d = Structure
-    async def _rollback_file_changes(self) -> str:
-        """通过 git 回滚文件变更，返回描述信息"""
-        import os
-        try:
-            # 检查是否在 git 仓库中
-            proc = await asyncio.create_subprocess_exec(
-                "git", "rev-parse", "--is-inside-work-tree",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=os.getcwd(),
-            )
-            stdout, _ = await proc.communicate()
-            if proc.returncode != 0:
-                return "非 git 仓库，跳过文件回滚"
-
-            # 获取当前未提交的变更
-            proc = await asyncio.create_subprocess_exec(
-                "git", "status", "--porcelain",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=os.getcwd(),
-            )
-            stdout, _ = await proc.communicate()
-            changes = stdout.decode().strip()
-
-            if not changes:
-                return "无文件变更需要回滚"
-
-            # 统计变更文件数
-            changed_files = [line[3:] for line in changes.split("\n") if line.strip()]
-
-            # 回滚：丢弃工作区变更
-            proc = await asyncio.create_subprocess_exec(
-                "git", "checkout", "--", ".",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=os.getcwd(),
-            )
-            await proc.communicate()
-
-            # 清理未跟踪文件（可选，仅清理新增的文件）
-            proc = await asyncio.create_subprocess_exec(
-                "git", "clean", "-fd",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=os.getcwd(),
-            )
-            await proc.communicate()
-
-            return f"已回滚 {len(changed_files)} 个文件的变更"
-
-        except Exception as e:
-            return f"文件回滚失败: {e}"
-
 # @link:block FnCliTuiScreensReplForkSession_c42e64 = Structure
     @work
     async def _fork_session(self, session_id: str):
         """分叉会话到新会话"""
+        if self.state.processing:
+            self.notify("请先等当前处理完成或按 ESC 停止", severity="warning", timeout=3)
+            return
         ml = self._ml
         try:
             import uuid

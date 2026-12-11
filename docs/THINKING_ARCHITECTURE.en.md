@@ -21,7 +21,7 @@ The thinking module adopts a two-layer design separating **cognitive context** f
 ```
 ModelRunner._think_loop()                          ← session loop (across delegations)
   │
-  ├─ ContinuousThinker.continuous_think()          ← thinking round
+  ├─ WorkflowThinker.continuous_think()            ← thinking round (default kernel)
   │   │
   │   ├─ round 0: _build_prompt()                  ← rebuild context
   │   │     → blackboard slices (goals/delegations/expert findings)
@@ -59,6 +59,17 @@ If only the tool loop were used — never rebuilding the prompt — the model wo
 
 The two-layer separation ensures rebuilding happens only when needed (new task, being woken up), while the continuous context of tool execution stays incrementally appended in the messages array.
 
+> **Implementation convergence (2026-11-25)**: the tool loop (L3) now has a **single implementation**,
+> `ReActSubflow` (`workflow_react.py`). The old inline `for turn` in `model_runner.py` was removed and
+> `THINKING_ENGINE_MODE` is now a compatibility switch (only the thinker class, no L3 behavior change).
+> `_wait_for_wakeup(300s)` is a **soft window**, not a hard deadline: the model can call
+> `continue_thinking(wait_seconds=N)` to keep waiting; by default `PROGRESS_INTERVAL=300` equals the
+> timeout so heartbeats never fire. See `docs/bugfixes/09-process-docs.en.md` §146.
+>
+> Further reading: [`THINKING_LOOP_DESIGN.en.md`](./THINKING_LOOP_DESIGN.en.md) (why L2 exists),
+> [`SUBAGENT_DISPATCH_AND_TIMEOUT.en.md`](./SUBAGENT_DISPATCH_AND_TIMEOUT.en.md) (timeouts and dispatch),
+> [`DEAD_CODE_AND_ARCHITECTURE_AUDIT.en.md`](./DEAD_CODE_AND_ARCHITECTURE_AUDIT.en.md) (full-repo dead-code and functional architecture audit).
+
 ### Cross-Model Collaboration
 
 ```
@@ -79,7 +90,7 @@ All three tiers (Commander/Supervisor/Expert) share the same `continuous_think` 
 
 ### About RuntimeExpert
 
-`RuntimeExpert` is a reserved abstract base class for expert types that may need different lifecycle management in the future (e.g., a persistently running security monitoring expert). Currently all experts go through the `_think_loop` → `_generate_with_tools` path; `RuntimeExpert.run_cli_mode` is not used in production.
+`RuntimeExpert` (`modules/thinking/runtime_expert.py`) is an early reserved abstract base class originally intended for subclass-driven persistent experts. All experts have since converged onto the unified `_think_loop` → `WorkflowThinker` → `ReActSubflow` pipeline (differentiated via role templates, skills, tool whitelists, and `scheduled_tasks`). `RuntimeExpert` has zero production registrations and is classified as a superseded legacy abstraction recommended for deletion in [`DEAD_CODE_AND_ARCHITECTURE_AUDIT.en.md`](./DEAD_CODE_AND_ARCHITECTURE_AUDIT.en.md).
 
 ---
 

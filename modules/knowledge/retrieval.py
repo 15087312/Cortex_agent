@@ -191,11 +191,6 @@ class KnowledgeRetrieval:
         return "\n".join(lines)
 
 
-# @link:block FnModulesKnowledgeRetrievalFormatHits_dce0b7 = Structure
-def format_hits(hits: Sequence[KnowledgeHit]) -> str:
-    return KnowledgeRetrieval().format(hits)
-
-
 # @link:block FnModulesKnowledgeRetrievalShouldRetrieve_2dc788 = Structure
 def should_retrieve(query: str) -> bool:
     """知识型意图判定：避免「午饭吃什么」也去查文档。
@@ -224,5 +219,5 @@ _KNOWLEDGE_INTENT_PATTERNS = (
 
 
 __all__ = [
-    "KnowledgeRetrieval", "format_hits", "reciprocal_rank_fusion", "should_retrieve",
+    "KnowledgeRetrieval", "reciprocal_rank_fusion", "should_retrieve",
 ]

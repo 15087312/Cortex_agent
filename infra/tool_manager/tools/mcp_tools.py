@@ -48,8 +48,8 @@ def mcp_discover() -> Dict[str, Any]:
     "tool": "要调用的工具名",
     "params": "可选，工具参数（JSON 格式字符串）",
 }, risk_level="MEDIUM", category="admin")
-def mcp_call_tool(tool: str, params: Optional[str] = None) -> Dict[str, Any]:
-    """调用 MCP 远程工具"""
+async def mcp_call_tool(tool: str, params: Optional[str] = None) -> Dict[str, Any]:
+    """调用 MCP 远程工具（mgr.call_tool 是协程，必须 await）"""
     if not tool:
         return {"success": False, "error": "工具名不能为空"}
     try:
@@ -64,7 +64,7 @@ def mcp_call_tool(tool: str, params: Optional[str] = None) -> Dict[str, Any]:
             except json.JSONDecodeError:
                 return {"success": False, "error": "params 不是有效的 JSON"}
 
-        result = mgr.call_tool(tool, args)
+        result = await mgr.call_tool(tool, args)
 
         # 格式化返回内容
         content_text = ""
@@ -136,5 +136,64 @@ async def mcp_register_server(name: str, command: str) -> Dict[str, Any]:
             }
         else:
             return {"success": False, "error": f"MCP server「{name}」连接失败，请检查命令是否正确"}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+# @link:block FnInfraToolManagerToolsMcpToolsMcpReplaceServer_9d7f21 = Structure
+@ToolRegistry.register("mcp_replace_server", description="运行时热替换一个已配置的 MCP server：新配置先连接成功才切换，失败则旧连接保持不变。可覆盖 command、url、headers、disabled_tools、超时和重连参数；未指定项沿用原配置。", params={
+    "name": "要替换的服务器名称",
+    "command": "可选，新的启动命令（如 npx -y ...），留空表示沿用原命令",
+    "url": "可选，新的远程服务器地址",
+    "headers": "可选，HTTP 头 JSON 字符串（含鉴权），如 {\"Authorization\": \"Bearer xxx\"}",
+    "disabled_tools": '可选，禁用工具名列表 JSON 字符串，如 ["dangerous_tool"]',
+    "timeout_seconds": "可选，连接/调用超时秒数",
+}, risk_level="MEDIUM", category="admin")
+async def mcp_replace_server(name: str, command: str = "", url: str = "",
+                             headers: str = "", disabled_tools: str = "",
+                             timeout_seconds: Optional[float] = None) -> Dict[str, Any]:
+    """热替换 MCP server 配置（先连新、再切旧，失败保留旧连接）"""
+    import json
+    import shlex
+
+    if not name:
+        return {"success": False, "error": "服务器名不能为空"}
+
+    kwargs: Dict[str, Any] = {}
+    if command:
+        parts = shlex.split(command)
+        if not parts:
+            return {"success": False, "error": "command 不能为空"}
+        kwargs["command"] = parts[0]
+        kwargs["args"] = parts[1:]
+    if url:
+        kwargs["url"] = url
+    if headers:
+        try:
+            kwargs["headers"] = json.loads(headers)
+        except json.JSONDecodeError:
+            return {"success": False, "error": "headers 不是有效的 JSON"}
+    if disabled_tools:
+        try:
+            kwargs["disabled_tools"] = json.loads(disabled_tools)
+        except json.JSONDecodeError:
+            return {"success": False, "error": "disabled_tools 不是有效的 JSON"}
+    if timeout_seconds is not None:
+        kwargs["timeout_seconds"] = timeout_seconds
+
+    try:
+        from infra.mcp.factory import get_server_manager
+        mgr = get_server_manager()
+        ok = await mgr.replace_server(name, **kwargs)
+        if not ok:
+            return {"success": False, "error": f"MCP server「{name}」替换失败；原连接保持不变"}
+        tools = mgr.get_all_tools()
+        count = sum(1 for t_name, t in tools.items() if mgr.get_server_for_tool(t_name) == name)
+        return {
+            "success": True,
+            "message": f"MCP server「{name}」已热替换",
+            "tools_count": count,
+            "hint": "使用 mcp_discover 确认最新工具列表",
+        }
     except Exception as e:
         return {"success": False, "error": str(e)}

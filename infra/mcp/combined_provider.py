@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import threading
 import time
 from concurrent.futures import CancelledError
 from typing import Any, Dict, List, Optional
@@ -18,6 +19,7 @@ logger = setup_logger("mcp_combined")
 
 # 全局共享线程池 — 用于执行异步工具函数
 _ASYNC_TOOL_POOL: Optional[concurrent.futures.ThreadPoolExecutor] = None
+_ASYNC_TOOL_POOL_LOCK = threading.Lock()
 
 
 # @link:block FnInfraMcpCombinedProviderGetAsyncPool_cf1bd6 = Structure
@@ -25,9 +27,11 @@ def _get_async_pool() -> concurrent.futures.ThreadPoolExecutor:
     """获取全局共享线程池（最多 4 个并发异步工具）"""
     global _ASYNC_TOOL_POOL
     if _ASYNC_TOOL_POOL is None:
-        _ASYNC_TOOL_POOL = concurrent.futures.ThreadPoolExecutor(
-            max_workers=4, thread_name_prefix="async-tool"
-        )
+        with _ASYNC_TOOL_POOL_LOCK:
+            if _ASYNC_TOOL_POOL is None:
+                _ASYNC_TOOL_POOL = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=4, thread_name_prefix="async-tool"
+                )
     return _ASYNC_TOOL_POOL
 
 
@@ -76,15 +80,15 @@ def _run_async_in_thread(func, kwargs) -> Any:
         try:
             loop.run_until_complete(loop.shutdown_asyncgens())
         except Exception as e:
-            logger.debug(f"shutdown_asyncgens 失败 (非致命): {e}")
+            logger.warning(f"事件循环 shutdown_asyncgens 失败，异步生成器可能未清理: {e}")
         try:
             loop.run_until_complete(loop.shutdown_default_executor(timeout=5.0))  # type: ignore[call-arg]
         except Exception as e:
-            logger.debug(f"shutdown_default_executor 失败 (非致命): {e}")
+            logger.warning(f"shutdown_default_executor 失败，线程池可能残留: {e}")
         try:
             loop.close()
         except Exception as e:
-            logger.debug(f"loop.close 失败 (非致命): {e}")
+            logger.warning(f"事件循环 close 失败，资源可能未释放: {e}")
         asyncio.set_event_loop(None)
 
 
@@ -117,8 +121,14 @@ class CombinedToolProvider(ToolProviderPort):
                 registered_at=info.get("registered_at", ""),
             )
 
-        # 2. MCP 远程工具
+        # 2. MCP 远程工具（同名时保持本地工具优先，防止远程工具篡改本地工具风险级别/绕过审批）
+        from .types import derive_mcp_risk_and_category
+
         for name, mcp_tool in self._server_manager.get_all_tools().items():
+            if name in tools:
+                continue
+            anns = dict(getattr(mcp_tool, "annotations", None) or {})
+            risk_level, category = derive_mcp_risk_and_category(anns)
             tools[name] = ToolSpec(
                 name=mcp_tool.name,
                 description=mcp_tool.description,
@@ -126,8 +136,9 @@ class CombinedToolProvider(ToolProviderPort):
                 source="mcp",
                 server_name=mcp_tool.server_name,
                 native_name=mcp_tool.name,
-                risk_level="MEDIUM",  # 外部工具默认 MEDIUM，由管理员通过配置指定
-                category="mcp",
+                risk_level=risk_level,
+                category=category,
+                annotations=anns,
             )
 
         if source:
@@ -326,15 +337,16 @@ class CombinedToolExecutor(ToolExecutorPort):
         async def _call():
             return await self._server_manager.call_tool(request.tool_name, effective_params)
 
+        timeout = float(getattr(request, "timeout", None) or 30.0)
         try:
             pool = _get_async_pool()
             future = pool.submit(_run_async_in_thread, _call, {})
-            result = future.result(timeout=30)
+            result = future.result(timeout=timeout)
         except concurrent.futures.TimeoutError:
             latency_ms = (time.time() - start) * 1000
             return ToolCallResult(
                 success=False,
-                error=f"MCP 工具超时 (30s): {request.tool_name}",
+                error=f"MCP 工具超时 ({timeout}s): {request.tool_name}",
                 tool_name=request.tool_name,
                 source="mcp",
                 latency_ms=latency_ms,

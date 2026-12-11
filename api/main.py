@@ -1,6 +1,9 @@
 """
 FastAPI 主入口 - 挂载所有模块的路由、全局中间件
 """
+# 计时器必须最先导入：它的 _T0 取模块导入时刻，越早越接近进程起点。
+from utils.startup_timer import mark as _startup_mark
+
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, HTMLResponse, Response
@@ -30,7 +33,7 @@ try:
     _ensure_components_on_path()
 except OSError as _swallowed_err:
     import logging as _logging
-    _logging.getLogger("api_main").debug("[module] ignored OSError: %s", _swallowed_err)
+    _logging.getLogger("api_main").warning("[module] 路径初始化 OSError: %s", _swallowed_err)
 
 # 防残留: 若启动本后端的 cortex 父进程被强杀，自动退出避免孤儿进程
 try:
@@ -39,12 +42,16 @@ except Exception as _swallowed_err:
     # logger 在文件下方才初始化（依赖 config.settings）。这里直接引用它会抛
     # NameError，把真正的 watchdog 故障掩盖掉，所以异常分支必须自足。
     import logging as _logging
-    _logging.getLogger("api_main").debug("[module] ignored Exception: %s", _swallowed_err)
+    _logging.getLogger("api_main").warning("[module] 孤儿看门狗启用失败，卫星进程可能无法自动退出: %s", _swallowed_err)
 from infra.data_process.api import router as data_process_router
 from infra.tool_manager.api import router as tool_router
 from modules.thinking.chat_gateway import router as stream_router
 from modules.desktop_pet.api import router as desktop_pet_router
 from modules.management.api import router as management_router
+from modules.management.sensitive_setup import (
+    SENSITIVE_CONFIG_KEYS as _SENSITIVE_CONFIG_KEYS,
+    router as sensitive_setup_router,
+)
 from modules.output_system.api import router as output_router
 from modules.output_system.tts import get_tts_output_dir as _get_tts_dir
 from modules.security_system.api import router as security_router
@@ -61,6 +68,7 @@ if settings.DIFFERENCE_DETECTOR_ENABLED:
 from utils.logger import setup_logger
 
 logger = setup_logger("api_main")
+_startup_mark("后端模块导入完成")
 
 
 # @link:block FnApiMainPush_3a1242 = Structure
@@ -156,26 +164,60 @@ async def lifespan(app: FastAPI):
 
         # 进程锚定: 把自身 PID 写入发现文件，所有卫星进程（前端代理/Qt/桌宠/
         # 截图 daemon/MCP server）通过它绑定后端；后端退出时全体随之退出。
-        try:
-            from infra.watchdog import clear_backend_pid_file, write_backend_pid_file
-            write_backend_pid_file(os.getpid())
+        # 防误伤：
+        # 1) pytest 内跑 TestClient 不写全局 PID 文件，避免测试退出把正在运行的桌面客户端杀掉；
+        # 2) 若同端口已有健康存活的后端，不覆盖它的 PID 文件（本进程随后会绑定失败退出，覆盖会拖垮原实例）。
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            try:
+                from infra.watchdog import (
+                    _parent_alive,
+                    _read_backend_pid_file,
+                    clear_backend_pid_file,
+                    write_backend_pid_file,
+                )
+                from utils.port_discovery import probe_health, read_backend_port
+
+                _prev_pid = _read_backend_pid_file()
+                _my_port = int(os.environ.get("SERVER_PORT", str(settings.SERVER_PORT)))
+                _prev_port = read_backend_port()
+                _same_port_alive = (
+                    _prev_pid > 1
+                    and _prev_pid != os.getpid()
+                    and _parent_alive(_prev_pid)
+                    and _prev_port == _my_port
+                    and probe_health(_prev_port)
+                )
+                if _same_port_alive:
+                    logger.warning(
+                        f"[lifespan] 端口 {_my_port} 已有健康后端运行 (pid={_prev_pid})，保留原 PID 锚点不覆盖"
+                    )
+                else:
+                    write_backend_pid_file(os.getpid())
 
 # @link:block FnApiMainUnanchorPidFile_cbc7e6 = Structure
-            def _unanchor_pid_file() -> None:
-                # kill -9 时文件残留，卫星进程靠「PID 不存在」探测自动退出。
-                clear_backend_pid_file(os.getpid())
+                    def _unanchor_pid_file() -> None:
+                        # kill -9 时文件残留，卫星进程靠「PID 不存在」探测自动退出。
+                        clear_backend_pid_file(os.getpid())
 
-            _push(stack, _unanchor_pid_file)
-        except Exception as _swallowed_err:
-            logger.debug(f"[lifespan] ignored Exception: {_swallowed_err}")
+                    _push(stack, _unanchor_pid_file)
+            except Exception as e:
+                logger.warning(f"[lifespan] 进程收尾注册失败，子进程/锚点可能无法清理: {e}", exc_info=True)
 
         # 自己拉起的子进程（截图 daemon/MCP server/caffeinate…）随本进程收编。
         # 排在 PID 之前撤销：先收编孩子，再放开锚点。
         try:
             from cortex.process_registry import shutdown_all_children
             _push(stack, shutdown_all_children)
-        except Exception as _swallowed_err:
-            logger.debug(f"[lifespan] ignored Exception: {_swallowed_err}")
+        except Exception as e:
+            logger.warning(f"[lifespan] 进程收尾注册失败，子进程/锚点可能无法清理: {e}", exc_info=True)
+
+        # MCP client 侧收尾：子进程由 shutdown_all_children 收编，但 client 的
+        # session/stdio context 它管不到；登记在子进程之后 → 逆序时先关连接再收编进程。
+        try:
+            from infra.mcp.factory import shutdown_mcp_async
+            _push_async(stack, shutdown_mcp_async)
+        except Exception as e:
+            logger.warning(f"[lifespan] 进程收尾注册失败，子进程/锚点可能无法清理: {e}", exc_info=True)
 
         # 桌宠窗口监管器收尾：停监控线程 + 终止 adopt 的外来窗口 + 清
         # pet_window_pid.json（shutdown_all_children 只收编 Popen 登记，收编来的
@@ -220,7 +262,7 @@ async def lifespan(app: FastAPI):
         try:
             settings._apply_current_memory_lib()
         except Exception as e:
-            logger.debug(f"应用当前记忆库失败: {e}")
+            logger.warning(f"应用当前记忆库失败，沿用旧路径: {e}", exc_info=True)
 
         _mark(" lifespan 基础初始化完成")  # DB/密钥/目录/屏幕权限/daemon（阶段 1）
 
@@ -240,7 +282,9 @@ async def lifespan(app: FastAPI):
             except Exception as e:
                 logger.warning(f"知识库后台增量摄取启动失败 (非致命): {e}")
 
-        if getattr(settings, "EMBEDDING_PRELOAD_BLOCKING", False):
+        if not getattr(settings, "EMBEDDING_PRELOAD_ON_STARTUP", True):
+            logger.info("✓ Embedding 模型开机预加载已关闭（EMBEDDING_PRELOAD_ON_STARTUP=False），将按需加载")
+        elif getattr(settings, "EMBEDDING_PRELOAD_BLOCKING", False):
             print("[DEBUG] 开始加载 Embedding 模型...", flush=True)
             if not eng._load_model():
                 raise RuntimeError("Embedding 模型加载失败，无法启动（请检查网络或代理，模型自动下载需要访问 huggingface.co）")
@@ -267,35 +311,7 @@ async def lifespan(app: FastAPI):
             _emb_thread.start()
             logger.info("✓ Embedding 模型与知识库后台预热已启动（非阻塞）")
 
-        # 预加载视觉模型（后台异步预热，不阻塞端口监听与前端就绪）
-        # auto/mlx/transformers/api 均为真实视觉后端；mock 为模拟，无需加载
-        if settings.VISION_BACKEND and settings.VISION_BACKEND.lower() != "mock":
-# @link:block FnApiMainBgPreloadVision_bb6db5 = Structure
-            async def _bg_preload_vision() -> None:
-                try:
-                    from infra.data_process.core.image_analyzer import ImageAnalyzer
-                    analyzer = ImageAnalyzer(model_type="auto")
-                    await asyncio.wait_for(analyzer.initialize(), timeout=60)
-                    logger.info(f"✓ 视觉模型预加载完成 (type={analyzer.model_type})")
-                except asyncio.TimeoutError:
-                    logger.warning("视觉模型预加载超时(60s)，降级为运行中按需加载")
-                except asyncio.CancelledError:
-                    raise
-                except Exception as e:
-                    logger.warning(f"视觉模型预加载失败 (降级，运行中按需加载): {e}")
-
-            _vision_task = asyncio.create_task(_bg_preload_vision())
-
-# @link:block FnApiMainCancelVisionTask_9c4c7c = Structure
-            async def _cancel_vision_task() -> None:
-                if not _vision_task.done():
-                    _vision_task.cancel()
-                    try:
-                        await _vision_task
-                    except asyncio.CancelledError:
-                        pass
-
-            _push_async(stack, _cancel_vision_task)
+        # 视觉模型仅走云端 API（按需调用，不预加载本地权重）
 
         # 运行期自制插件（模型自己提交源码挂上的那一批）：按创建顺序挂回来。
         #
@@ -399,9 +415,18 @@ async def lifespan(app: FastAPI):
                     )
                     connection_manager.send_json_from_thread(session_id, envelope)
             get_error_bus().set_ws_callback(_on_error)
+            _push(stack, lambda: get_error_bus().set_ws_callback(None))
             logger.info("✓ 错误总线 WebSocket 回调已注册")
         except Exception as e:
-            logger.debug(f"错误总线 WebSocket 回调注册失败 (非致命): {e}")
+            logger.warning(f"错误总线 WebSocket 回调注册失败，前端收不到实时错误卡片: {e}", exc_info=True)
+
+        # 注册 ApiLogStore 优雅停机钩子（仅当运行期初始化过实例时 flush 并关闭 SQLite 连接）
+        def _stop_api_log_store():
+            from modules.management.api_log_store import ApiLogStore
+            inst = getattr(ApiLogStore, "_instance", None)
+            if inst is not None:
+                inst.stop()
+        _push(stack, _stop_api_log_store)
 
         # 启动感知系统（统一由 PerceptionSystem 管理：屏幕/文件/对话/语音+主动触发）
         if settings.PERCEPTION_ENABLED:
@@ -492,22 +517,6 @@ async def lifespan(app: FastAPI):
             except Exception as e:
                 logger.warning(f"MCP 屏幕差异检测启动失败: {e}")
 
-            # 屏幕内容分析（OCR + 视觉，独立于像素差）
-            try:
-                from modules.perception.difference.sources.screen_monitor_source import get_screen_monitor_source
-                monitor = get_screen_monitor_source()
-                monitor.start()
-                logger.info("✓ 屏幕内容分析已启动 (screen_monitor_server)")
-
-# @link:block FnApiMainStopScreenMonitor_06395d = Structure
-                def _stop_screen_monitor() -> None:
-                    monitor.stop()
-                    logger.info("✓ 屏幕内容分析已停止")
-
-                _push(stack, _stop_screen_monitor)
-            except Exception as e:
-                logger.warning(f"屏幕内容分析启动失败: {e}")
-
         # 启动差异检测器心跳（1Hz 扫描 TimeDifferenceSource — 空闲检测/时间差异）
         if settings.DIFFERENCE_DETECTOR_ENABLED and settings.PERCEPTION_INTERNAL_ENABLED:
             try:
@@ -530,18 +539,23 @@ async def lifespan(app: FastAPI):
         try:
             _apply_prevent_sleep(bool(getattr(settings, "prevent_sleep", False)))
         except Exception as e:
-            logger.debug(f"防休眠应用失败 (非致命): {e}")
+            logger.warning(f"防休眠设置应用失败: {e}", exc_info=True)
         try:
             from utils.autostart import apply as _apply_autostart
             if getattr(settings, "launch_at_startup", False):
                 _apply_autostart(True)
         except Exception as e:
-            logger.debug(f"开机启动应用失败 (非致命): {e}")
+            logger.warning(f"开机启动设置应用失败: {e}", exc_info=True)
 
         _mark(" lifespan MCP 屏幕源启动完成")  # screen_diff + screen_monitor(OCR)（阶段 3，关键路径）
         _report("后端启动耗时（到端口就绪前）")
         yield
         logger.info("Shutting down Humanoid AGI...")
+        try:
+            from infra.tool_manager.tools.web_search import close_crawler
+            await close_crawler()
+        except Exception as _crawler_err:
+            logger.debug(f"关闭 crawl4ai 爬虫失败 (非致命): {_crawler_err}")
 
 
 # ---------------------------------------------------------------------------
@@ -659,12 +673,11 @@ _AUTH_WHITELIST = {
     "/tools", "/tools/", "/tools/events",
     "/security/status", "/security/audit",
     "/system/licenses", "/system/legal",
+    "/.well-known/agent.json",
 }
 _AUTH_WHITELIST_PREFIXES = ("/management/causal-graph", "/management/memory",
                              "/stream/session/", "/stream/sessions/",
-                              "/stream/pet/",
                                "/management/sessions/", "/config/",
-                               "/management/api-requests",
                                "/management/open-folder",
                                "/management/pick-folder",
                                "/management/vision-models",
@@ -676,24 +689,89 @@ _AUTH_WHITELIST_PREFIXES = ("/management/causal-graph", "/management/memory",
                               "/tools/info/", "/tools/enabled/", "/tools/ai", "/tools/source/",
                               "/audio", "/pet/")  # TTS 音频供前端 <audio> 无鉴权播放；/pet/ 桌宠 Live2D 资源
 
+# Qt 本地桌宠窗口拖拽/气泡展示端点：仅允许本机回环免鉴权，禁止暴露给远程来源
+_PET_LOOPBACK_ONLY_PATHS = frozenset({
+    "/stream/pet/move",
+    "/stream/pet/move/stream",
+    "/stream/pet/last-reply",
+})
+
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
+
+
+# @link:block FnApiMainIsLoopbackClient_30a103 = Structure
+def _is_loopback_client(request: Request) -> bool:
+    """判断请求是否来自本机回环（校验 X-Forwarded-For 所有跳均为回环，防止客户端伪造最左端 127.0.0.1）。"""
+    xff = (request.headers.get("X-Forwarded-For") or "").strip()
+    if xff:
+        hops = [h.strip() for h in xff.split(",") if h.strip()]
+        # 只要转发链中存在任意非回环 IP（含代理追加在最右端的真实远程来源），一律判为非回环
+        if any(h not in _LOOPBACK_HOSTS for h in hops):
+            return False
+    client = getattr(request, "client", None)
+    host = (getattr(client, "host", "") or "").strip()
+    return host in _LOOPBACK_HOSTS
+
 
 # @link:block FnApiMainApiKeyMiddleware_c74ee8 = Structure
 @app.middleware("http")
 async def api_key_middleware(request: Request, call_next):
-    # 敏感配置写入（模型 API Key/URL/名称）不走 /config/ 前缀豁免，必须认证：
-    # 否则任何能访问后端的人可把模型 Key/URL 改成自己控制的地址（密钥外泄/DoS）
-    _sensitive_config_write = (
-        request.method == "PUT"
-        and request.url.path.startswith("/config/")
-        and (request.url.path[len("/config/"):] or "").split("/")[0].upper()
-        in (_MODEL_CONFIG_KEYS | _MENTAL_MODEL_CONFIG_KEYS)
-    )
-    # 白名单路径跳过
-    if not _sensitive_config_write and (request.url.path in _AUTH_WHITELIST or request.url.path.startswith("/docs") or request.url.path.startswith("/redoc") or any(request.url.path.startswith(p) for p in _AUTH_WHITELIST_PREFIXES)):
+    # CORS 预检请求不携带自定义认证头，必须放行交由 CORSMiddleware 处理
+    if request.method == "OPTIONS":
         return await call_next(request)
-    # 未配置 API Key 时跳过认证（开发模式）
+    # 高危写操作绝不走宽泛白名单豁免（模型/密钥/执行模式/工作区/FFmpeg 路径/动态工具代码注册）
+    _cfg_key_upper = (
+        (request.url.path[len("/config/"):] or "").split("/")[0].upper()
+        if request.url.path.startswith("/config/")
+        else ""
+    )
+    _sensitive_write = (
+        (
+            request.method in ("PUT", "POST", "PATCH", "DELETE")
+            and (
+                request.url.path.startswith("/tools/ai")
+                or request.url.path.startswith("/tools/enabled/")
+                or request.url.path.startswith("/management/pick-folder")
+                or request.url.path.startswith("/management/open-folder")
+                or request.url.path.startswith("/management/skills")
+                or request.url.path.startswith("/management/todos")
+                or request.url.path.startswith("/management/config/")
+            )
+        )
+        or (
+            request.method == "PUT"
+            and request.url.path.startswith("/config/")
+            and (
+                _cfg_key_upper in (_MODEL_CONFIG_KEYS | _MENTAL_MODEL_CONFIG_KEYS | {
+                    "EXECUTION_MODE", "WORKSPACE_DIR", "VIDEO_FFMPEG_PATH",
+                    "PERCEPTION_VOICE_API_KEY", "CORTEXFLOW_PASSWORD", "CORTEXFLOW_TOKEN",
+                })
+                or any(tok in _cfg_key_upper for tok in ("API_KEY", "SECRET", "PASSWORD", "TOKEN"))
+            )
+        )
+    )
+    # 本机 Qt 桌宠拖拽/气泡端点：仅本机回环免鉴权
+    if request.url.path in _PET_LOOPBACK_ONLY_PATHS and _is_loopback_client(request):
+        return await call_next(request)
+    # 白名单路径跳过
+    if not _sensitive_write and (request.url.path in _AUTH_WHITELIST or request.url.path.startswith("/docs") or request.url.path.startswith("/redoc") or any(request.url.path.startswith(p) for p in _AUTH_WHITELIST_PREFIXES)):
+        return await call_next(request)
+    # 未配置 API Key 时：仅本机回环（且未开启 AUTH_FAIL_CLOSED）放行；
+    # 所有非回环远程来源强制 fail-closed 拒绝，防止暴露在局域网/公网造成未授权访问。
     if not _SIMPLE_API_KEY:
-        logger.warning("API Key not configured, authentication is disabled")
+        force_fail_closed = bool(getattr(settings, "AUTH_FAIL_CLOSED", False))
+        if force_fail_closed or not _is_loopback_client(request):
+            logger.warning(
+                "API Key 未配置且拒绝非受信任来源访问 (fail-closed): host=%s path=%s",
+                getattr(getattr(request, "client", None), "host", ""),
+                request.url.path,
+            )
+            return JSONResponse(
+                status_code=401,
+                content=error_response(ErrorCode.UNAUTHORIZED, "未配置 API Key，已按 fail-closed 策略拒绝访问").model_dump()
+            )
+        logger.warning("API Key not configured, authentication is disabled for local loopback")
         return await call_next(request)
     # 验证 X-API-Key 头 - 使用 hmac.compare_digest 防止时序攻击
     api_key = request.headers.get("X-API-Key", "")
@@ -737,7 +815,7 @@ _MAX_RATE_LIMIT_KEYS = 10000  # 防止内存泄漏：最多跟踪的 IP:minute �
 # 高频本地轮询端点跳过限流（桌宠轮询/健康检查/前端初始化等只读查询，与 _API_GET_IGNORE 对齐）
 _RATE_LIMIT_WHITELIST_PATHS = (
     "/stream/pet/move", "/stream/pet/last-reply",
-    "/stream/pet/actions", "/stream/status", "/stream/sessions",
+    "/stream/status", "/stream/sessions",
     "/config", "/health", "/metrics", "/dashboard", "/dashboard/",
 )
 
@@ -763,25 +841,34 @@ def _cleanup_request_counts() -> None:
 
 # @link:block FnApiMainGetClientIp_35fe1b = Structure
 def _get_client_ip(request: Request) -> str:
-    """Q-7: Extract client IP, considering trusted reverse proxies"""
-    # Check if direct connection is from trusted proxy
+    """Q-7: Extract real client IP by stripping trusted proxies from the RIGHT of X-Forwarded-For."""
     if request.client and request.client.host in _TRUSTED_PROXIES:
-        forwarded_for = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-        if forwarded_for:
-            return forwarded_for
-    # Fall back to direct connection
+        xff = (request.headers.get("X-Forwarded-For") or "").strip()
+        if xff:
+            hops = [h.strip() for h in xff.split(",") if h.strip()]
+            for hop in reversed(hops):
+                if hop not in _TRUSTED_PROXIES:
+                    return hop
+            if hops:
+                return hops[-1]
     return request.client.host if request.client else "unknown"
 
 
 # 高频轮询 GET（桌宠状态/健康检查等）不记录到仪表盘请求日志
 _API_GET_IGNORE = {
     "/stream/pet/move", "/stream/pet/last-reply",
-    "/stream/pet/actions", "/stream/status", "/stream/sessions",
+    "/stream/status", "/stream/sessions",
     "/config", "/health", "/metrics", "/dashboard", "/dashboard/",
 }
 
-# 不记录 body 的内容类型（流式 / 二进制 / 表单上传）
-_API_BODY_IGNORE_CT = ("text/event-stream", "application/octet-stream")
+# 敏感路径：严禁将请求/响应体写入 SQLite 请求日志（防嵌套 {"set": "sk-..."} 与密钥回显外泄）
+_API_SENSITIVE_BODY_PREFIXES = ("/setup/sensitive/", "/config/api-key")
+
+# 不记录 body 的内容类型（流式 / 二进制 / 音视频 / 字体 / WASM）
+_API_BODY_IGNORE_CT = (
+    "text/event-stream", "application/octet-stream",
+    "audio/", "image/", "video/", "application/wasm", "font/",
+)
 # 不读取请求体的内容类型
 _API_REQ_BODY_IGNORE_CT = ("multipart/form-data", "application/x-www-form-urlencoded", "text/event-stream")
 
@@ -789,18 +876,20 @@ _API_REQ_BODY_IGNORE_CT = ("multipart/form-data", "application/x-www-form-urlenc
 _API_LOG_MAX_RESP_BODY = 8000
 _API_LOG_MAX_REQ_BODY = 4000
 
-# 脱敏：屏蔽常见密钥/口令字段的值（password/secret/api_key/token 等）
+# 脱敏：屏蔽常见密钥/口令字段的值（含嵌套 {"set": "..."}、sk- 密钥与 Bearer token）
 import re as _re
 _API_SECRET_PAT = _re.compile(
-    r'(?i)("?(?:password|passwd|secret|api[_-]?key|access[_-]?token|authorization|token)"?\s*[:=]\s*)([^",}]{4,})'
+    r'(?i)("?(?:password|passwd|secret|api[_-]?key|access[_-]?token|authorization|token)"?\s*[:=]\s*"?)((?:Bearer\s+)?[^",}\s]{4,})'
 )
+_API_BEARER_OR_SK_PAT = _re.compile(r'(?i)\b(?:Bearer\s+[A-Za-z0-9._\-]{8,}|sk-[A-Za-z0-9_\-]{12,})')
 
 
 # @link:block FnApiMainSanitizeBody_81ea36 = Structure
 def _sanitize_body(text: str) -> str:
     if not text:
         return ""
-    return _API_SECRET_PAT.sub(r"\1***", text)
+    s = _API_SECRET_PAT.sub(r"\1***", text)
+    return _API_BEARER_OR_SK_PAT.sub("***", s)
 
 
 # @link:block FnApiMainTruncateBody_61e481 = Structure
@@ -821,11 +910,17 @@ async def api_request_log_middleware(request: Request, call_next):
     流式响应（SSE）与二进制内容不读取 body，保留原响应直通。
     """
     t0 = time.monotonic()
+    _skip_sensitive_body = any(request.url.path.startswith(p) for p in _API_SENSITIVE_BODY_PREFIXES) or (
+        request.url.path.startswith("/config/")
+        and any(tok in request.url.path.upper() for tok in ("KEY", "SECRET", "PASSWORD", "TOKEN"))
+    )
     # 读取并缓存请求体（Starlette 会写入 request._body，不影响下游消费）
     req_body = ""
     try:
         ct = request.headers.get("content-type", "")
-        if request.method in ("POST", "PUT", "PATCH", "DELETE") and not any(k in ct for k in _API_REQ_BODY_IGNORE_CT):
+        if _skip_sensitive_body:
+            req_body = "[REDACTED_SENSITIVE_BODY]"
+        elif request.method in ("POST", "PUT", "PATCH", "DELETE") and not any(k in ct for k in _API_REQ_BODY_IGNORE_CT):
             req_body = _truncate_body(
                 _sanitize_body((await request.body()).decode("utf-8", errors="replace")), _API_LOG_MAX_REQ_BODY
             )
@@ -835,17 +930,19 @@ async def api_request_log_middleware(request: Request, call_next):
                 _sanitize_body("?" + request.url.query), _API_LOG_MAX_REQ_BODY
             )
     except Exception as _swallowed_err:
-        logger.debug(f"[api_request_log_middleware] ignored Exception: {_swallowed_err}")
+        logger.warning(f"[api_request_log_middleware] 请求日志落库失败: {_swallowed_err}")
 
     response = await call_next(request)
     try:
-        # 高频轮询 GET 不记录
-        if request.method == "GET" and request.url.path in _API_GET_IGNORE:
+        # 高频轮询 GET 或静态资源挂载不记录/不缓冲
+        if (request.method == "GET" and request.url.path in _API_GET_IGNORE) or request.url.path.startswith(("/audio/", "/pet/")):
             return response
 
         resp_body = ""
         resp_ct = response.headers.get("content-type", "")
-        if not any(k in resp_ct for k in _API_BODY_IGNORE_CT):
+        if _skip_sensitive_body:
+            resp_body = "[REDACTED_SENSITIVE_BODY]"
+        elif not any(k in resp_ct for k in _API_BODY_IGNORE_CT):
             # 消费响应体以便记录，随后重建响应（保留 headers / background）
             chunks = []
             async for chunk in response.body_iterator:
@@ -872,7 +969,7 @@ async def api_request_log_middleware(request: Request, call_next):
             response_body=resp_body,
         )
     except Exception as _swallowed_err:
-        logger.debug(f"[api_request_log_middleware] ignored Exception: {_swallowed_err}")
+        logger.warning(f"[api_request_log_middleware] 请求日志落库失败: {_swallowed_err}")
     return response
 
 
@@ -917,10 +1014,12 @@ def register_module_routers(app: FastAPI) -> None:
     app.include_router(stream_router)
     app.include_router(desktop_pet_router)
     app.include_router(management_router)
+    app.include_router(sensitive_setup_router)
     app.include_router(output_router)
     app.include_router(security_router)
-    # 自制插件（运行期提交源码那一层）的 HTTP 入口
-    app.include_router(authored_plugin_router)
+    # 自制插件（运行期提交源码那一层）的 HTTP 入口：默认关闭，仅显式开启 PLUGIN_AUTHORING_HTTP_ENABLED 时挂载
+    if bool(getattr(settings, "PLUGIN_AUTHORING_HTTP_ENABLED", False)):
+        app.include_router(authored_plugin_router)
     if settings.DIFFERENCE_DETECTOR_ENABLED:
         app.include_router(difference_router)
 
@@ -1012,6 +1111,109 @@ async def root():
         "status": "running",
         "storage_path": getattr(settings, "storage_path", "") or "",
     }}
+
+
+# @link:block FnApiMainA2aAgentCard_61a103 = Structure
+@app.get("/.well-known/agent.json")
+async def a2a_agent_card(request: Request):
+    """标准 A2A (Agent2Agent) Agent Card 发现端点。
+
+    架构边界声明：
+    - 进程内紧耦合多角色协作走 CognitiveBlackboard + ContextSlicer；
+    - 外部工具与数据源接入走 MCP（stdio / SSE / Streamable HTTP）；
+    - 跨服务 / 跨组织智能体发现与任务委托遵循 A2A Agent Card 规范。
+    """
+    base_url = str(request.base_url).rstrip("/")
+    skills_list = [
+        {
+            "id": "multi-agent-orchestration",
+            "name": "Multi-Agent Orchestration",
+            "description": "Event-driven CognitiveBlackboard & ContextSlicer (Large -> Supervisor -> Expert) with durable SQLite WAL checkpoints.",
+            "tags": ["orchestration", "blackboard", "checkpoint", "hitl"],
+        },
+        {
+            "id": "hybrid-knowledge-rag",
+            "name": "Hybrid Knowledge RAG & Causal Memory",
+            "description": "SQLite FTS5 BM25 + FAISS dense vector retrieval fused via RRF (k=60), plus structured episodic & causal memory.",
+            "tags": ["rag", "hybrid-search", "rrf", "memory"],
+        },
+        {
+            "id": "mcp-tool-execution",
+            "name": "MCP & Sandboxed Tool Execution",
+            "description": "Progressive tool disclosure (core_only + Hybrid tools_search), multi-transport MCP hot-swap, fail-closed gate & Docker sandbox.",
+            "tags": ["mcp", "tools", "sandbox", "security"],
+        },
+    ]
+    # 同步扫描仓库内置 SKILL.md 目录摘要
+    try:
+        skills_root = Path(__file__).resolve().parents[1] / "skills"
+        if skills_root.is_dir():
+            for skill_md in sorted(skills_root.glob("*/SKILL.md"))[:20]:
+                sid = skill_md.parent.name
+                skills_list.append(
+                    {
+                        "id": f"skill:{sid}",
+                        "name": sid,
+                        "description": f"Progressive disclosure skill loaded from skills/{sid}/SKILL.md",
+                        "tags": ["skill", "progressive-disclosure"],
+                    }
+                )
+    except Exception:
+        pass
+
+    return {
+        "name": "Cortex Agent",
+        "description": "Production-oriented Multi-Agent Runtime & Harness (Context Engineering, MCP, OTel GenAI, Fail-Closed Sandbox, Evals-as-Code).",
+        "url": base_url,
+        "version": _CORTEX_VERSION,
+        "protocolVersion": "0.2.6",
+        "capabilities": {
+            "streaming": True,
+            "pushNotifications": False,
+            "stateTransitionHistory": True,
+        },
+        "defaultInputModes": ["text/plain", "application/json", "image/jpeg"],
+        "defaultOutputModes": ["text/plain", "text/event-stream", "application/json"],
+        "skills": skills_list,
+        "endpoints": {
+            "sse": f"{base_url}/stream/sse/{{session_id}}",
+            "websocket": f"{base_url}/stream/ws/{{session_id}}",
+            "observability": f"{base_url}/observability/traces",
+            "health": f"{base_url}/health",
+        },
+        "protocols": {
+            "intra_process": "CognitiveBlackboard + ContextSlicer",
+            "tool_data_layer": "MCP (stdio / SSE / Streamable HTTP)",
+            "cross_service": "A2A Agent Card (/.well-known/agent.json)",
+        },
+    }
+
+
+# @link:block FnApiMainListObservabilityTraces_30a101 = Structure
+@app.get("/observability/traces")
+async def list_observability_traces(limit: int = 50):
+    """查询最近 Agent Trace 聚合列表（延迟 / TTFT / Token / KV-Cache 命中率 / 估算费用）。"""
+    from infra.observability.otel_tracer import get_tracer
+
+    tracer = get_tracer()
+    items = tracer.store.list_traces(limit=limit) if tracer.store is not None else []
+    return {"success": True, "data": {"items": items, "count": len(items)}}
+
+
+# @link:block FnApiMainGetObservabilityTrace_30a102 = Structure
+@app.get("/observability/traces/{trace_id}")
+async def get_observability_trace(trace_id: str):
+    """查询单条 Trace 的完整有序 Span 瀑布树。"""
+    from infra.observability.otel_tracer import get_tracer
+
+    tracer = get_tracer()
+    detail = tracer.store.get_trace(trace_id) if tracer.store is not None else None
+    if detail is None:
+        return JSONResponse(
+            status_code=404,
+            content=error_response(ErrorCode.NOT_FOUND, f"Trace 不存在: {trace_id}").model_dump(),
+        )
+    return {"success": True, "data": detail}
 
 
 # @link:block FnApiMainHealthCheck_e7c568 = Structure
@@ -1127,9 +1329,9 @@ def _fetch_latest_release_version(timeout: float = 8.0) -> dict:
 # @link:block FnApiMainSystemDoctor_56ed94 = Structure
 @app.get("/system/doctor")
 async def system_doctor():
-    """前置自检 — ffmpeg/原生依赖/密钥/权重逐项体检（附修复建议）"""
+    """前置自检 — ffmpeg/原生依赖/密钥/权重逐项体检（放到线程池避免阻塞事件循环）"""
     from api.doctor import run_doctor
-    return run_doctor()
+    return await asyncio.to_thread(run_doctor)
 
 
 # @link:block FnApiMainSystemLicenses_ec62ec = Structure
@@ -1212,7 +1414,7 @@ class MemoryLibRequest(BaseModel):
 # @link:block FnApiMainGetConfig_3c8351 = Structure
 @app.get("/config")
 async def get_config():
-    """读取当前运行时配置（仅返回可修改的配置项；大小写字段名保持一致）"""
+    """读取当前运行时配置（仅返回可修改的配置项；所有密钥/口令类字段强制脱敏，绝不回传明文）"""
     config_data = {}
     for key in _MODIFIABLE_CONFIG_KEYS:
         val = getattr(settings, key, None)
@@ -1220,7 +1422,11 @@ async def get_config():
             val = getattr(settings, key.lower(), None)
         if val is not None:
             actual = key if key in type(settings).model_fields else key.lower()
-            config_data[actual] = val
+            ku = actual.upper()
+            if ku in _SENSITIVE_CONFIG_KEYS or any(tok in ku for tok in ("API_KEY", "SECRET", "PASSWORD", "TOKEN")):
+                config_data[actual] = "***" if str(val).strip() else ""
+            else:
+                config_data[actual] = val
     return {"data": config_data}
 
 
@@ -1575,7 +1781,11 @@ async def delete_custom_agent(role: str):
 async def toggle_agent_active(role: str, body: dict = None):
     """切换 agent 启用/禁用状态"""
     body = body or {}
-    active = body.get("active", True)
+    raw_active = body.get("active", True)
+    if not isinstance(raw_active, bool):
+        return JSONResponse(status_code=422, content={"success": False,
+                            "error": {"code": "VALIDATION_ERROR", "message": "active 必须为布尔值"}})
+    active = raw_active
     # 检查 agent 是否存在（内置或自定义）
     from config.prompts.loader import get_loader
     builtin_roles = (get_loader().load("roles") or {}).get("roles") or {}
@@ -1697,24 +1907,41 @@ async def get_api_key(request: Request):
 # @link:block FnApiMainUpdateConfig_946514 = Structure
 @app.put("/config/{key}")
 async def update_config(key: str, body: PutConfigRequest):
-    """更新运行时配置项（仅限允许列表内的 key）"""
+    """更新运行时配置项（仅限允许列表内的非敏感 key；敏感 key 统一走 /setup/sensitive/apply）"""
     key_upper = key.upper()
+    if key_upper in _SENSITIVE_CONFIG_KEYS:
+        msg = f"敏感配置项 '{key_upper}' 已收归统一敏感配置出口，请使用 /setup/sensitive/apply 提交"
+        return JSONResponse(
+            status_code=409,
+            content={
+                "success": False,
+                "code": "USE_SENSITIVE_SETUP",
+                "message": msg,
+                "endpoint": "/setup/sensitive/apply",
+                "error": {"code": "USE_SENSITIVE_SETUP", "message": msg},
+            },
+        )
     if key_upper not in _MODIFIABLE_CONFIG_KEYS:
         return JSONResponse(
             status_code=403,
             content=error_response(ErrorCode.FORBIDDEN, f"配置项 '{key}' 不允许通过 API 修改").model_dump()
         )
 
-    # 检查字段是否存在（兼容大小写字段名：大写如 CORTEX_MODE，小写如 launch_at_startup）
-    field_info = type(settings).model_fields.get(key_upper) or type(settings).model_fields.get(key)
-    if field_info is None:
+    # 检查字段是否存在（兼容大小写字段名：大写如 CORTEX_MODE，小写如 launch_at_startup / prevent_sleep）
+    fields = type(settings).model_fields
+    key_lower = key.lower()
+    actual = (
+        key_upper if key_upper in fields
+        else (key if key in fields else (key_lower if key_lower in fields else None))
+    )
+    field_info = fields.get(actual) if actual else None
+    if field_info is None or actual is None:
         return JSONResponse(
             status_code=404,
             content=error_response(ErrorCode.NOT_FOUND, f"配置项 '{key_upper}' 不存在").model_dump()
         )
 
     # 通过 Pydantic 校验新值（含类型转换与字段级 @field_validator）
-    actual = key_upper if key_upper in type(settings).model_fields else key
     try:
         import inspect
         from pydantic import TypeAdapter
@@ -1752,10 +1979,21 @@ async def update_config(key: str, body: PutConfigRequest):
                 logger.info(f"模型配置已变更，重建模型实例: {key_upper}")
             except Exception as _reload_err:
                 logger.warning(f"模型实例重建失败（可手动重启后端）: {_reload_err}")
-        # 记忆模型（或回退用的视觉模型）配置变更 → 重置记忆提取模型客户端缓存
-        if key_upper in _MEMORY_MODEL_CONFIG_KEYS or key_upper in {
-            "VISION_API_KEY", "VISION_API_URL", "VISION_API_MODEL", "VISION_API_FORMAT"
+        # 模型上下文窗口变更 → 同步刷新在线 runner 与活跃会话的 contextPressure 投影
+        if key_upper in {
+            "LARGE_MODEL_CONTEXT_LENGTH",
+            "MEDIUM_MODEL_CONTEXT_LENGTH",
+            "SMALL_MODEL_CONTEXT_LENGTH",
+            "CONTEXT_WINDOW_SIZE",
         }:
+            try:
+                from modules.thinking import projections as _proj
+                _proj.sync_active_context_window()
+                logger.info(f"上下文窗口配置已同步到活跃会话: {key_upper} = {validated}")
+            except Exception as _ctx_sync_err:
+                logger.warning(f"活跃会话上下文窗口同步失败: {_ctx_sync_err}")
+        # 记忆模型配置变更 → 重置记忆提取模型客户端缓存
+        if key_upper in _MEMORY_MODEL_CONFIG_KEYS:
             try:
                 from modules.memory.event_reducer import reset_memory_model_client
                 reset_memory_model_client()
@@ -1771,18 +2009,26 @@ async def update_config(key: str, body: PutConfigRequest):
                 _apply_autostart(bool(validated))
             elif key_upper == "PERCEPTION_ENABLED":
                 from modules.perception.setup import get_perception_system
+                from modules.perception.integrator import get_perception_integrator
                 ps = get_perception_system()
+                integrator = get_perception_integrator()
                 if validated:
                     ps.setup()
                     ps.start()
-                    logger.info("感知系统已启动（运行时开启）")
+                    integrator.start()
+                    logger.info("感知系统与集成器已启动（运行时开启）")
                 else:
+                    integrator.stop()
                     ps.stop()
-                    logger.info("感知系统已停止（运行时关闭）")
+                    logger.info("感知系统与集成器已停止（运行时关闭）")
             elif key_upper == "DESKTOP_PET_ENABLED":
                 from modules.desktop_pet.pet_engine import PetEngine
+                from modules.perception.setup import get_perception_system
                 try:
-                    engine = PetEngine.get_instance()
+                    ps = get_perception_system()
+                    engine = PetEngine.get_instance(ps.event_bus)
+                    if getattr(engine, "_event_bus", None) is None and getattr(ps, "event_bus", None) is not None:
+                        engine._event_bus = ps.event_bus
                     if validated:
                         engine.start()
                         logger.info("桌宠已启动（运行时开启）")

@@ -15,7 +15,7 @@ from utils.logger import setup_logger
 
 logger = setup_logger("management_core")
 
-PROJECT_ROOT = FilePath(__file__).resolve().parents[2]
+PROJECT_ROOT = FilePath(__file__).resolve().parents[3]
 
 
 @dataclass
@@ -86,16 +86,6 @@ class ModuleRegistry:
         """获取所有模块"""
         return list(self.modules.values())
     
-# @link:block FnModulesManagementCoreCollectorUpdateStatus_96c58f = Structure
-    def update_status(self, name: str, status: str, info: Dict = None) -> None:
-        """更新模块状态"""
-        if name in self.modules:
-            self.modules[name].status = status
-            self.modules[name].last_check = time.time()
-            if info:
-                self.modules[name].info.update(info)
-
-
 class StatusCollector:
     """状态收集器 - 收集所有模块状态"""
     
@@ -259,6 +249,8 @@ class StatusCollector:
             tables = []
             row_counts = {}
             
+            db_ok = True
+            conn = None
             try:
                 conn = sqlite3.connect(db_path)
                 cursor = conn.cursor()
@@ -272,13 +264,20 @@ class StatusCollector:
                         cursor.execute(f"SELECT COUNT(*) FROM {safe_table}")
                         row_counts[table] = cursor.fetchone()[0]
                     except Exception as e:
-                        logger.debug(f"统计表 {table} 行数失败: {e}")
-                conn.close()
+                        logger.warning(f"统计表 {table} 行数失败: {e}")
             except Exception as e:
-                logger.debug(f"健康检查数据库连接失败: {e}")
+                db_ok = False
+                # 连不上库却返回 healthy + 空 row_counts，健康面板会撒谎
+                logger.warning(f"健康检查数据库连接失败: {e}", exc_info=True)
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
             
             return {
-                "status": "healthy",
+                "status": "healthy" if db_ok else "error",
                 "cache_mode": stats.get("mode", "unknown"),
                 "cache_size": stats.get("size", 0),
                 "database_path": db_path,

@@ -83,16 +83,19 @@ class GlobalErrorBus:
         sys.excepthook = self._handle_uncaught_exception
         threading.excepthook = self._handle_thread_exception
         self._original_loop_exception_handler = None
+        self._has_asyncio_handler = False
 
 # @link:block FnInfraErrorBusSetupAsyncioHandler_b62c7d = Structure
     def setup_asyncio_handler(self, loop: asyncio.AbstractEventLoop):
         self._original_loop_exception_handler = loop.get_exception_handler()
+        self._has_asyncio_handler = True
         loop.set_exception_handler(self._handle_asyncio_exception)
 
 # @link:block FnInfraErrorBusRestoreAsyncioHandler_c8cd80 = Structure
     def restore_asyncio_handler(self, loop: asyncio.AbstractEventLoop):
-        if self._original_loop_exception_handler is not None:
+        if self._has_asyncio_handler:
             loop.set_exception_handler(self._original_loop_exception_handler)
+            self._has_asyncio_handler = False
 
     # @link:block ErrReport = Emit
     def report_error(self, error: Exception, context: ErrorContext = None):
@@ -103,13 +106,19 @@ class GlobalErrorBus:
         if report.stack:
             self.logger.debug("Stack trace:\n%s", report.stack)
 
-        ctx_dict = context.extra if context and context.extra else {}
+        ctx_dict = dict(context.extra) if context and context.extra else {}
         ctx_dict["module"] = context.module if context else ""
         ctx_dict["function"] = context.function if context else ""
         self._push_to_ws(type(error).__name__, str(error), ctx_dict)
 
 # @link:block FnInfraErrorBusBuildReport_cad64f = Structure
     def _build_report(self, error: Exception, context: ErrorContext = None) -> ErrorReport:
+        if error is not None and getattr(error, "__traceback__", None) is not None:
+            stack = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+        else:
+            stack = traceback.format_exc()
+            if stack.strip() == "NoneType: None":
+                stack = ""
         return ErrorReport(
             timestamp=datetime.now().isoformat(),
             source="error_bus",
@@ -117,8 +126,8 @@ class GlobalErrorBus:
             function=context.function if context else "unknown",
             error_type=type(error).__name__,
             message=str(error),
-            context=context.extra if context and context.extra else {},
-            stack=traceback.format_exc(),
+            context=dict(context.extra) if context and context.extra else {},
+            stack=stack,
         )
 
 # @link:block FnInfraErrorBusFormatError_31223a = Structure
@@ -150,8 +159,11 @@ class GlobalErrorBus:
 
 # @link:block FnInfraErrorBusHandleThreadException_ed39f3 = Structure
     def _handle_thread_exception(self, args: threading.ExceptHookArgs):
+        exc = args.exc_value if args.exc_value is not None else RuntimeError(
+            f"Thread exception without value: {args.exc_type}"
+        )
         self.report_error(
-            args.exc_value,  # type: ignore[arg-type]
+            exc,  # type: ignore[arg-type]
             ErrorContext(
                 module="thread",
                 function=args.thread.name if args.thread else "unknown_thread",
@@ -163,11 +175,18 @@ class GlobalErrorBus:
     def _handle_asyncio_exception(self, loop: asyncio.AbstractEventLoop, context: Dict):
         exception = context.get("exception")
         if exception:
+            task = context.get("task")
+            if task is not None and hasattr(task, "get_name"):
+                task_name = task.get_name()
+            elif task is not None:
+                task_name = str(task)
+            else:
+                task_name = "unknown"
             self.report_error(
                 exception,
                 ErrorContext(
                     module="asyncio",
-                    function=context.get("task", "unknown_task").get_name() if context.get("task") else "unknown",
+                    function=task_name,
                     extra={"message": context.get("message")}
                 )
             )

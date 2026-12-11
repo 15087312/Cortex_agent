@@ -14,20 +14,97 @@ logger = setup_logger("external_api")
 
 # @link:block FnInfraToolManagerToolsExternalApiIsPrivateIp_897066 = Structure
 def _is_private_ip(url: str) -> bool:
-    """检查 URL 是否指向私有/内部 IP（防 SSRF）。
-
-    与 web_fetch 共用同一套口径：不要直接用 ip.is_reserved（会把公网保留段
-    误判为内网），IPv6 也只认 ULA / link-local。
-    """
+    """检查 URL 是否指向私有/内部 IP（防 SSRF，非 http(s) 或空主机名一律 fail-closed）。"""
     try:
         from urllib.parse import urlparse
         from infra.tool_manager.tools.web_fetch import _is_private_ip as _check
-        hostname = urlparse(url).hostname or ""
-        if hostname:
-            return _check(hostname)
-        return False
-    except Exception:
-        return False
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            return True
+        hostname = parsed.hostname or ""
+        if not hostname:
+            return True
+        return _check(hostname)
+    except Exception as e:
+        # SSRF 守卫失败必须 fail-closed：返回 False 会放行内网/元数据地址。
+        logger.warning(f"[external_api] SSRF 地址检查失败，拒绝请求 {url}: {e}", exc_info=True)
+        return True
+
+
+def _safe_request(method: str, url: str, *, data=None, headers=None, timeout: int = 30, max_chars: int = 100000, use_request: bool = False):
+    """逐跳校验 SSRF 重定向并限制响应体大小，避免 302 绕过与大响应 OOM。"""
+    from urllib.parse import urljoin
+    import requests
+
+    current_url = url
+    current_method = method
+    current_data = data
+    resp = None
+    for _ in range(6):
+        if not use_request and current_method == "GET":
+            resp = requests.get(
+                current_url,
+                headers=headers or {},
+                timeout=timeout,
+                allow_redirects=False,
+                stream=True,
+            )
+        elif not use_request and current_method == "POST":
+            resp = requests.post(
+                current_url,
+                data=current_data,
+                headers=headers or {},
+                timeout=timeout,
+                allow_redirects=False,
+                stream=True,
+            )
+        else:
+            resp = requests.request(
+                method=current_method,
+                url=current_url,
+                data=current_data,
+                headers=headers or {},
+                timeout=timeout,
+                allow_redirects=False,
+                stream=True,
+            )
+        if getattr(resp, "status_code", 0) in (301, 302, 303, 307, 308) and (getattr(resp, "headers", None) or {}).get("location"):
+            next_url = urljoin(current_url, resp.headers["location"])
+            if callable(getattr(resp, "close", None)):
+                resp.close()
+            if _is_private_ip(next_url):
+                raise ValueError(f"禁止重定向到内部/私有网络地址（SSRF 防护）: {next_url}")
+            current_url = next_url
+            if resp.status_code in (301, 302, 303):
+                current_method = "GET"
+                current_data = None
+            continue
+        break
+
+    try:
+        max_bytes = max_chars * 4
+        truncated = False
+        if callable(getattr(resp, "iter_content", None)):
+            buf = bytearray()
+            for chunk in resp.iter_content(chunk_size=16384):
+                if not chunk:
+                    continue
+                if len(buf) + len(chunk) > max_bytes:
+                    buf.extend(chunk[: max(0, max_bytes - len(buf))])
+                    truncated = True
+                    break
+                buf.extend(chunk)
+            encoding = getattr(resp, "encoding", None) or getattr(resp, "apparent_encoding", None) or "utf-8"
+            raw_text = bytes(buf).decode(encoding, errors="replace")
+        else:
+            raw_text = str(getattr(resp, "text", "") or "")
+    finally:
+        if callable(getattr(resp, "close", None)):
+            resp.close()
+
+    if len(raw_text) > max_chars:
+        truncated = True
+    return resp, raw_text[:max_chars], len(raw_text), truncated
 
 
 # @link:block HTTP_Get_Emit = Emit
@@ -48,9 +125,8 @@ def http_get(url: str, headers: Optional[str] = None, timeout: Optional[int] = 3
             import json
             try: parsed_headers = json.loads(headers)
             except json.JSONDecodeError: return {"error": "headers 不是有效的 JSON"}
-        resp = requests.get(url, headers=parsed_headers, timeout=timeout, allow_redirects=True)
-        content = resp.text[:100000]
-        return {"success": resp.ok, "status_code": resp.status_code, "url": resp.url, "content": content, "content_type": resp.headers.get("content-type", ""), "content_length": len(resp.text)}
+        resp, content, content_length, _ = _safe_request("GET", url, headers=parsed_headers, timeout=timeout)
+        return {"success": resp.ok, "status_code": resp.status_code, "url": resp.url, "content": content, "content_type": resp.headers.get("content-type", ""), "content_length": content_length}
     except requests.exceptions.Timeout: return {"error": f"请求超时（{timeout}秒）", "url": url}
     except requests.exceptions.ConnectionError as e: return {"error": f"连接失败: {e}"}
     except Exception as e: return {"error": str(e)}
@@ -75,9 +151,8 @@ def http_post(url: str, data: Optional[str] = None, headers: Optional[str] = Non
             import json
             try: parsed_headers = json.loads(headers)
             except json.JSONDecodeError: return {"error": "headers 不是有效的 JSON"}
-        resp = requests.post(url, data=data, headers=parsed_headers, timeout=timeout, allow_redirects=True)
-        content = resp.text[:100000]
-        return {"success": resp.ok, "status_code": resp.status_code, "url": resp.url, "content": content, "content_type": resp.headers.get("content-type", ""), "content_length": len(resp.text)}
+        resp, content, content_length, _ = _safe_request("POST", url, data=data, headers=parsed_headers, timeout=timeout)
+        return {"success": resp.ok, "status_code": resp.status_code, "url": resp.url, "content": content, "content_type": resp.headers.get("content-type", ""), "content_length": content_length}
     except requests.exceptions.Timeout: return {"error": f"请求超时（{timeout}秒）", "url": url}
     except requests.exceptions.ConnectionError as e: return {"error": f"连接失败: {e}"}
     except Exception as e: return {"error": str(e)}
@@ -119,11 +194,9 @@ def call_external_api(url: str, method: str = "GET", data: Optional[str] = None,
 
     try:
         import requests
-        resp = requests.request(
-            method=method, url=url, data=data,
-            headers=parsed_headers, timeout=timeout, allow_redirects=True,
+        resp, content, content_length, truncated = _safe_request(
+            method, url, data=data, headers=parsed_headers, timeout=timeout, use_request=True,
         )
-        content = resp.text[:100000]
         return {
             "success": resp.ok,
             "status_code": resp.status_code,
@@ -131,8 +204,8 @@ def call_external_api(url: str, method: str = "GET", data: Optional[str] = None,
             "url": resp.url,
             "content": content,
             "content_type": resp.headers.get("content-type", ""),
-            "content_length": len(resp.text),
-            "truncated": len(resp.text) > 100000,
+            "content_length": content_length,
+            "truncated": truncated,
         }
     except Exception as e:
         return {"error": f"{method} {url} 失败: {e}"}

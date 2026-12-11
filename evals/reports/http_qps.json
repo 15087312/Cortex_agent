@@ -1,0 +1,61 @@
+{
+  "workers": 1,
+  "results": [
+    {
+      "path": "/health",
+      "concurrency": 32,
+      "duration_s": 4.02,
+      "ok_requests": 3105,
+      "errors": 0,
+      "status_counts": {
+        "200": 3105
+      },
+      "qps": 772.9,
+      "p50_ms": 39.03,
+      "p95_ms": 49.83,
+      "p99_ms": 96.93
+    },
+    {
+      "path": "/.well-known/agent.json",
+      "concurrency": 32,
+      "duration_s": 4.03,
+      "ok_requests": 3393,
+      "errors": 0,
+      "status_counts": {
+        "200": 3393
+      },
+      "qps": 841.8,
+      "p50_ms": 34.8,
+      "p95_ms": 50.81,
+      "p99_ms": 90.96
+    },
+    {
+      "path": "/observability/traces?limit=20",
+      "concurrency": 32,
+      "duration_s": 4.04,
+      "ok_requests": 1689,
+      "errors": 0,
+      "status_counts": {
+        "200": 1689
+      },
+      "qps": 418.0,
+      "p50_ms": 73.76,
+      "p95_ms": 79.96,
+      "p99_ms": 134.78
+    },
+    {
+      "path": "/stream/sse/bench_sess?last_event_id=0",
+      "concurrency": 32,
+      "duration_s": 4.03,
+      "ok_requests": 1056,
+      "errors": 0,
+      "status_counts": {
+        "200": 1056
+      },
+      "qps": 261.7,
+      "p50_ms": 103.49,
+      "p95_ms": 202.1,
+      "p99_ms": 246.93
+    }
+  ]
+}

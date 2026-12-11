@@ -80,14 +80,14 @@ def _custom_engine(monkeypatch, outputs):
     e = PetEngine()
     e._client = _EmptyThenTextClient(outputs)
     e._client_cfg = ("", "", "", "", "")
-    monkeypatch.setattr(PetEngine, "_capture_screen_vision", AsyncMock(return_value=""))
     return e
 
 
 @pytest.mark.asyncio
 async def test_no_reply_streak_counts_user_turns_only(monkeypatch, _pet_db):
-    # _react_cycle 内部最多重试 10 步，每轮都要给够空输出才会整轮无产出
-    e = _custom_engine(monkeypatch, [""] * 20 + ["回答"])
+    # 单拍空输出即结束本轮（不再在 cycle 内空刷 10 次 API），每轮消耗 1 个输出
+    e = _custom_engine(monkeypatch, ["", "", "回答"])
+    monkeypatch.setattr("modules.desktop_pet.react_loop.asyncio.sleep", AsyncMock())
     loop = CustomLoop()
 
     assert await loop.run(e, "第一问") == ""
@@ -231,6 +231,20 @@ async def test_after_reply_self_thought_without_tags_is_silent(monkeypatch, _pet
     assert played == []
 
 
+@pytest.mark.asyncio
+async def test_after_reply_auto_speak_reads_every_text(monkeypatch, _pet_db):
+    """auto_speak 开关打开后，自主思考的纯文本也会朗读（显式 say 仍优先）。"""
+    _pet_db.update_config({"auto_speak": True})
+    e, spoken, played = _speech_engine(monkeypatch)
+    await e._after_reply("（他今天好像很累）", user_turn=False)
+    assert spoken == ["（他今天好像很累）"]
+    assert played == ["/tmp/tts.wav"]
+
+    e2, spoken2, _ = _speech_engine(monkeypatch)
+    await e2._after_reply("（观察）<say>歇一会儿吧</say>", user_turn=False)
+    assert spoken2 == ["歇一会儿吧"]
+
+
 # ── 麦克风监听（假 pyaudio + 假 ASR） ──
 
 def _frame(amplitude: int, samples: int = 480) -> bytes:
@@ -278,6 +292,13 @@ def test_mic_listener_detects_utterance(monkeypatch):
 
     got, starts = [], []
 
+    monkeypatch.setattr(
+        "modules.perception.voiceprint_gate.evaluate_voiceprint",
+        lambda *a, **kw: {
+            "enabled": True, "allowed": True, "identified": True, "is_owner": True,
+            "speaker": "主人", "role": "owner", "similarity": 0.91, "reason": "owner_matched",
+        },
+    )
     monkeypatch.setattr(
         "modules.desktop_pet.voice.asr.transcribe_pcm",
         lambda pcm, **kw: "你好呀" if pcm else None,

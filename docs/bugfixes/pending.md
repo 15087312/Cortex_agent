@@ -26,3 +26,17 @@
 | 94 | chat.js thinking | 子串去重误杀（includes 匹配） | "分析需求" 被 "分析需求并制定方案" 包含，后者跳过 | 改为精确匹配（Set 或 trim 比较） | ✅ 已修（`_thinkingSeen` Set 精确匹配） |
 
 详见 [`docs/bugfixes/`](./README.md) 中的 §85–§94、§96、§101–§102。
+
+## 2026-11-23 死代码审计新增待确认项（§136–§141）
+
+> 来源：全项目死代码审计的逐函数正反理由（方法与结论见 `09-process-docs.md` §142）；过程清单已删。
+> 这些是 API/产品取舍，不是明确 bug，按纪律先登记、不擅自改语义。
+
+| # | 模块 | 问题 | 影响 | 建议修复 | 状态 |
+|---|------|------|------|----------|------|
+| 136 | config/settings.py / providers.registry / tool_registry | 5 个公共 API 零生产调用（全链路调研结论并入 `09-process-docs.md` §142） | 仓库外消费者无法静态排除；文档曾承诺 unregister_by_plugin | ✅ 已删：`set_persona`/`set_system_override`（原子版取代）、`get_persona_preset`（列表已含全字段）、`resolve_spec`（从未接线）、`unregister_by_plugin`（与当前 undo 机制不兼容）；测试与文档已同步 | ✅ 已关闭 |
+| 137 | infra/tool_manager/context_budget.py、tool_discovery.py | 两个子系统生产零调用（调研见 `docs/decision-136-to-139-2026-11-24.md 第一部分`） | 能力被现有机制覆盖；仓库外消费者无法静态排除 | ✅ 已删：两模块 + 29 单测 + 3 集成断言；文档同步；`context_controller` 端口注册未受影响 | ✅ 已关闭 |
+| 138 | ui_interactor / 实时语音 / MCP replace_server | 三条线的功能调研见 `docs/decision-136-to-139-2026-11-24.md 第二部分` | 细化动作/全双工语音/热替换均为真代码但此前无产品入口 | ✅ 已接：5 个细化动作经 `ui_semantic_tools` 暴露给模型（修跨平台修饰键）；全双工 WS 修 TTS URL/回执/离线 VAD/串音/双播放/鉴权并加前端 PCM 客户端；`replace_server` 修 14 字段保真+失败回滚+在途排空并经 `mcp_replace_server` 工具暴露 | ✅ 已关闭 |
+| 139 | control_tools.py:529 SET_MEMORY_FOCUS_TOOL | 半接线：schema 未注册、无校验、无重置（调研见 `docs/decision-136-to-139-2026-11-24.md 第三部分`） | 原"提示注入风险"实为模型自选记忆的自我导向；持续成本真实存在 | ✅ 已接：配比改为按权重分配条数（70/20/10 → 6/2/1，真实 FAISS 验证），schema 注册 + 仅 large 可见，权重校验 + 成功/失败回执 + reset + 任务边界清除，prompt 标注焦点；文档同步 | ✅ 已关闭 |
+| 140 | full-audit P3/P4 遗留 | 全部关闭：`send_json_from_thread` 增加真实 ack 往返（require_ack 帧 + WS/HTTP 回执），握手优先 ack、超时回退存在性判断；日志脱敏、session_guidance 并发/清理均已修 | 已无遗留 | 已修 | ✅ 已关闭 |
+| 141 | event_store.py:352 increment_mention | `mention_count` 话题热度统计无生产写入（旧审计已标 P2） | 热度字段恒为 0 | ✅ 已修：`EventReducer.reduce` 跨会话去重时调用 `store.increment_mention()`（event_reducer.py:313），热度信号生效 | ✅ 已关闭 |

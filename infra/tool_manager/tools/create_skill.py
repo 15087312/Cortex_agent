@@ -30,7 +30,7 @@ logger = setup_logger("create_skill_tool")
     },
     risk_level="LOW",
     category="mutation",
-    core=True,
+    core=False,
     tags=["learning"],
 )
 async def create_skill(

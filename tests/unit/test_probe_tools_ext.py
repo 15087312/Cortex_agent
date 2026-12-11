@@ -71,7 +71,7 @@ def test_intermediate_no_thought(monkeypatch):
     assert out["success"] is False
 
 
-def test_intermediate_with_thought(monkeypatch):
+async def test_intermediate_with_thought(monkeypatch):
     long_content = "【步骤】\n\n这是一段超过二十个字符的思考内容段落内容内容内容内容内容。"
     entries = [{"type": "thought", "content": long_content}]
     bb = MagicMock()
@@ -82,12 +82,21 @@ def test_intermediate_with_thought(monkeypatch):
     )
     engine = MagicMock()
     monkeypatch.setattr("modules.thinking.context.compression.get_compression_engine", lambda: engine)
-    bus = MagicMock()
-    bus.send = AsyncMock()
+    # 真 MessageBus：结论是 preliminary_response 真送达 broadcast 收件人。
+    # 旧版只有假 bus.send 的 AsyncMock，而且同步用例根本没有 running loop，
+    # 生产 create_task 压根没执行——假绿。
+    from modules.thinking.communication.message_bus import ModelMessageBus
+
+    bus = ModelMessageBus()
     monkeypatch.setattr("modules.thinking.communication.message_bus.get_message_bus", lambda: bus)
     out = pt.request_intermediate_response(max_length=100, _caller_role="expert")
     assert out["success"] is True
     assert "思考内容段落" in out["content"]
+    await asyncio.sleep(0)  # 让 create_task(bus.send(msg)) 真跑完
+    delivered = await bus.receive("broadcast")
+    assert len(delivered) == 1
+    assert delivered[0].content["action"] == "preliminary_response"
+    assert delivered[0].content["content"] == out["content"]
 
 
 def test_intermediate_send_fails(monkeypatch):
@@ -120,14 +129,14 @@ def test_intermediate_without_running_loop(monkeypatch):
     )
     engine = MagicMock()
     monkeypatch.setattr("modules.thinking.context.compression.get_compression_engine", lambda: engine)
-    bus = MagicMock()
-    bus.send = AsyncMock()
+    # 真总线：无 running loop 时生产不该把消息排进总线
+    from modules.thinking.communication.message_bus import ModelMessageBus
+
+    bus = ModelMessageBus()
     monkeypatch.setattr("modules.thinking.communication.message_bus.get_message_bus", lambda: bus)
     out = pt.request_intermediate_response()
     assert out["success"] is True
-
-
-# ── adapters ───────────────────────────────────────────────────────────
+    assert asyncio.run(bus.receive("broadcast")) == []
 
 def test_difference_notifier_ok(monkeypatch):
     n = ad.DifferenceDetectorActivityNotifier()

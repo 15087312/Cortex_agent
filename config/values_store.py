@@ -149,7 +149,10 @@ class ValueSystem:
 
         new_rule = f"- {rule}"
         if new_rule not in content:
-            lines.insert(insert_index, new_rule)
+            if not section_found:
+                lines.extend(["", f"[{section}]", new_rule])
+            else:
+                lines.insert(insert_index, new_rule)
             self.save("\n".join(lines))
             logger.info(f"添加规则: [{section}] {rule}")
 
@@ -179,28 +182,62 @@ class ValueSystem:
 # @link:block FnConfigValuesStoreUpdateRule_891377 = Structure
     def update_rule(self, section: str, old_rule: str, new_rule: str):
         content = self.load()
-        new_content = content.replace(f"- {old_rule}", f"- {new_rule}")
+        lines = content.split("\n")
+        in_target = False
+        changed = False
+        out_lines: List[str] = []
+        for line in lines:
+            stripped = line.strip()
+            if stripped == f"[{section}]":
+                in_target = True
+                out_lines.append(line)
+                continue
+            if in_target and stripped.startswith("[") and stripped.endswith("]"):
+                in_target = False
+            if in_target and stripped == f"- {old_rule}":
+                out_lines.append(f"- {new_rule}")
+                changed = True
+                continue
+            out_lines.append(line)
 
-        if new_content != content:
-            self.save(new_content)
-            logger.info(f"更新规则: {old_rule} → {new_rule}")
+        if changed:
+            self.save("\n".join(out_lines))
+            logger.info(f"更新规则: [{section}] {old_rule} → {new_rule}")
 
     # @link:block ValueSystem_Cleanup = Guard
     def cleanup(self):
+        raw = self.load()
+        # 保留 [基本原则] 原文行（它不是 "- " 列表格式，旧实现会将其整个清空）
+        base_principle_lines: List[str] = []
+        in_base = False
+        for ln in raw.split("\n"):
+            st = ln.strip()
+            if st == "[基本原则]":
+                in_base = True
+                continue
+            if in_base and st.startswith("[") and st.endswith("]"):
+                in_base = False
+            elif in_base and st and not st.startswith("- "):
+                base_principle_lines.append(ln)
+
         sections = self.get_values_dict()
         clean_lines = [
             "# AI 核心价值观（可自我修改）",
             "# 这是 AI 的行为准则，会在每次思考时加载",
             "",
         ]
+        if base_principle_lines:
+            clean_lines.append("[基本原则]")
+            clean_lines.extend(base_principle_lines)
         for section, rules in sections.items():
             if section == "进化记录":
                 continue
             valid = [r for r in rules if self._is_valid_rule(r)]
             if not valid:
                 continue
-            clean_lines.append("")
-            clean_lines.append(f"[{section}]")
+            if section != "基本原则" or not base_principle_lines:
+                clean_lines.append("")
+                clean_lines.append(f"[{section}]")
             for rule in valid:
                 clean_lines.append(f"- {rule}")
         clean_lines.extend(["", "[进化记录]", "（AI 自我反思后会在这里添加新规则）"])

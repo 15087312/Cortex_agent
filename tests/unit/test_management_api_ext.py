@@ -19,13 +19,6 @@ def test_root():
     assert out["data"]["version"] == "1.0.0"
 
 
-def test_context_removed_endpoints():
-    assert _run(api_mod.get_context_status())["data"]["status"] == "removed"
-    assert _run(api_mod.get_context_stats())["data"]["status"] == "removed"
-    assert _run(api_mod.get_context_warnings())["data"]["warnings"] == []
-    assert _run(api_mod.clear_context_warnings())["success"] is True
-
-
 def test_health_check():
     api_mod._collector = MagicMock()
     api_mod._collector.collect_all.return_value = {"thinking": {"status": "healthy"}, "memory": {"status": "healthy"}}
@@ -305,3 +298,42 @@ def test_tool_skills_removed_endpoints():
     assert _run(api_mod.get_tool_skills())["success"] is True
     assert "已废弃" in _run(api_mod.record_tool_success(tool_name="calc"))["data"]["message"]
     assert _run(api_mod.record_tool_failure(tool_name="calc"))["success"] is True
+
+
+def test_get_runners_with_dict_sessions(monkeypatch):
+    """get_active_sessions 实际返回 dict；管理 API 不应按对象属性访问而 500"""
+    import modules.thinking.multi_model_orchestrator as mmo
+    import modules.thinking.core.model_runner as mr
+
+    monkeypatch.setattr(mmo, "get_active_sessions", lambda: [
+        {"session_id": "s1", "state": "done"},
+        {"session_id": "", "state": "done"},  # 空 id 应跳过
+    ])
+    rm = MagicMock()
+    rm.list_runners.return_value = [
+        {"model_id": "m1", "tier": "large", "role": "orchestrator"}
+    ]
+    monkeypatch.setattr(mr, "get_runner_manager", lambda sid: rm if sid == "s1" else None)
+
+    out = _run(api_mod.get_runners())
+    assert out["success"] is True
+    assert out["data"]["count"] == 1
+    assert out["data"]["runners"][0]["session_id"] == "s1"
+    assert out["data"]["runners"][0]["model_id"] == "m1"
+
+
+def test_get_runners_with_object_sessions(monkeypatch):
+    """兼容旧版 lifecycle 对象形式"""
+    import types
+    import modules.thinking.multi_model_orchestrator as mmo
+    import modules.thinking.core.model_runner as mr
+
+    monkeypatch.setattr(mmo, "get_active_sessions",
+                        lambda: [types.SimpleNamespace(session_id="s2")])
+    rm = MagicMock()
+    rm.list_runners.return_value = [{"model_id": "m2", "tier": "expert"}]
+    monkeypatch.setattr(mr, "get_runner_manager", lambda sid: rm)
+
+    out = _run(api_mod.get_runners())
+    assert out["data"]["count"] == 1
+    assert out["data"]["runners"][0]["session_id"] == "s2"

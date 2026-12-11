@@ -113,13 +113,6 @@ def test_update_loop_state_and_inject_guidance():
     assert r._pending_guidance == ["引导"]
 
 
-def test_get_runtime_expert_class_error(monkeypatch):
-    def boom(role):
-        raise RuntimeError("no")
-    monkeypatch.setattr("modules.thinking.runtime_expert.get_runtime_expert_class", boom)
-    assert ModelRunner._get_runtime_expert_class("x") is None
-
-
 # ── ModelRunnerManager ─────────────────────────────────────────────────
 
 def _mgr(monkeypatch=None):
@@ -150,15 +143,19 @@ def _mgr(monkeypatch=None):
 
 
 async def test_start_stop_listening(monkeypatch):
+    from modules.thinking.communication.message_bus import ModelMessageBus
+
     m = _mgr(monkeypatch)
+    bus = ModelMessageBus()
+    m._bus = bus
     monkeypatch.setattr("modules.thinking.identity.load_external_identities", lambda: None)
     await m.start_listening()
     assert m._running is True
-    m._bus.subscribe.assert_awaited_once()
+    assert bus._subscriptions.get(m._channel), "真总线上必须存在本会话订阅"
     await m.start_listening()  # 已运行直接返回
     await m.stop_listening()
     assert m._running is False
-    m._bus.unsubscribe.assert_awaited_once()
+    assert bus._subscriptions.get(m._channel) == [], "stop 必须真注销订阅"
 
 
 def test_on_runner_message():
@@ -262,11 +259,18 @@ def test_sweep_orphaned_runners():
 def test_manager_resolve_user_response():
     m = _mgr()
     r = _runner()
-    r._pending_user_responses = {"rid1": MagicMock()}
-    r.resolve_user_response = MagicMock(return_value=True)
-    m._runners = {"m1": r}
-    assert m.resolve_user_response("rid1", {}) is True
-    assert m.resolve_user_response("none", {}) is False
+    loop = asyncio.new_event_loop()
+    try:
+        # 真 Future：结论是等待中的 await 真被兑现，旧版把 resolve 换成
+        # MagicMock(return_value=True)，删掉真 resolve 逻辑测试仍绿。
+        fut = loop.create_future()
+        r._pending_user_responses = {"rid1": fut}
+        m._runners = {"m1": r}
+        assert m.resolve_user_response("rid1", {"response": "ok"}) is True
+        assert fut.done() and fut.result() == {"response": "ok"}
+        assert m.resolve_user_response("none", {}) is False
+    finally:
+        loop.close()
 
 
 async def test_manager_shutdown(monkeypatch):

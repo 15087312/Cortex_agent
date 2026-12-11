@@ -13,18 +13,20 @@ import json
 import sys
 import socketserver
 
-# 防残留（两层）:
+# 防残留:
 # 1) 父进程监控: cortex 拉起本服务时注入 CORTEX_PARENT_PID，父进程被强杀则自动退出
-# 2) 后端锚定: 绑定后端进程（env > ~/.cortex/backend_pid.json），后端退出则自动退出
+# 2) 后端锚定由启动方负责：frontend/main.py 会先拉起后端、再显式 bind_backend；
+#    server.py 直跑时在下面的 __main__ 里绑定。这里不能在 import 阶段绑定 ——
+#    Qt 冷启动时 main.py 先 import server，此时后端尚未启动，bind_backend()
+#    会阻塞等待 30s，导致窗口迟迟不出现（且启动计时从 main() 才开始，掩盖了这段耗时）。
 import sys as _sys
 import os as _os
 _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
 try:
-    from infra.watchdog import enable as _enable_orphan_watchdog, bind_backend as _bind_backend
+    from infra.watchdog import enable as _enable_orphan_watchdog
     _enable_orphan_watchdog()
-    _bind_backend()
-except Exception:
-    pass
+except Exception as e:
+    print(f"[WARN] 前端代理孤儿看门狗启用失败: {e}", file=_sys.stderr)
 
 BACKEND_URL = "http://localhost:8080"
 # 打包版（PyInstaller）：依赖解压在 sys._MEIPASS，frontend/dist 位于 _MEIPASS/frontend/dist；
@@ -171,8 +173,9 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
                         if not chunk:
                             break
                         chunks.put(chunk)
-                except Exception:
-                    pass
+                except Exception as e:
+                    print(f"[WARN] SSE 上游读取失败，浏览器将收到错误帧: {e}", file=_sys.stderr)
+                    chunks.put(f'event: error\ndata: {{"error": "上游读取失败: {e}"}}\n\n'.encode())
                 finally:
                     chunks.put(None)  # 结束哨兵
 
@@ -292,8 +295,11 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
         super().do_GET()
 
     def _serve_backend_port(self):
-        """返回后端实际端口（前端 WebSocket 直连用，端口可能自动回退而非 8080）"""
-        body = json.dumps({"port": BACKEND_PORT}).encode("utf-8")
+        """返回后端实际端口（前端 WebSocket 直连用，端口可能自动回退而非 8080）。
+
+        每次请求实时读取发现文件：复用一个旧前端进程时，后端可能已换端口。
+        """
+        body = json.dumps({"port": _resolve_backend_port()}).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "no-store")
@@ -402,6 +408,12 @@ def create_server(port=8765):
 
 
 if __name__ == "__main__":
+    # 直跑本文件时没有 frontend/main.py 代劳，这里再绑定后端进程。
+    try:
+        from infra.watchdog import bind_backend as _bind_backend
+        _bind_backend()
+    except Exception as e:
+        print(f"[WARN] 后端锚定失败，前端代理可能无法随后端退出: {e}", file=_sys.stderr)
     srv = create_server()
     print(f"http://localhost:8765")
     srv.serve_forever()

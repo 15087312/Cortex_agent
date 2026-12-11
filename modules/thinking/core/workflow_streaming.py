@@ -15,7 +15,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Set
 
 
 class EventType(str, Enum):
@@ -208,17 +208,20 @@ class StreamingWorkflowEngine:
             self.durable_event_log.append(node_start_event)
             yield node_start_event
 
-            # 后台运行节点执行任务，同时主协程实时泵出内部事件
+            # 后台运行节点执行任务，同时主协程实时泵出内部事件；提前关闭生成器时务必取消 node_task
             node_task = asyncio.create_task(node.execute(state, ctx))
-
-            while not node_task.done() or not event_queue.empty():
-                try:
-                    # 短超时轮询，避免在节点静默期间挂死
-                    event = await asyncio.wait_for(event_queue.get(), timeout=0.02)
-                    self.durable_event_log.append(event)
-                    yield event
-                except asyncio.TimeoutError:
-                    continue
+            try:
+                while not node_task.done() or not event_queue.empty():
+                    try:
+                        # 短超时轮询，避免在节点静默期间挂死
+                        event = await asyncio.wait_for(event_queue.get(), timeout=0.02)
+                        self.durable_event_log.append(event)
+                        yield event
+                    except asyncio.TimeoutError:
+                        continue
+            finally:
+                if not node_task.done():
+                    node_task.cancel()
 
             # 获取节点执行结果（或异常处理）
             try:
@@ -267,119 +270,7 @@ class StreamingWorkflowEngine:
         yield end_event
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# 标准实战节点实现 (用于 Agent 思维流 + 工具流)
-# ─────────────────────────────────────────────────────────────────────────────
-
-class ContextPrepNode(StreamingNode):
-    """上下文准备节点：负责记忆召回、黑板状态同步"""
-
-# @link:block FnModulesThinkingCoreWorkflowStreamingInit_7c164a = Structure
-    def __init__(self, node_id: str = "context_prep") -> None:
-        super().__init__(node_id)
-
-# @link:block FnModulesThinkingCoreWorkflowStreamingExecute_b4c593 = Structure
-    async def execute(self, state: Dict[str, Any], ctx: NodeContext) -> Dict[str, Any]:
-        question = state.get("question", "")
-        # 发射阶段性进度提示
-        await ctx.emit(
-            EventType.TOOL_CHUNK,
-            {"stage": "retrieval", "message": f"正在检索与 {question[:20]} 相关的历史记忆..."},
-        )
-        await asyncio.sleep(0.01)  # 模拟异步检索 I/O
-        return {
-            "prompt": f"【系统提示】你是一个专家。\n【用户问题】{question}",
-            "turn_count": state.get("turn_count", 0) + 1,
-        }
-
-
-class StreamingModelNode(StreamingNode):
-    """流式模型推理节点：边输出思考流与正文流，边累积最终生成结果"""
-
-# @link:block FnModulesThinkingCoreWorkflowStreamingInit_fabe03 = Structure
-    def __init__(
-        self,
-        node_id: str = "model_inference",
-        mock_chunks: Optional[List[Tuple[str, bool]]] = None,
-        tool_call_to_trigger: Optional[Dict[str, Any]] = None,
-    ) -> None:
-        super().__init__(node_id)
-        # mock_chunks: List of (text, is_thinking)
-        self.mock_chunks = mock_chunks
-        self.tool_call_to_trigger = tool_call_to_trigger
-
-# @link:block FnModulesThinkingCoreWorkflowStreamingExecute_b9469e = Structure
-    async def execute(self, state: Dict[str, Any], ctx: NodeContext) -> Dict[str, Any]:
-        accumulated_thought: List[str] = []
-        accumulated_text: List[str] = []
-
-        chunks = self.mock_chunks or [
-            ("让我分析一下这个任务...", True),
-            ("需要先调用工具获取数据...", True),
-            ("根据分析，现在给出方案：", False),
-            ("第一步：执行环境检测。", False),
-        ]
-
-        for text, is_thinking in chunks:
-            ev_type = EventType.LLM_THINKING_CHUNK if is_thinking else EventType.LLM_TEXT_CHUNK
-            await ctx.emit(ev_type, {"delta": text, "is_thinking": is_thinking})
-            if is_thinking:
-                accumulated_thought.append(text)
-            else:
-                accumulated_text.append(text)
-            await asyncio.sleep(0.01)  # 模拟网络流式延迟
-
-        delta: dict[str, Any] = {
-            "thought": "".join(accumulated_thought),
-            "output": "".join(accumulated_text),
-        }
-
-        # 如果触发了工具调用，写入状态并发出 tool/call 帧
-        if self.tool_call_to_trigger and not state.get("tool_executed"):
-            call_id = f"call_{uuid.uuid4().hex[:8]}"
-            await ctx.emit(EventType.TOOL_CALL, {
-                "call_id": call_id,
-                "tool": self.tool_call_to_trigger.get("tool"),
-                "args": self.tool_call_to_trigger.get("args"),
-            })
-            delta["pending_tool_call"] = {
-                "call_id": call_id,
-                "tool": self.tool_call_to_trigger.get("tool"),
-                "args": self.tool_call_to_trigger.get("args"),
-            }
-
-        return delta
-
-
-class StreamingToolNode(StreamingNode):
-    """流式工具执行节点：推送实时控制台日志与结果卡片"""
-
-# @link:block FnModulesThinkingCoreWorkflowStreamingInit_a40bb8 = Structure
-    def __init__(self, node_id: str = "tool_execution") -> None:
-        super().__init__(node_id)
-
-# @link:block FnModulesThinkingCoreWorkflowStreamingExecute_988ba5 = Structure
-    async def execute(self, state: Dict[str, Any], ctx: NodeContext) -> Dict[str, Any]:
-        call_info = state.get("pending_tool_call") or {"call_id": "call_1", "tool": "search"}
-        call_id = call_info.get("call_id", "")
-        tool_name = call_info.get("tool", "")
-
-        # 实时推工具 stdout 日志
-        for line in [f"开始执行工具 {tool_name}...", "连接远程服务端点...", "响应完成，耗时 12ms"]:
-            await ctx.emit(EventType.TOOL_CHUNK, {"call_id": call_id, "stdout": line})
-            await asyncio.sleep(0.01)
-
-        # 产出最终卡片与视图
-        result_payload = {"status": "ok", "items_found": 3, "view": "card"}
-        await ctx.emit(EventType.TOOL_RESULT, {
-            "call_id": call_id,
-            "tool": tool_name,
-            "result": result_payload,
-        })
-
-        return {
-            "tool_executed": True,
-            "tool_result": result_payload,
-            "pending_tool_call": None,
-        }
+# 生产节点见 workflow_thinker.py（prep/inference/control/finalize）与
+# workflow_react.py（inference/dispatch/execution）。演示用假节点已删除；
+# 需要测试引擎本身请在测试文件里定义本地桩节点，不要在生产模块里留 mock 实现。
 

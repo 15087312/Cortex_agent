@@ -35,57 +35,6 @@ def test_get_version_string_and_core():
     assert "." in __version_core__
 
 
-def test_update_version_invalid_format():
-    from cortex.version import update_version
-    assert update_version("not-a-version") is False
-
-
-def test_update_version_success(monkeypatch, tmp_path):
-    import cortex.version as cv
-    target = tmp_path / "VERSION"
-
-    class FakeParent:
-        def __init__(self, val):
-            self.val = val
-
-        def __truediv__(self, other):
-            return target
-
-    # Path(__file__) -> .parent -> .parent -> / "VERSION"
-    def _fake_path(*a, **k):
-        inner = FakeParent("inner")
-        par = FakeParent("par")
-        par.parent = inner
-        outer = FakeParent("outer")
-        outer.parent = par
-        return outer
-
-    monkeypatch.setattr(cv, "Path", _fake_path)
-    assert cv.update_version("2.1.0-beta1") is True
-    assert target.read_text() == "2.1.0-beta1"
-
-
-def test_update_version_write_error(monkeypatch, tmp_path):
-    import cortex.version as cv
-    target = tmp_path / "VERSION"
-    target.mkdir()  # 目标为目录 → 写入抛异常
-
-    class FakeParent:
-        def __truediv__(self, other):
-            return target
-
-    def _fake_path(*a, **k):
-        inner = FakeParent()
-        par = FakeParent()
-        par.parent = inner
-        outer = FakeParent()
-        outer.parent = par
-        return outer
-
-    monkeypatch.setattr(cv, "Path", _fake_path)
-    assert cv.update_version("2.1.0") is False
-
-
 def test_cortex_init_import_error_fallback(monkeypatch):
     """cortex/__init__ 的 except ImportError 兜底分支 — 版本导入失败时降级为 unknown"""
     import importlib

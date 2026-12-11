@@ -132,8 +132,14 @@ class EmbeddingEngine:
                     import faiss
                     old = faiss.read_index(index_path)
                     old_dim = old.d
-                except Exception:
-                    old_dim = None
+                except Exception as e:
+                    # 读失败（文件锁/损坏）绝不能走下面的"维度不匹配"分支：
+                    # 那会删掉索引和 id_map，导致整个向量库被静默清空。
+                    logger.warning(
+                        f"[Embedding] 读取 FAISS 索引失败，跳过重建（保留旧文件）: {e}",
+                        exc_info=True,
+                    )
+                    return
 
             if old_dim == self.dim:
                 return  # 维度一致，不需要重建

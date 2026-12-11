@@ -53,12 +53,8 @@ def _init():
         _available = False
         return
 
-    try:
-        from rapidocr_onnxruntime import RapidOCR
-        _ocr = RapidOCR()
-    except ImportError as _swallowed_err:
-        logger.debug(f"[_init] ignored ImportError: {_swallowed_err}")
-
+    # 本地 RapidOCR 已移除（实测单进程占 +843 MB 内存且每帧 2.4~3.3s CPU，改为按需云端视觉工具）
+    _ocr = None
     _available = True
 
 
@@ -406,7 +402,7 @@ def main():
     # 防残留: 绑定后端进程（env > ~/.cortex/backend_pid.json），后端退出则自动退出。
     # 正常路径靠 stdin EOF 退出，此处兜底 stdin 被重定向/未关闭的场景。
     try:
-        _root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
+        _root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
         if _root not in sys.path:
             sys.path.insert(0, _root)
         from infra.watchdog import bind_backend
@@ -441,6 +437,8 @@ def main():
             _handle_list_tools(req)
         elif method == "tools/call":
             _handle_call_tool(req)
+        elif "id" in req:
+            _send({"jsonrpc": "2.0", "id": req.get("id"), "error": {"code": -32601, "message": f"Method not found: {method}"}})
 
 
 if __name__ == "__main__":

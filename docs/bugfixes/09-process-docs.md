@@ -135,6 +135,13 @@ source 相关 187 例全过；回退修复后 stderr 会再次写满并复现无
 
 **埋点留用：** `utils/startup_timer.py` 的 mark/report 保留在 cortex CLI、backend lifespan、Qt 进程三处，启动时会打印阶段耗时表到 stderr，便于后续回归测量。
 
+**2026-11-30 补充：** 后端 lifespan 的“模型/感知初始化”阶段一度回到 13s。逐段对照日志发现，
+11s 卡在 `HotkeyVoiceDetector._check_availability()`：它为了判断依赖是否安装，直接
+`import whisper`，连带导入 torch。依赖探测改为 `importlib.util.find_spec`（只查安装、
+不执行 import；`sys.modules` 中显式置 `None` 仍视为缺失），真正录音/转写时再按需导入。
+实测该阶段 13.04s → 1.21s，`/health` 就绪 13s → 6.37s。教训：启动路径上的
+“可用性检查”不能用真实 import，尤其是 whisper/torch/pyaudio 这类重依赖。
+
 ---
 
 ## 130. 委托链路"没反应"的制作经验与修复经验（方法论沉淀）
@@ -272,9 +279,9 @@ Suspension 的入口（工具审批、模式审批、提问用户）都要逐个
 
 > 以下案例原为 §133，正文完整保留。
 
-**背景：** 旧 `docs/MOCK_AUDIT.md` 曾断言"7412 处 mock 全部保留、未发现需删除"，
-但随后实际发现 7 处 monkeypatch 目标打空、多个只断言调用次数的用例。本轮按
-`docs/plan/full-audit-2026-11-23.md` 的严格标准重扫全仓测试与生产代码。
+**背景：** 早期审计报告曾断言"7412 处 mock 全部保留、未发现需删除"（该历史报告与
+过程清单已删除，结论并入本章），但随后实际发现 7 处 monkeypatch 目标打空、多个只断言
+调用次数的用例。本轮按下列严格标准重扫全仓测试与生产代码。
 
 **判定标准（取代旧报告）：** ① mock 掉结论层（事件是否真送达、Future 是否真 resolve、
 卡片是否真登记、状态是否真变化）→ 必须替换；② monkeypatch 目标与生产实际取值路径
@@ -306,3 +313,434 @@ Suspension 的入口（工具审批、模式审批、提问用户）都要逐个
 monkeypatch；② "调用次数"不是结论，结论是状态/Future/事件/落库的变化；③ 测试里出现与生产
 同名的局部实现（如 `_run_push`）就是空测试信号；④ 变异推理要成为合并前固定动作；
 ⑤ 删死代码时同步删它的 spec/i18n，否则"测试还在保护一个不存在的组件"。
+
+---
+
+## 142. 全项目死代码审计：AST 扫描 + 逐函数正反论证 + 分批执行（流程/方法论）
+
+**背景：** 一次全仓审计需要回答"哪些函数/常量/import 是死代码、该删还是该接线"。
+单纯 AST 零引用扫描会产生大量假阳性（FastAPI 中间件、Textual `on_*`/`BINDINGS`、
+Pydantic validator、SQLAlchemy `listens_for`、`HTMLParser` 回调、同文件内调用），
+而"测试仍在引用"的 API 又可能是有意兼容面 —— 直接按扫描结果删会误伤。
+
+**做法（可复用）：**
+
+1. **扫描**：AST 收集函数定义 + `Name`/`Attribute` 加载 + 字符串字面量（覆盖
+   `getattr`/工具名/配置字符串）+ 装饰器名，分别统计生产引用与测试引用。
+   初筛 311 个候选（扫描脚本与原始清单为过程产物，已删除，方法保留如上）。
+2. **过滤框架钩子**：按命名/装饰器识别并按注册点或实例化点确认 CONNECTED，
+   约 70 个零引用候选属假阳性。扫描脚本本身曾误把嵌套 `infra/tool_manager/tools`
+   当顶层 `tools` 排除，修正后重跑 —— **扫描器的排除规则必须按相对路径判断**。
+3. **逐函数正反论证**：对每个候选写"正方（保留/接线证据）/反方（删除证据）/
+   建议（KEEP/WIRE/DELETE/CONFIRM）"，每条带 `文件:行号`（逐函数清单为过程产物，已删除）。
+4. **分批执行**：先登记 CONFIRM（pending.md §136–§141），再 WIRE（7 项），
+   再 DELETE 三批（A=常量/import、B=被取代的 helper、C=零调用定义，共 39 项）。
+   每批独立跑测试、可回滚。
+5. **结论层验证**：WIRE 项补真链路测试（如因果指标与真实表计数一致、MCP 优雅关闭
+   日志顺序、分叉真复制消息）；禁止只断言 mock 被调用。
+
+**验证：** 相关单测 376 / 1529 / 50 / 387 / 258 / 1344 项通过；TUI（真 Textual）5 项、
+logiclink 156 项通过；真 HTTP 验证因果节点详情 `linked_events` 31 个节点命中、
+MCP 关闭链顺序正确；`py_compile` 全通过。
+
+**教训：**
+① AST 零引用 ≠ 死代码，框架命名约定与同文件调用是最大假阳性源，必须人工复核；
+② WIRE 往往牵出口径差异（缓存 key 需含新参数、`invalidate_cache` 要按前缀失效、
+日志级别从 debug 升 warning），不检查这些会引入新 bug；
+③ 删实现必须同步删保护它的测试与文档引用（§133 ⑤），否则测试保护不存在的组件；
+④ 公共 API/设计取舍先登记 `pending.md` 再动，不按"看起来没用"直接删；
+⑤ 大批量删除后要重跑以前的全量基线（P7 的 911+675+4E2E）才闭环。
+
+---
+
+## 143. 如何检测「静默 except」与「永远为 True」的代码（方法论）
+
+**背景：** 两轮审计反复踩到同一类问题：异常被 `except` 吞掉后"看起来没事"，以及函数返回值/命名
+承诺了它做不到的保证（典型：`send_json_from_thread` 在事件循环线程 `create_task` 后无条件
+`return True`，调用方把它当"已送达"）。本条沉淀可复用的检测手法与落地案例。
+
+### 一、检测空 except / 静默失败
+
+1. **AST 扫描分类**：遍历所有 `ExceptHandler`，按 body 内容分类——
+   有 `warning/error/raise`/错误结构返回 = 合格；只有 `debug/info`、`pass`、`continue/return`、
+   无日志 = 静默候选。全仓曾扫出 1805 个 except、1403 个 catch-all、其中 964 处无 error 级上报。
+2. **按路径定性，不机械升级**：只有落在**状态变更 / 落库 / 事件投递 / 注册 / 异步任务**
+   路径上的静默才算失败。判断标准是"结果对调用方可观测吗"——返回值、状态、错误结构任一可见即可。
+   纯 pathology 的兜底（如解析可选配置失败用默认）不强制改。
+3. **重点抓这几种高危形态**：
+   - `except BaseException`：会连 `CancelledError`/`SystemExit` 一起吞（api_stream.py:204-208）；
+   - 吞异常 + `return True`/`return 成功`（fire-and-forget 分支）；
+   - `except` 里清理资源却**没有身份校验**，可能删掉后来者（连接接管场景）；
+   - 异常吞掉后**整块清理代码从未执行**——`api_stream.close_session` / `chat_gateway.close_session`
+     曾 import 不存在的模块，异常被 debug 吞掉，所有会话缓存从未清理（本会话已修）。
+4. **反向验证**：看生产日志里"本该出现的告警没出现"，或用测试强制注入异常，
+   断言调用方拿到的是错误/失败，而不是 `True`（`test_api_stream_ext3.py:104-116` 反而把
+   "True + 连接保留"写成了期望——这就是契约被测试固化，改之前必须先识别）。
+5. **审计工具本身也会漏**：首轮清单列出 964 处，但没登记
+   `api_stream.py:204-208` 与 `:184-189`——说明"扫描 → 复核"闭环必须有人交叉检查，
+   不能信单份扫描清单。
+
+### 二、检测「永远为 True」/ 语义撒谎的代码
+
+1. **追踪返回值的消费者**：全仓 grep 函数名，逐个看调用方是否 `if` 分支、赋值、或直接忽略。
+   本次 `send_json_from_thread` 有 12 个调用点，**11 个忽略返回值**，唯一检查的那个
+   （`frontend_channel.py:124`）决定了要不要跑 LLM——风险就集中在这一个点上，不必盲改全部。
+2. **对比"承诺"与"保证"**：把函数命名、docstring、实际返回语义三列并排。
+   `send_*` + "返回 True 表示发送成功" + 实际上 `create_task` 后无条件 True = 语义撒谎。
+3. **双分支函数必须分别验证**：跨线程函数常有"调用方在事件循环线程"和"不在"两条路径，
+   返回值含义可能不同。本次就是：循环线程 = 已调度，其它线程 = 发送尝试结果。
+4. **警惕 presence 冒充 delivery**：`has_stream()` / `active_connections` 存在性检查、
+   `put_nowait` 入队成功，都不等于帧到达客户端。命名成 `has_*` 的只能答"有没有"，
+   不能拿来当"成功了吗"。
+5. **看测试是否固化了错误契约**：`assert ok is True` 出现在发送抛 `CancelledError` 的用例里
+   （`test_api_stream_ext3.py:113-116`），说明团队已经默许"True = 已调度"——
+   这正是需要登记为设计项、由人拍板的信号，而不是悄悄改掉。
+6. **查外部契约漂移**：文档/技能文档里的实现拷贝和诊断语句往往停在旧版本
+   （`.qwen/skills/proactive-module-outreach/SKILL.md:286-306/:364` 曾写着"True = 有活跃 WebSocket"），
+   改语义时必须同步，否则下一个 Agent 会按旧契约调用。
+
+### 三、通用流程（与 §142 一致）
+
+1. AST 扫描产生候选（空 except、零引用函数、无条件 return）；
+2. 多组并行 explorer 按维度读源码，verifier 独立审计（本次 verifier 纠正了"3 个消费者都跳过 LLM"的错误说法）；
+3. 每个结论给出 `文件:行号` + 真跑过的命令/测试；
+4. 设计选择按 §3 纪律先登记 pending，不擅自改语义；
+5. 结论层验证：测试要问"把修复回滚，它会失败吗"；改完必须真跑一条端到端链路。
+
+**教训一句话：** 静默 except 和永远为 True 都不是"代码风格问题"，而是**调用方拿不到真实结果**；
+检测的核心动作是"追消费者 + 比承诺与保证"，修复的核心动作是"让命名、返回值、日志、文档说同一句话"。
+
+### 四、2026-11-23/24 落地结果（过程清单已删，只留结论）
+
+1. **假绿测试换成真链路**：结论层替身改为真 `ModelMessageBus`、`PerceptionEventBus`、
+   `ConnectionManager`+SSE 队列、SQLite tmp_path、真 `Future`、真 `ToolRegistry`；
+   monkeypatch 必须打在生产真实取值路径（`get_embedding_engine` 而非 `EmbeddingEngine.get_instance`）。
+   替身签名必须与生产调用点一致——FakeBlackboard/FakeTurnContext 缺构造参数曾被"非致命"分支吞掉，
+   造成 29 个既有失败；假 bus 的 `receive()` 返回单条而非列表，掩盖了生产把列表当单条读的 bug。
+2. **假 bus 掩盖的 3 个生产真 bug**：`get_message_bus` 条件导入却在无条件路径使用；
+   `receive()` 列表被当单条读导致完成信号丢失；`unsubscribe` 用 `is` 比较 bound method 导致订阅退不掉。
+3. **静默异常**：AST 扫描 1805 个 except / 1403 个 catch-all / 964 处无 error 上报，逐条复核后
+   高危项全部修复：安全路径 fail-closed（WS 鉴权、SSRF 两处）、FAISS 读取失败不再误删索引、
+   审批/提问 Future 清理与事件投递失败至少 warning、写接口失败返回 `data.persisted=false`、
+   安全扫描漏读文件返回 `skipped`。复扫降至 754，剩余均为有可观测信号/纯清理/有替代降级。
+4. **验收**：每批修复后跑相关用例，最终全量 **7947 passed / 0 failed**（733 external/slow/leak 默认不选）。
+   改 fail-closed 与返回结构时必须同步更新固化旧契约的测试；DB 迁移告警要区分"表不存在/列已存在"良性分支，避免告警噪音。
+
+## 144. 删除物的功能性复核：只问"有没有丢独有功能"（2026-11-24）
+
+> 背景：§136–§139 关闭后，对本次及前几批删除物做一次纯功能设计视角的复核。
+> 口径：只看功能是否被现有链路覆盖，不看成本、不静态排除仓库外消费者。证据来自 `git show HEAD:` 与当前代码逐项对照。
+
+**结论先行：所有删除项均无需加回。** 唯一真实的信息缺口是 screen.diff 自动告警，但功能设计上也不建议恢复（理由见下）。
+
+### 一、§136 五个公共 API：全部被现有链路覆盖
+
+| 已删 API | 旧行为（HEAD） | 当前替代 | 判定 |
+|---|---|---|---|
+| `Settings.set_persona` | `_modify_personas_yaml` 内 strip 后写/删 `personas[role]` | `set_persona_and_override`（`config/settings.py:517-538`），`system_override=None` 时人设分支与旧实现逐字相同；调用方 `api/main.py:1443`、`model_runner.py:2415` | 完全覆盖 |
+| `Settings.set_system_override` | 同上，写 `system_overrides[role]` | 同一原子方法（`:527-533`）；仅调用形状变化：只改覆盖时需回传原人设，否则会清空 | 完全覆盖 |
+| `Settings.get_persona_preset` | 按 id 返回单个预设字典 | `get_persona_presets`（`:726-733`）列表已含全部字段；`apply_persona_preset`（`:763`）内部仍按 id 查找 | 完全覆盖 |
+| `ProviderRegistry.resolve_spec` | 一行转调 `get_spec` | `get_spec` 被 `config/providers/registry.py:70,89` 直接调用，选择链 `:100` 不变 | 完全覆盖（原本零调用） |
+| `ToolRegistry.unregister_by_plugin` | 按 `plugin_name` 盲删工具，不恢复被遮蔽实现 | 真实卸载链：`Ctx.provide_tool`（`plugin_api.py:209-226`）→ `provide()` 的 `undo`（`tool_registry.py:419-491`，身份守卫 `if _tools[name] is not info: return`）→ `Ctx.aclose` LIFO（`plugin_api.py:167-199`）→ `unmount`（`:304`）→ `Mount.undo`（`plugin_authoring.py:101-108`）→ `drop`（`:378-385`）；三个入口 `plugin_authoring_api.py:122`、`plugin_authoring_tools.py:158,220` 全部经过 `drop` | 完全覆盖且更安全：盲删会错误恢复/不恢复遮蔽实现；旧 API 从未接进卸载链 |
+
+### 二、§137 两模块与前批死代码：无独有功能丢失
+
+- `context_budget.py`（每轮 8K 子预算分配）→ 现为 128K/1M 窗口 + `dialog_memory.budget_trim`（`modules/thinking/context/dialog_memory.py:191-270`）+ `ContextController.count_tokens`（`controller.py:81-126`）+ 工具 core/非核心分层（`tool_registry.py:672-718`）；
+- `tool_discovery.py`（关键词/标签相关性打分）→ 现为 `tools_search`（`infra/tool_manager/tools/tools_search.py:13-71`）+ `query_tool_details`（`model_runner.py:3739-3772`）+ `narrow_my_tools`（`:2679-2717`）+ `mcp_discover`；相关性排序这一项原本就没有出口；
+- `ChangeEvent.to_prompt` 与 `_format_description` **内容并不等价**（旧：`📄 Created: readme.md`；新：`文件新建: …`），但 `git grep HEAD` 显示旧方法只有测试调用、生产零调用，因此格式化差异不构成功能回归；其余 DELETE 批次均为零调用或未用 import/常量。
+
+### 三、唯一真实缺口：screen.diff 自动告警（判定：不加回）
+
+- 删除前：`integration.py:HEAD:47` 订阅 `SCREEN_DIFF`，`HEAD:78-84` 注入"屏幕中等变化 (35% 面积)"，`pool.py:HEAD:85-89` 输出 `【屏幕变化】`（intensity ≥ 0.3）；
+- 删除后：`integration.py:54-61` 显式排除 `SCREEN_DIFF`，`pool.py:79-81` 丢弃含 `screen.diff` 的事件，没有别的 AI 可见来源提供"变化比例"信号；
+- 现存替代：`SCREEN_WINDOW`（窗口切换）仍订阅并注入，`file.change` → `【文件变化】`（`file_source.py:99-117`、`pool.py:106-107`）已接入，`understand_screen` 可按需取当前屏幕；`check_screen_changes` 虽在 `screen_diff_server.py:218-225` 定义，但未由 `MCP_SERVERS` 自动暴露给模型；
+- **判定**：不加回。"屏幕变化 X%"是低信息量告警——只说画面动了、不说动了什么；最可执行的"窗口切换"信号仍在，文件内容变化已补齐，具体画面可按需取。另有一个既有 bug 会让它即使恢复也无效：OCR 事件用 `new_texts/removed_texts`（`ocr_detector.py:173-182`），接入层读 `new_lines/top_elements`（`integration.py:101-110`），键不匹配导致描述为空——应单独修，不该靠恢复 screen.diff 绕过。
+- `[UNVERIFIED]` 部署自定义 `MCP_SERVERS` 可能额外暴露 screen_diff 工具。
+
+### 四、复核方法
+
+`git show HEAD:<file>` 恢复删除前实现 → 在当前树定位替代路径 → 对每个替代路径确认"真有生产调用方且语义等价" → 唯一语义不等价的 `to_prompt` 用零生产调用排除 → 行为型变更（screen.diff）单独列出并给出保留/恢复判断。关键案例：插件卸载必须走 undo 链而非批量删；70/20/10 配比曾因阈值吞掉 10% 档（§139 已修）；OCR 键不匹配是独立缺陷。
+
+---
+
+## 145. 上下文容量功能：mock 全绿 → 真机翻车，真实 E2E 与反假绿验收经验（流程/方法论）
+
+> 背景：为 agent 模式新增「上下文容量检查 + 下一轮上下文预览」（见 `modules/thinking/context/preview.py`）。
+> 单测（前端 687 + 后端相关 631）与 `vite build` 全绿，但这些用例几乎全是 mock / jsdom / monkeypatch。
+> 按用户要求补了真实浏览器 + 真后端 + 真库 + 真模型调用后，立刻暴露 3 个 mock 测不到的生产问题。
+> 本节只记方法论；代码修复落在 `projections.py` / `api_stream.py` / `Chat.vue` / `model_runner.py`。
+
+### 一、真机抓到的问题（mock 全绿时不可见）
+
+| 现象 | 真机证据 | 根因 | 修复 |
+|------|----------|------|------|
+| 容量条空闲时永远 0% | 真库活跃会话 `session_projections.contextPressure.tokens` 全为 0 | 回合末 runner 已销毁，`build_runners()` 读到 0 并覆盖投影——把「读不到」当成「占用清零」 | `emit_runner_state()` 优先用本轮心跳记录的非零 token，其次沿用上一帧 |
+| WS 抖动后容量条再也不更新 | 真机 WS 帧日志：回合末投影帧丢失，前端只收到部分 `workflow` 投影 | 投影只经 WS 推送，没有补读通道 | `Chat.vue` 的 `_onDone` 增加 REST 重读投影兜底 |
+| 占用被严重低估 | 1M 窗口下容量条只显示 1%，而真实请求体已达 78KB | `_maybe_summarize_context` 每条只取前 500 字符估算；`_generate_with_tools` 只统计 system+user+工具，漏掉结构化历史与摘要 | 两处都改为完整内容统计 |
+
+### 二、mock 测试的三个盲区（与 §110 / §115 / §133 同源）
+
+1. **替身替到结论层**：`routeFetch` 直接喂 `previewData`，接口真值与 DB 真值都不参与，组件永远看到「理想响应」。
+2. **只断言存在、不断言值**：`expect(panel).toBeVisible()` / `toHaveCount` 只能证明渲染了，不能证明内容正确。
+3. **断言早于效果**：WS 帧到达前容量条是 0%，chip 一出现就断言数字 → 真机里要么误绿、要么误红。
+   **反面教材**：本次一度写了 `assert data["histodem"] if False else True` 占位断言——正是要防的「永远为 true」。
+
+### 三、防假绿的验收四件套
+
+1. **真环境**：真后端 `:8080` + 真 SQLite `data/memory.db` + 真 Vite/Chromium + 真模型调用（OpenRouter/deepseek-flash），不用替身。
+2. **真值交叉校验**：断言直接读 DB（临时库用真仓储写入）；预览的历史条数必须等于 DB 真实对话行数，展开消息**逐字比对**原文——不是 `exists()`。
+3. **反向验证**：往真库再写一条消息 → 预览 `history_total` 从 2 变 3、token 增加，证明接口读的是真数据而非写死常量。
+4. **等效果而非等标志**：`expect.poll()` 轮询容量百分比 > 0、历史条数 ≥ 2；保留真机截图作视觉证据（`frontend/e2e-real/*.png`）。
+
+### 四、落地产物与验收
+
+- `frontend/e2e-real/context-preview.spec.js` + `playwright.real.config.js` + `README.md`：2 条真机用例（已有会话逐字比对 / 真发一轮后快照生效）。
+- `tests/integration/test_context_preview_real.py`：零 mock 真 SQLite 集成测试（含反向验证与容量不归零）。
+- 结果：真机 2/2；前端单测 687；后端相关 631；`vite build` 通过。
+
+### 五、教训
+
+- 单测全绿只说明「按 mock 的假设运行正确」，不说明「接上真实系统后正确」。跨层字段/容量/token 这类**由真实世界产生数值**的功能，必须有一条真链路用例。
+- 写测试时先问：**「如果后端把字段写错或写成 0，这条用例会失败吗？」** 不会失败的就是假绿。
+- 截图不是装饰：真机截图能直接看到 15/15 条、8,855 tokens、1% 容量这些数值，是「效果如何」的证据；一个 `success: true` 没有信息量。
+
+---
+
+## 146. 清理"活着的死代码"：单份 L3 + 删除演示节点，及三层循环设计复盘（流程/方法论）
+
+> 承接 §145。§145 解决了"怎么发现假绿"，本节解决"发现了之后怎么安全地删"，并沉淀对
+> `continuous_think` 价值、等待超时、子 agent 派送的调研结论。
+
+### 一、本次删除范围与安全性论证
+
+| 删除对象 | 证据 | 处理 |
+|---|---|---|
+| `workflow_streaming.py` 的 `ContextPrepNode` / `StreamingModelNode` / `StreamingToolNode` | 生产零引用；只有 `scripts/verify_workflow_live.py` 与 `tests/unit/test_workflow_streaming.py` 使用，且都是 `asyncio.sleep(0.01)` + 假数据的演示实现 | 删类；脚本删掉对应演示段并重编号；测试改用文件内本地桩节点（引擎能力覆盖不变） |
+| `model_runner.py::_generate_with_tools` 内联 `for turn`（266 行） | 与 `ReActSubflow` 语义重复；两套 L3 并存已导致 `narrow_my_tools/reset_my_tools` 分类漂移（见前次评估） | 删内联循环，`_generate_with_tools` 唯一出口为 `ReActSubflow`；`THINKING_ENGINE_MODE` 降级为兼容开关（注释已标明），后续可彻底移除 |
+
+**验证**：`tests/unit` 中 335 条相关用例 + 全量 5085 条通过；唯一失败
+`test_kokoro_stable_defaults` 是环境缺 `soundfile`（与本次改动无关，保持原样记录）。
+重启后端后真机 E2E 才暴露一个回归：`contextPressure.tokens=771 / window=1048576`
+被 `Math.round` 成 `0%`，明明有用量却显示 0%，导致"容量 > 0"的断言超时。
+修复：`Chat.vue` 与 `ContextPanel.vue` 在 tokens>0 且占比不足 0.5% 时显示 `<1%`，
+进度条给 1% 最小可见宽度。修完真机 2/2 通过——再次印证 §145：**单测全绿不代表真机效果正确**。
+
+### 二、误删事故的教训（重要）
+
+删除大段代码时用 `str.index("        last_error = None")` 这种**非唯一标记**做切片，
+结果从 `_do_generate` 的非原生分支一路删到 `_execute_react_turn_tools` 之前，
+连带 `_build_system_prompt_for_mode` 和用户在此区间的改动一起消失（1561 行）。
+恢复方式：`git show HEAD:<file>` 取回精确行区间，重新套用被删区域内的用户改动
+（`get_session_guidance` API 等），再逐块做目标删除。
+
+**操作规程（以后照做）**：
+1. 删除范围必须用**唯一标记**（如 `# @link:block <唯一ID>`）界定，且脚本里 `assert 标记出现次数 == 1`；
+2. 删除前后校验行数与语法：`py_compile` 必须通过再跑测试；
+3. 对有未提交改动的文件，先把 `git diff` 存一份备份再动刀；
+4. 一次只删一个逻辑块，删完立即跑测试，不要攒着一起删。
+
+### 三、调研：`continuous_think` 相比纯工具循环的价值
+
+`continuous_think`（L2 认知轮）与 L3 工具循环是**不同粒度、不同生命周期**的两层：
+
+| | L2 思考轮 | L3 工具轮 |
+|---|---|---|
+| 上下文 | 每轮**完整重建**（黑板/记忆/记事本/委托/感知，10 类来源，`workflow_thinker.py:471-659`） | 每 turn 只**增量追加** assistant/tool 消息 |
+| 频率 | 低（large 10 / supervisor 3 / expert 1 轮） | 高（最多 300 turns） |
+| 职责 | 认知状态、终止语义、委托挂起/唤醒、跨轮反思 | 工具执行、安全门、流式推流 |
+
+**不可替代的三点**：① 轮边界重新检索记忆/黑板——模型否则看不到别的模型的发现
+（`docs/THINKING_ARCHITECTURE.md:5-17,54-60`）；② 委托→挂起→唤醒→`thinking_result` 回传的跨
+runner 生命周期（`workflow_thinker.py:839-849`、`model_runner.py:604-679,1128-1187`）；
+③ 终止/重复/结果收口的元控制（`_node_control_evaluation:812-909`：控制工具、文本兜底、
+jaccard 重复熔断、委托挂起四类 `break_reason`）。
+
+**但要客观**：L2 也有名义能力未接线——`min_rounds` 只写不读、最终合成
+`_run_final_synthesis` 生产无调用者、`gcm_pool` 回写为 None、`_request_resume` 无生产调用者。
+这再次说明「代码存在」不等于「能力生效」（同 §143）。
+
+### 四、调研：等待超时 300s 是不是太短
+
+**结论：它本身是"软等待窗口"不是硬截止，超时后模型可 `continue_thinking(wait_seconds=N)` 续等；
+真正的问题不是 300 这个数，而是几个时钟互相不匹配。**
+
+- `PROGRESS_INTERVAL=300` 与 `wait_timeout=300` 相等（`model_runner.py:86,628`）→ 默认配置下
+  父级在超时前**一次心跳都收不到**，"继续等待"选项形同虚设。建议心跳降到 60–90s。
+- 流水线外层 deadline 只有 `wait_seconds + 30`（默认 150s，`workflow_orchestration.py:557`），
+  而子 runner 的 `THINK_TIMEOUT` 至少 300s、墙钟上限 3600s → **父级必然先超时**，
+  迟到结果被丢弃。建议改为 `wait_seconds + TOOL_CALL_TIMEOUT + 60`。
+- 超时消息被写成 `status="replied"`（`model_runner.py:1086-1110`），把告警当成功回包；
+  且超时只标 failed、**不取消子 runner**。
+- 编排器 `PENDING_PLACEHOLDER_GRACE=120s`（`multi_model_orchestrator.py:766`）远小于子任务预算，
+  会把仍在运行的中间思考当最终回复发给用户。
+- 模型客户端默认 HTTP 超时 120s（`model_factory.py:152`）与配置 `MODEL_TIMEOUT=600` 不一致。
+
+建议策略：**父等待窗口 ≥ 子任务预算 ≥ 单次模型/工具预算；心跳 < 父等待窗口；宽限 ≥ 子预算**，
+并全部改为配置而非硬编码。
+
+### 五、调研：正常 agent 怎么派送子 agent
+
+业界两条路线：
+
+- **同步调用型**：OpenAI Agents SDK `agent.as_tool()`、LangChain subagents-as-tool、Google ADK
+  `AgentTool`——子 agent 本质是工具，结果是 tool result，父 agent 阻塞等待；用 `max_turns`、
+  `input_filter`、共享 session 控制。
+- **异步作业型**：Claude Code 后台 subagent（`status:"async_launched"`，完成通知在后续 turn 到达，
+  默认等待上限 10 分钟）、LangGraph 三件套 `start_job → check_status → get_result`——返回 job_id，
+  父 agent 继续工作。两者都用取消信号（ADK `AbortSignal`、AutoGen `CancellationToken`、
+  OpenAI `cancel(mode="after_turn")`）与深度/并发/预算上限（Claude：深度 3、并发 20、
+  `max_budget_usd`）。
+
+本项目是第三种：**进程级独立 runner + probe_start 激活 + MessageBus `thinking_result` 回包 +
+父级二次思考唤醒**（`model_runner.py:556-679,1229-1338`）。独特之处是让父模型自己决定
+"继续等待/重新委托/输出部分结果"，而不是直接消费子结果；差距是缺少显式 job 状态机、
+心跳解耦、取消传播、并发/深度/预算上限，以及结构化结果（现在只有纯文本 + 黑板 metadata）。
+
+可落地改进：`DelegationJob` 状态机（job_id/status/deadline/heartbeat/result_ref/cancel_token）、
+`delegate_task → query_delegation → get_delegation_result` 三件套、超时消息不写 `replied`、
+超时发取消给子 runner、并发/深度/预算上限。
+
+官方来源：OpenAI Agents SDK（handoffs / running_agents）、LangChain subagents / LangGraph
+interrupts、AutoGen GroupChat / Swarm、Anthropic subagents / headless / Agent SDK、Google ADK
+workflows / runtime cancel（链接见调研交付记录）。
+
+### 六、沉淀的经验条款
+
+1. 删代码先问"它是否还活着"：**被引用 ≠ 被使用**；演示节点、被 MagicMock 喂饱的空壳、双份实现都属于"活着的死代码"。
+2. 删除范围要用唯一标记 + 次数断言 + 行数/语法校验，别用模糊字符串做切片。
+3. 双层循环不是重复：轮边界重建上下文与 turn 内增量工具调用解决的是不同问题；能删的是**同一层的第二份实现**，不是不同层。
+4. 超时/预算类配置要看**整条时钟链**是否自洽，单个数字改大改小都不解决问题。
+5. 派送子 agent 先选同步还是异步语义，再补状态机、取消、心跳和上限——只做"发消息等回包"会在长任务上暴露状态语义错误。
+
+**完整调研与待确认清单**：[`docs/THINKING_LOOP_DESIGN.md`](../THINKING_LOOP_DESIGN.md)（L2 价值）、
+[`docs/SUBAGENT_DISPATCH_AND_TIMEOUT.md`](../SUBAGENT_DISPATCH_AND_TIMEOUT.md)（超时与派送）、
+[`docs/DEAD_CODE_AND_ARCHITECTURE_AUDIT.md`](../DEAD_CODE_AND_ARCHITECTURE_AUDIT.md)（全仓死代码与功能性架构评估；已取代原 `DEAD_CODE_AND_RESUME_AUDIT.md`）。
+
+---
+
+## 147. 把"有用的死代码"接线：防编造规则 + 强制收口兜底合成（流程/方法论）
+
+> 2026-11-25：按 §146 的评估，唯一值得接线的是 `_run_final_synthesis` 系列里的
+> **evidence_rule 防编造** 与 **无 result_summary 时的强制收口兜底**。本节记录接线方式、
+> 真机验收抓到的两个真 bug，以及反假绿的方法。
+
+### 一、接线方式（最小改动）
+
+1. **防编造前移**：把 `_build_final_synthesis_prompt` 里的 evidence_rule 提取为模块常量
+   `EVIDENCE_RULE_HINT`（`workflow_thinker.py`），追加到 `_build_task_contract_section` 的返回文本。
+   **每轮 prompt 都带，零额外模型调用**；并打日志 `[TaskContract] evidence_rule 已注入`（可观测）。
+2. **兜底合成收窄**：`_finalize_thinking_results` 只在
+   "无 pending 委托 + 无 result_summary + 有 results + 无 error + `break_reason != delegation`"
+   时调用 `_run_final_synthesis`；有 result_summary 或有 pending 时保持原行为（不二次调用）。
+   `continuous_think` 在 finalize 前把 `state.break_reason` 写入 `self._last_break_reason`。
+
+### 二、真机验收抓到的两个真 bug（单测全绿也没发现）
+
+1. **清洗函数用错**：`_run_final_synthesis` 用 `_strip_control_markers` 只压换行，
+   不清 `probe_start(...)` / `continue_thinking(...)`；改成带正则的 `_sanitize_final_context_text`。
+2. **正则贪婪吞掉有效内容**：`r'probe_start\([^\n]*'` 会吃到行尾，把控制调用后面的正常结论
+   一起删成空串 → 合成结果为空 → 回退原始 thought。改为 `r'probe_start\([^)]*\)'` 只删调用本身。
+
+两个 bug 的回归测试都做了**反向验证**：临时把代码改回旧版，测试立刻失败
+（`test_sanitize_keeps_conclusion_after_control_call` 失败），证明用例真能抓住问题。
+
+### 三、验收证据（按"实际效果"而非"成功"）
+
+- 单测：`tests/unit/test_final_synthesis_wiring.py` 7 条，断言"实际收到的 prompt 含规则"
+  与"实际返回的是合成结果而非原始 thought"，并验证有 result_summary 时**零二次调用**。
+- 反向验证：回退接线 → 3 条测试失败；回退清洗正则 → 1 条失败；恢复后全绿。
+- 真机脚本 `scripts/verify_final_synthesis_live.py`：默认用确定性响应走真实代码路径，
+  7 项效果断言全过（含"输出净化掉标记**且保留结论**"）；`--live` 切真实模型，
+  外部 API 故障时**明确打印失败，不伪装成功**。
+- 真机 UI E2E：`frontend/e2e-real/evidence-rule.spec.js` 读真实后端日志，确认本轮
+  `[TaskContract] evidence_rule 已注入` 且契约长度 > 400（回退后长度会降低并失败）。
+- **外部依赖故障如实记录**：本次验收期间 OpenRouter 对所有模型返回
+  `400 Request path cannot be relayed`，依赖真实模型回复的旧用例
+  `context-preview.spec.js::真实发送一轮` 失败——这是外部 API 问题，不是接线回归；
+  已由不依赖该 API 的日志/契约断言覆盖核心效果。
+
+**根因已定位（2026-11-25）**：用真实生效 key 直接 curl 最小 payload 可稳定复现 400；
+`GET /api/v1/models` 却返回 200；响应头 `x-openrouter-error-origin: client` +
+`server: cloudflare` 说明是 OpenRouter 网关自身拒绝；换模型 / 换 HTTP 版本 / 加
+`HTTP-Referer` 均无效。社区报告（Reddit r/openrouter、linux.do 2026-11-24~25）显示
+这是 OpenRouter 对部分地区 IP 的突发封禁/中继故障，"挂 VPN 到美国即恢复"。
+**结论：不是代码、key、模型名或 payload 的问题，是网络出口地域被 OpenRouter 拒绝。**
+修复方向：配置出口代理/VPN，或临时切换到其它 provider（设置页改 `LARGE_MODEL_API_URL/KEY/NAME`）。
+
+### 四、又一条假绿反面教材
+
+更新老测试时我一度写了 `assert ... if False else True` 占位断言，当场删除。
+**教训**：改老测试以适配新行为时，必须断言新行为的具体产出（如
+`any(r.get("is_final_synthesis") for r in results)`），绝不能为了让测试变绿而短路断言。
+
+### 五、方法论沉淀
+
+1. 接线前先问"这个能力为什么被下线"——本例历史提交曾无条件二次合成后主动移除，
+   所以接线必须收窄到"无 result_summary 的强制收口"窄场景，不能恢复无条件调用。
+2. 死代码复活时，其依赖的 helper（`_sanitize_final_context_text`）也要按"第一次真正运行"的标准审查——
+   两个 bug 都是死代码从没跑过导致的。
+3. 验收脚本要区分"外部依赖失败"与"接线失败"，前者如实标记，后者立刻失败。
+4. 可视化验收看实际截图与数值，不看 `success: true`。
+
+## 148. todo 清单清理与上下文预览滚动修复（2026-11-26）
+
+### 一、todo 清单会累积：加删除路径
+
+**问题证据**：`infra/tool_manager/tools/todo.py` 的 JSON 真源是 `~/.cortex/todos/{session_id}.json`，只有 `create` 处有 `MAX_TODOS=50` 截断；completed 条目从不自动移除，文件从不删除。本机实测 28 个文件 / 128 KB（8 月 18 日 → 11 月 23 日）。工具只有 `list/create/update/delete`，`delete` 必须逐条给 id；模型提示词只教 `create → update → completed`，没有清理指引；UI 只有勾选与折叠，`Chat.vue:670` 的垃圾桶是"清空消息"，不清 todo。更糟的是 `chat_gateway._clear_session_projections` 只清 DB 投影，不清 JSON 真源 → 清空消息/删除会话后刷新页面旧任务复活。
+
+**修复（四小批）**：
+
+1. `infra/tool_manager/tools/todo.py`：新增 `clear_todos(session_id)`（删文件、失败降级写空列表，返回删除条数）与 `action='clear'`；描述/params 同步；
+2. `modules/thinking/chat_gateway.py::_clear_session_projections`：调用 `clear_todos`，覆盖 `close_session` / `batch_delete_sessions` / `clear_session_messages` 三条路径，解决复活和孤儿文件；
+3. `modules/management/api.py`：`DELETE /management/todos?session_id=`；`frontend/src/api.js` 加 `endpoints.clearTodos`；`Chat.vue` todo 面板标题栏加垃圾桶按钮（`confirm` 二次确认）→ `chat.clearTodos()`；双语 i18n；
+4. `config/prompts/base.yaml` 三层提示词：新任务开始前先 `action='clear'` 再 `create`。50 条上限保留作防御性兜底。
+
+**验证**：相关后端 99 项通过（含 `test_clear_action_removes_file`、`test_session_clear_removes_todo_source`、`test_clear_todos_api_real`、`test_todo_file_deleted_on_clear`），前端全量 689 项通过（含 Chat 面板清空按钮测试），`logiclink . --strict` 退出码 0。
+
+**边界**：其它已打开标签页的投影不会实时收到清空帧，下一次 todo 推送或刷新会收敛；`MCP`/桌宠会话按其 session_id 独立隔离。
+
+### 二、上下文预览栏不能上下滑动
+
+**根因**：`frontend/css/components.css` 的 `.ctx-body` 虽有 `overflow-y:auto`，但它是 `display:flex; flex-direction:column` 容器，直接子块默认 `flex-shrink:1`——内容多时子块被压缩而不是溢出，滚动条永远不出现；`.ctx-messages { overflow:hidden }` 又裁掉展开的消息体。
+
+**修复**：`.ctx-body > * { flex-shrink: 0 }` 让子块保持自然高度，`.ctx-messages` 改 `overflow: visible` 并给 `.ctx-msg` 加 `flex: 0 0 auto`。`ContextPanel` 6 项测试通过，前端全量 689 项通过。
+
+## 149. 启动异常退出：陈旧 PID 锚点误杀 + 双后端抢端口竞态修复经验（2026-12-05）
+
+### 一、现象与关键证据
+
+用户反馈“启动会异常退出”。直接跑 `uvicorn api.main:app` 正常，无 macOS 原生崩溃报告（`DiagnosticReports` 无记录），说明不是段错误或依赖缺失，而是**进程生命周期 / 看门狗误杀**。排查 `~/.cortex/backend_qt.log` 与 `data/logs/api_main.log` 抓到全部现场：
+
+1. **双后端同秒抢跑**：`api_main.log` 显示同一秒内先后进入两次 `Starting Humanoid AGI...`，0.8s 后第二个后端在 `backend_qt.log` 报 `ERROR: [Errno 48] error while attempting to bind on address ('127.0.0.1', 8080): address already in use`，随即 shutdown 并删除 `~/.cortex/backend_pid.json`。
+2. **并发写坏锚点 JSON**：`backend_qt.log` 出现 `[watchdog] PID 文件读取失败，按未绑定处理: Extra data: line 1 column 40 (char 39)`。
+3. **2.6 秒极速自杀复现**：在 `~/.cortex/backend_pid.json` 残留上次异常退出的死 PID 时并行启动，Qt 前端在 **2.64s** 时静默 `os._exit(0)` 退出——甚至早于新后端完成模块导入。
+
+### 二、四层叠加根因
+
+1. **陈旧 PID 锚点未验活（最直接元凶）**：`infra/watchdog.py::_resolve_backend_pid()` 读取 `~/.cortex/backend_pid.json` 时只校验 `pid > 1`，**不检查 `_parent_alive(pid)`**。只要上次后端经 `kill -9` 或 `orphan-watchdog`（`os._exit(0)`）退出留下陈旧死 PID，下次启动 `bind_backend(fail_after=30)` 会直接绑到死 PID；2 秒后 `_bind_watch` 巡检发现该 PID 已死（新后端还在 2~4s import 期未覆写文件），直接 `os._exit(0)` 杀掉前端与代理。
+2. **启动器未透传 `CORTEX_BACKEND_PID` → 双后端抢 8080**：§125 将 `cortex --qt` 改为前端与后端并行启动后，`cortex/main.py::_launch_qt()` 和 `scripts/autostart_launcher.py` 都没把刚拉起后端的 `pid` 放进 `CORTEX_BACKEND_PID` 传给子进程。`frontend/main.py::_ensure_backend()` 在后端 #1 还在 import/lifespan 阶段（uvicorn 先跑完 lifespan 才 `bind` 8080）探测 `/health` 失败且 8080 空闲，于是拉起后端 #2；同时 `frontend/server.py` 因没有 `CORTEX_BACKEND_PID` 被 `bind_backend()` 阻塞约 2.2s。此外 `_launch_qt()` 在窗口正常关闭后未执行 `qt_cleanup()`，导致后端靠 `orphan-watchdog` 硬退，进一步制造陈旧 `backend_pid.json` 形成恶性循环。
+3. **非原子写入发现文件**：`write_backend_pid_file()` 与 `save_backend_port()` 直接 `open(..., "w")` 写入，并发读写会读到半截或拼接损坏的 JSON。
+4. **单实例锁滞后 + 模块级 `atexit` + 测试误覆盖锚点**：`frontend/main.py` 在 `QLockFile` 校验前就拉起后端并已在模块导入期 `atexit.register(_stop_pet)`，重复启动会拉多余后端并在退出时误杀首个实例的桌宠；`api/main.py` 在 `lifespan` 无条件覆写 `backend_pid.json`，连 `pytest` 跑 `TestClient` 或重复实例都会覆盖/删除运行中桌面应用的锚点。
+
+### 三、修复措施
+
+1. **`infra/watchdog.py` & `utils/port_discovery.py`**：`_resolve_backend_pid()` 从文件读出 PID 时校验 `_parent_alive(pid)`，死 PID 视为未就绪并继续等待新后端；`write_backend_pid_file()` 和 `save_backend_port()` 改为同目录临时文件 + `os.replace()` 原子落盘。
+2. **`cortex/main.py`**：`_launch_qt()` 向 `server.py` 与 `frontend/main.py` 透传 `CORTEX_BACKEND_PID` 与 `SERVER_PORT`，并在 `finally` 保证窗口退出后统一优雅停止代理与后端；端口释放改为 `lsof -ti tcp:<port> -sTCP:LISTEN` + 轮询等待端口释放（上限 6s，覆盖 lifespan 3~4s 关停耗时）。
+3. **`scripts/autostart_launcher.py`**：`_start_backend()` 返回 `(proc, port)` 并原子落盘端口、用 `with` 关闭日志句柄；`_start_frontend()` 透传 `CORTEX_BACKEND_PID` 与 `SERVER_PORT`。
+4. **`frontend/main.py`**：单实例 `QLockFile` 校验提前到 `main()` 最开头，通过锁后才注册 `atexit._stop_pet` / `_stop_backend`；`_ensure_backend()` 先尊重 `SERVER_PORT`，检测存活的 `CORTEX_BACKEND_PID` 或 `backend_pid.json`（校验命令行归属）即跳过重复启动，自行拉起后端后立刻写入 `CORTEX_BACKEND_PID` 供 `bind_backend` 精确锚定。
+5. **`api/main.py`**：`PYTEST_CURRENT_TEST` 下不写全局 `backend_pid.json`；同端口已有健康存活后端时不覆写其 PID 锚点。
+
+### 四、验证
+
+- **真实负向复现验证**：向 `~/.cortex/backend_pid.json` 故意写入死 PID（`999999` / `999998`）后分别真实启动 `cortex --qt` 与独立 `frontend/main.py`：
+  - 修复前：2.64s 异常退出 + 双后端 `Errno 48`；
+  - 修复后：`cortex --qt` 稳定运行，`fe_ok_at = 0.63s`（较此前 2.61s 提速 4 倍），`health_ok_at = 2.80s`，`backend_qt.log` 增量为 `0`（零重复后端），SIGTERM 后全部子进程干净退出；独立 `frontend/main.py` 同样稳定运行、2.78s 后端就绪。
+- **单测回归**：`test_watchdog.py`、`test_cortex_main.py`、`test_system_settings.py` 新增陈旧死 PID 忽略、PID 透传与退出清理测试，共 53 项全部通过。
+
+### 五、沉淀的工程与排障经验
+
+1. **PID / 端口发现文件三原则：写时原子、读时验活、删时验主**。磁盘上的 PID 文件天生可能在异常退出后过期，任何基于文件做存活看护的 watchdog，绑定前必须先验证该 PID 当前存活，否则就会出现“上次异常退出 → 下次永远 2 秒闪退”的毒化循环；写入必须 `mkstemp + os.replace` 防并发撕裂。
+2. **并行启动不能用端口/健康探测判断“兄弟进程是否已在路上”**。uvicorn/FastAPI 在 `import + lifespan` 完成前不会 `bind` 端口，此时 `/health` 与端口探测均为“空闲”。只要启动器把后端和前端并行拉起，就必须通过环境变量（`CORTEX_BACKEND_PID`）把“后端已由父进程启动”的事实显式传给前端，而不是让前端靠端口猜测。
+3. **单实例锁必须排在一切副作用之前，禁止模块导入期注册破坏性 `atexit`**。`atexit`、起子进程、启本地服务都只能放在单实例锁获取成功之后，否则第二次误触启动会直接破坏运行中实例的状态（如误杀桌宠）。
+4. **优雅关停必须覆盖所有退出路径**。只在 `except KeyboardInterrupt` 里做清理、漏掉正常退出的 `finally`，会让子进程依赖看门狗 `os._exit(0)` 硬退，进而跳过清理钩子留下陈旧锚点文件。
+5. **排障必须做“脏状态”真实复现，别被偶发赢了竞态的暖启动骗过**。单跑 `uvicorn` 正常、甚至暖启动 `cortex --qt` 偶尔也能卡着 0.2s 窗口躲过竞态；必须用真实日志里的最坏条件（残留死 PID + 并行抢跑 + 逐条查 `cortex --qt` / `autostart_launcher.py` / `frontend/main.py` 全部入口）复现出失败，再验证修复后稳定通过。

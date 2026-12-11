@@ -1312,3 +1312,29 @@ it('session_projection：其他会话 / 旧 seq 的帧被忽略', async () => {
     expect(chat.messages.some(m => m.content === 'A 的回复')).toBe(false)
   })
 })
+
+it('清空待办按钮 → DELETE /management/todos 并清空本地列表', async () => {
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: { template: '<div />' } }] })
+  const w = mount(Chat, { global: { plugins: [createTestPinia(), router] } })
+  await router.isReady()
+  await flushPromises()
+  useSessionStore().sessionId = 's1'
+  w.vm.todos = [{ id: 't1', status: 'pending', text: '任务' }]
+  await flushPromises()
+  const del = vi.fn(async () => ({
+    ok: true, status: 200,
+    json: async () => ({ success: true, data: { deleted: 1 } }),
+    text: async () => '',
+  }))
+  vi.stubGlobal('fetch', del)
+  const { dialogState, resolveDialog } = await import('@/composables/useDialog.js')
+  const pending = w.vm.handleClearTodos()
+  await flushPromises()
+  expect(dialogState().visible).toBe(true)
+  resolveDialog(true)
+  await pending
+  await flushPromises()
+  expect(del.mock.calls.some(c => String(c[0]).includes('/api/management/todos?session_id=s1'))).toBe(true)
+  expect(w.vm.todos).toHaveLength(0)
+  w.unmount()
+})

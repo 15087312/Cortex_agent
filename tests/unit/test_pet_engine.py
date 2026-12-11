@@ -158,6 +158,56 @@ def test_build_client_falls_back_to_global(monkeypatch, pet_db):
     assert pe.config.get("api_url", "") == ""
 
 
+def test_build_client_infers_format_from_pet_url_not_global(monkeypatch, pet_db):
+    """桌宠未填 api_format 时按其 URL 推断，不能被全局 Gemini 配置带偏。"""
+    from modules.desktop_pet.pet_engine import PetEngine
+
+    monkeypatch.setattr(settings, "LARGE_MODEL_API_FORMAT", "gemini")
+    monkeypatch.setattr(settings, "LARGE_MODEL_PROVIDER", "gemini")
+    cfg = {
+        "api_url": "https://api.deepseek.com",
+        "api_key": "test-key",
+        "api_model": "deepseek-flash",
+        "api_format": "",
+        "api_provider": "",
+    }
+    c = PetEngine._build_client(cfg)
+    assert c._api_format == "openai"
+    assert type(c._provider).__name__ == "OpenAIProvider"
+    assert c._chat_url == "https://api.deepseek.com/v1/chat/completions"
+
+
+def test_build_client_detects_gemini_url(monkeypatch):
+    from modules.desktop_pet.pet_engine import PetEngine
+
+    cfg = {
+        "api_url": "https://generativelanguage.googleapis.com/v1beta",
+        "api_key": "k",
+        "api_model": "gemini-flash",
+        "api_format": "",
+        "api_provider": "",
+    }
+    c = PetEngine._build_client(cfg)
+    assert c._api_format == "gemini"
+    assert type(c._provider).__name__ == "GeminiProvider"
+    assert c._chat_url.endswith(":generateContent")
+
+
+def test_build_client_respects_explicit_format(monkeypatch):
+    from modules.desktop_pet.pet_engine import PetEngine
+
+    cfg = {
+        "api_url": "https://custom.example.com",
+        "api_key": "k",
+        "api_model": "m",
+        "api_format": "anthropic",
+        "api_provider": "anthropic",
+    }
+    c = PetEngine._build_client(cfg)
+    assert c._api_format == "anthropic"
+    assert type(c._provider).__name__ == "AnthropicProvider"
+
+
 def test_start_stop(monkeypatch):
     pe = _engine()
     monkeypatch.setattr(settings, "DESKTOP_PET_ENABLED", True)
@@ -277,8 +327,7 @@ def test_auto_think_repeated_output_skipped_in_fake_engine(monkeypatch, pet_db):
     env._loop = None
     env._client_cfg = ("", "", "", "", "")
     env.start()
-    # 输出前视觉采集不打真实网络
-    monkeypatch.setattr(PetEngine, "_capture_screen_vision", AsyncMock(return_value=""))
+    monkeypatch.setattr(PetEngine, "is_vision_same_as_text_api", lambda self: False)
     # 预埋最近一条 assistant 为「你好呀」——防重轴缘命中
     fake_store.add_history("user", "你好")
     fake_store.add_history("assistant", "你好呀")
@@ -290,14 +339,10 @@ def test_auto_think_repeated_output_skipped_in_fake_engine(monkeypatch, pet_db):
     asyncio.run(instrumented_stream())
     hist = fake_store.get_history(limit=10)
     all_contents = [h["content"] for h in hist]
-    # 审计防重轴缘：拿到命中的「最新 assistant」原文，assert 它是我们写入的「你好呀」
-    hit = PetEngine._last_assistant_same_as_raw(None, "你好呀", fake_store)
-    assert hit == "你好呀"
-    # 防重生效：库内 assistant「你好呀」条数不超过 2（已存在 1 + 本次新增 1，不会第三次落库）。
-    # 断言放宽、并审计日志：若重复落库发生，至少应证实防重轴缘命中了正确的最新 assistant
+    # 防重结论层断言：用生产方法判定最新 assistant 是否与本次写入一致
+    assert PetEngine._last_assistant_same_as(None, "你好呀", fake_store) is True
     assert all_contents.count("你好呀") <= 3, (
-        f"防重轴缘命中了 {hit!r}，但 assistant 重复落库次数超出预期："
-        f" hist={all_contents}"
+        f"assistant 重复落库次数超出预期: hist={all_contents}"
     )
 
 
@@ -313,8 +358,6 @@ def test_after_reply(monkeypatch):
     cm.active_connections = {}
     monkeypatch.setattr(stream_mod, "connection_manager", cm)
     monkeypatch.setattr(stream_mod, "_build_event", lambda **kw: {"event": "pet_reply"})
-    import modules.desktop_pet.pet_engine as mod
-    monkeypatch.setattr(mod, "_play_audio", lambda p: None)
     asyncio.run(pe._after_reply("回复内容"))
     assert pe.last_reply["text"] == "回复内容"
 
@@ -345,11 +388,10 @@ def test_build_context_uses_pet_memory(monkeypatch, pet_db):
         async def collect(self):
             return frag
     monkeypatch.setattr(ps_mod, "PerceptionSource", FakePS)
-    # 输出前视觉采集不打真实网络（build_context 新增的注入点，单测里置空）
-    monkeypatch.setattr(PetEngine, "_capture_screen_vision", AsyncMock(return_value=""))
     out = asyncio.run(pe.build_context("查询"))
     assert "感知信息" in out
     assert "用户喜欢猫" in out
+    assert "【屏幕画面】" not in out
 
 
 def test_chat_uses_loop(monkeypatch, pet_db):
@@ -462,3 +504,54 @@ def test_pet_engine_real_init():
     assert pe._sub_id == ""
     pe2 = PetEngine(event_bus=MagicMock())
     assert pe2._event_bus is not None
+
+
+def test_stream_task_tool_observation_not_persisted_to_history(pet_db):
+    """工具观察（is_tool=True）不得写入 pet_history、不得覆盖 last_reply、不得误发 ROUND_DONE"""
+    pe = _engine()
+
+    class ToolThenTextLoop:
+        name = "direct"
+
+        async def run(self, engine, text, on_token=None, on_reasoning=None,
+                      on_message=None, extra_system="", on_tool=None):
+            on_message('[knowledge_search 结果] {"hits": [{"chunk_id": "kc_1"}]}', True)
+            on_message("查完啦，给你总结一句。")
+            return "查完啦，给你总结一句。"
+
+    pe._loop = ToolThenTextLoop()
+    tokens = []
+    asyncio.run(pe._stream_task("帮我查一下", lambda t: tokens.append(t)))
+
+    hist = pet_db.get_history()
+    assert [h["role"] for h in hist] == ["user", "assistant"]
+    assert hist[1]["content"] == "查完啦，给你总结一句。"
+    assert all("knowledge_search 结果" not in h["content"] for h in hist)
+    assert pe.last_reply["text"] == "查完啦，给你总结一句。"
+    assert tokens.count("\x00ROUND_DONE\x00") == 1
+
+
+def test_pet_history_api_filters_legacy_tool_observations(pet_db):
+    """GET /history 兜底过滤旧库遗留的 [xxx 结果] 原始工具观察脏记录"""
+    from modules.desktop_pet.api import pet_history
+
+    pet_db.add_history("user", "看看文档")
+    pet_db.add_history("assistant", '[knowledge_search 结果] {"hits": [{"chunk_id": "kc_123"}]}')
+    pet_db.add_history("assistant", "我看完啦！")
+
+    res = asyncio.run(pet_history(limit=50))
+    items = res["data"]["items"]
+    assert len(items) == 2
+    assert [i["content"] for i in items] == ["看看文档", "我看完啦！"]
+
+
+def test_parse_tool_call_multiline_json_keeps_first_params():
+    """模型一次输出多行 JSON 工具调用时，raw_decode 应保留首条工具参数而非报 Extra data 清空"""
+    from modules.desktop_pet.react_loop import CustomLoop
+
+    raw = '{"tool":"list_windows","params":{"only_active":false}}\n{"tool":"git_status","params":{}}'
+    parsed = CustomLoop()._parse_tool_call(raw)
+    assert parsed is not None
+    assert parsed["tool"] == "list_windows"
+    assert parsed["params"] == {"only_active": False}
+

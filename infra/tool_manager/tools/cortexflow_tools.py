@@ -266,7 +266,7 @@ def _format_validation_error(errors: List[str]) -> str:
     params={},
     risk_level="LOW",
     category="query",
-    core=True,
+    core=False,
 )
 def cortexflow_list_workflows() -> Dict[str, Any]:
     """列出 cortexflow 中的全部工作流"""
@@ -291,7 +291,7 @@ def cortexflow_list_workflows() -> Dict[str, Any]:
     },
     risk_level="LOW",
     category="query",
-    core=True,
+    core=False,
 )
 def cortexflow_get_workflow(workflow_id: str) -> Dict[str, Any]:
     """查看工作流完整定义"""
@@ -345,7 +345,7 @@ def cortexflow_get_workflow(workflow_id: str) -> Dict[str, Any]:
     },
     risk_level="MEDIUM",
     category="execute",
-    core=True,
+    core=False,
 )
 def cortexflow_run(workflow_id: str, variables: Optional[str] = None,
                    timeout: Optional[int] = None) -> Dict[str, Any]:
@@ -366,7 +366,8 @@ def cortexflow_run(workflow_id: str, variables: Optional[str] = None,
 
     try:
         wait = int(timeout) if timeout else _RUN_TIMEOUT
-    except Exception:
+    except Exception as e:
+        logger.warning(f"timeout={timeout!r} 非法，使用默认值 {_RUN_TIMEOUT}: {e}")
         wait = _RUN_TIMEOUT
 
     res = _request("POST", f"/workflows/{workflow_id}/run",
@@ -468,7 +469,8 @@ def cortexflow_resume(workflow_id: str, event_type: Optional[str] = None,
 
     try:
         wait = int(timeout) if timeout else _RUN_TIMEOUT
-    except Exception:
+    except Exception as e:
+        logger.warning(f"timeout={timeout!r} 非法，使用默认值 {_RUN_TIMEOUT}: {e}")
         wait = _RUN_TIMEOUT
 
     res = _request("POST", f"/workflows/{workflow_id}/resume",
@@ -565,7 +567,7 @@ def cortexflow_get_example(filename: str) -> Dict[str, Any]:
     params={"definition": "工作流定义（YAML 或 JSON 文本）"},
     risk_level="LOW",
     category="query",
-    core=True,
+    core=False,
 )
 def cortexflow_validate_workflow(definition: str) -> Dict[str, Any]:
     """校验工作流定义（不保存）"""
@@ -606,7 +608,7 @@ def cortexflow_validate_workflow(definition: str) -> Dict[str, Any]:
     },
     risk_level="HIGH",
     category="execute",
-    core=True,
+    core=False,
 )
 def cortexflow_create_workflow(workflow_id: str, name: str, definition: str,
                                skip_validate: Optional[bool] = None) -> Dict[str, Any]:
@@ -671,7 +673,7 @@ def cortexflow_create_workflow(workflow_id: str, name: str, definition: str,
     },
     risk_level="HIGH",
     category="execute",
-    core=True,
+    core=False,
 )
 def cortexflow_update_workflow(workflow_id: str, definition: Optional[str] = None,
                                name: Optional[str] = None, message: Optional[str] = None,

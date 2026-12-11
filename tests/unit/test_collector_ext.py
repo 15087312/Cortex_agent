@@ -11,12 +11,6 @@ from modules.management.core.collector import ModuleRegistry, StatusCollector
 _disk_cache_mod = importlib.import_module("modules.database.disk_cache")
 
 
-def test_update_status_without_info():
-    r = ModuleRegistry()
-    r.update_status("thinking", "healthy")  # info 为 None → 不覆盖 info
-    assert r.modules["thinking"].status == "healthy"
-
-
 def test_collect_all_collector_error():
     r = ModuleRegistry()
     sc = StatusCollector(r)

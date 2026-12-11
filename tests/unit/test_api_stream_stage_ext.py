@@ -23,12 +23,13 @@ async def _setup(s, monkeypatch):
     s._is_processing = AsyncMock(return_value=False)
     s._append_message = AsyncMock(return_value="uid")
     s._proactive_context_trim = AsyncMock()
-    s._emit = AsyncMock()
+    # 不再替换 _emit：用真 ConnectionManager + SSE 订阅收集真发出的帧
     s._post_task_extraction = AsyncMock()
     s._persist_thought = AsyncMock()
     s.get_context = MagicMock(return_value=[{"role": "user", "content": "你好"}])
-    monkeypatch.setattr(stream, "connection_manager", MagicMock())
-    stream.connection_manager.send_json = AsyncMock()
+    cm = stream.ConnectionManager()
+    s._test_frames = cm.subscribe_stream("s1")
+    monkeypatch.setattr(stream, "connection_manager", cm)
     monkeypatch.setattr("modules.thinking.communication.get_message_bus", lambda: MagicMock())
     monkeypatch.setattr("infra.security_gate.set_security_event_callback", lambda cb, session_id="": None)
     monkeypatch.setattr("modules.thinking.frontend_channel.confirm_frontend_connection", lambda sid: True)
@@ -36,6 +37,13 @@ async def _setup(s, monkeypatch):
     repo = MagicMock()
     monkeypatch.setattr(s, "_get_session_repo", lambda: repo)
     return repo
+
+
+def _drain(q):
+    frames = []
+    while not q.empty():
+        frames.append(q.get_nowait())
+    return frames
 
 
 async def test_think_processes_stage_events(monkeypatch):
@@ -62,10 +70,10 @@ async def test_think_processes_stage_events(monkeypatch):
     s._orchestrator.process = fake_process
     out = await s.think("s1", "你好")
     assert out == "最终回复"
-    # 阶段事件被格式化并持久化 + emit
+    # 阶段事件被格式化并持久化 + 真发到本会话 SSE 出口
     s._persist_thought.assert_awaited()
-    thinking_emits = [c.args[1] for c in s._emit.call_args_list if c.args[1].get("type") == "thinking"]
-    assert thinking_emits
+    frames = _drain(s._test_frames)
+    assert any(f.get("type") == "thinking" for f in frames), frames
 
 
 async def test_think_final_meta_and_message_id(monkeypatch):
@@ -80,6 +88,6 @@ async def test_think_final_meta_and_message_id(monkeypatch):
     s._orchestrator.process = fake_process
     out = await s.think("s1", "你好")
     assert out == "没有标记的结果"
-    message_emits = [c.args[1] for c in s._emit.call_args_list if c.args[1].get("event") == "assistant_message"]
+    message_emits = [f for f in _drain(s._test_frames) if f.get("event") == "assistant_message"]
     assert message_emits
     assert message_emits[-1]["data"]["output_mode"] == "output"

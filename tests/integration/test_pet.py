@@ -83,23 +83,10 @@ def test_pet_last_reply_endpoint(gw_app):
         assert "data" in body
 
 
-def test_pet_actions_endpoint(gw_app):
-    app, _ = gw_app
-    with TestClient(app) as client:
-        resp = client.get("/stream/pet/actions")
-        assert resp.status_code == 200
-        data = resp.json()["data"]
-        assert len(data["categories"]) == 5
-        assert len(data["actions"]) == 19
-        ids = {a["id"] for a in data["actions"]}
-        assert "cake" in ids and "hug" in ids and "joke" in ids
-
-
 def test_pet_chat_stream(gw_app, monkeypatch):
     app, _ = gw_app
     async def _fake_stream(self, text, extra_system="", on_reasoning=None):
-        # 互动动作：输入是动作 prompt，不再注入状态描述
-        assert text
+        assert text == "你好"
         assert extra_system == ""
         yield "你好"
         yield "呀"
@@ -107,12 +94,11 @@ def test_pet_chat_stream(gw_app, monkeypatch):
     from modules.desktop_pet import pet_engine as pe
     monkeypatch.setattr(pe.PetEngine, "stream_chat", _fake_stream)
     with TestClient(app) as client:
-        with client.stream("POST", "/stream/pet/chat", json={"action_id": "cake"}) as r:
+        with client.stream("POST", "/stream/pet/chat", json={"text": "你好"}) as r:
             body = r.read().decode()
             assert "token" in body
             assert "你好" in body
             assert "done" in body
-            # 状态已移除：done 帧不再携带 state/state_text
             assert '"state"' not in body and "state_text" not in body
 
 

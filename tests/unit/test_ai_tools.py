@@ -1,10 +1,25 @@
 """ai_tools 测试（此前 13% 覆盖）：代码校验 / 创建 / 列表 / 删除"""
+import json
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from infra.tool_manager.tools import ai_tools as at
 
 
 GOOD_CODE = "def my_tool(a, b):\n    return a + b\n"
+
+
+@pytest.fixture
+def real_dynamic_tool(tmp_path, monkeypatch):
+    """真 create_tool → 真 ToolRegistry + tmp_path 持久化，测试后清理。"""
+    path = tmp_path / "ai_tools.json"
+    monkeypatch.setattr(at, "_AI_TOOLS_FILE", path)
+    name = "test_dynamic_tool"
+    code = f"def {name}(a):\n    return a\n"
+    assert "创建成功" in at.create_tool(name, "真工具", code)
+    yield name, path
+    at.ToolRegistry.unregister(name)
 
 
 # ── _validate_tool_code ─────────────────────────────────────────────────────
@@ -49,10 +64,20 @@ def test_validate_ok():
 
 # ── create_tool ──────────────────────────────────────────────────────────────
 
-def test_create_tool_success(monkeypatch):
-    monkeypatch.setattr(at, "_create_and_register", lambda *a, **k: {"success": True})
-    r = at.create_tool(tool_name="my_tool", description="测试工具", code=GOOD_CODE)
-    assert "创建成功" in r
+def test_create_tool_success(monkeypatch, tmp_path):
+    # 真编译 + 真注册 + 真持久化：断言工具真在注册表、真落了文件
+    monkeypatch.setattr(at, "_AI_TOOLS_FILE", tmp_path / "ai_tools.json")
+    name = "test_create_tool_real"
+    code = f"def {name}(a):\n    return a\n"
+    try:
+        r = at.create_tool(tool_name=name, description="测试工具", code=code)
+        assert "创建成功" in r
+        info = at.ToolRegistry.get_tool(name)
+        assert info is not None and info.source == "dynamic"
+        saved = json.loads((tmp_path / "ai_tools.json").read_text(encoding="utf-8"))
+        assert name in saved and saved[name]["description"] == "测试工具"
+    finally:
+        at.ToolRegistry.unregister(name)
 
 
 def test_create_tool_missing_name():
@@ -98,28 +123,24 @@ def test_delete_tool_not_exists(monkeypatch):
     assert "不存在" in r
 
 
-def test_delete_tool_success(monkeypatch):
-    info = MagicMock()
-    info.source = "dynamic"
-    info.tags = ["ai_tool"]
-    monkeypatch.setattr(at.ToolRegistry, "get_tool", lambda n: info)
-    monkeypatch.setattr(at.ToolRegistry, "unregister", lambda n: None)
-    monkeypatch.setattr(at, "_remove_persisted", lambda n: True)
-    r = at.delete_tool("my_tool")
+def test_delete_tool_success(real_dynamic_tool):
+    name, path = real_dynamic_tool
+    r = at.delete_tool(name)
     assert "已成功删除" in r
+    assert at.ToolRegistry.get_tool(name) is None
+    assert name not in json.loads(path.read_text(encoding="utf-8"))
 
 
 # ── edit_tool / 持久化 ──────────────────────────────────────────────────────
 
-def test_edit_tool_success(monkeypatch):
-    info = MagicMock()
-    info.source = "dynamic"
-    info.tags = ["ai_tool"]
-    monkeypatch.setattr(at.ToolRegistry, "get_tool", lambda n: info)
-    monkeypatch.setattr(at, "_update_persisted", lambda *a, **k: None)
-    monkeypatch.setattr(at, "_create_and_register", lambda *a, **k: {"success": True})
-    r = at.edit_tool(tool_name="my_tool", description="新描述", code=GOOD_CODE)
+def test_edit_tool_success(real_dynamic_tool):
+    name, path = real_dynamic_tool
+    code = f"def {name}(a, b):\n    return a + b\n"
+    r = at.edit_tool(tool_name=name, description="新描述", code=code)
     assert "成功" in r or "更新" in r
+    assert at.ToolRegistry.get_tool(name).description == "新描述"
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved[name]["description"] == "新描述"
 
 
 def test_edit_tool_missing_name():

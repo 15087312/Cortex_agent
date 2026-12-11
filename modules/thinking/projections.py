@@ -17,10 +17,6 @@ from utils.logger import setup_logger
 
 logger = setup_logger("projections")
 
-# 投影 key（前端按 key 覆盖，未知 key 直接忽略）
-PROJECTION_KEYS = ("todos", "runners", "tokenUsage", "contextPressure", "workflow")
-
-
 # ── 发射 ──────────────────────────────────────────────────────────────
 
 # @link:block FnModulesThinkingProjectionsEmitProjection_624143 = Structure
@@ -32,7 +28,8 @@ def emit_projection(session_id: str, key: str, value: Any) -> Optional[Dict[str,
         from modules.database.session_projections import get_projection_repo
         frame = get_projection_repo().upsert(session_id, key, value)
     except Exception as e:
-        logger.debug(f"[Projection] 写入失败 ({key}): {e}")
+        # 投影落库失败会让前端状态永久与服务端不一致（纯推送失败才保持 debug）
+        logger.warning(f"[Projection] 投影落库失败 key={key} session={session_id}: {e}", exc_info=True)
         return None
     _push_frame(session_id, frame)
     return frame
@@ -67,6 +64,47 @@ def push_current(session_id: str) -> int:
     return sent
 
 
+# @link:block FnModulesThinkingProjectionsRefreshWindowInFrames_9f4b21 = Structure
+def _refresh_window_in_frames(frames: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """按当前大模型配置刷新历史投影里的窗口大小，避免旧会话一直显示过期的 128k。
+
+    `session_projections` 里持久化的是当时写作那一刻的 `window`；用户在设置页
+    改完模型上下文窗口后再切回旧会话时，应展示最新配置的窗口并重算占比。
+    """
+    if not frames:
+        return frames
+    try:
+        from modules.thinking.api_stream import _resolve_context_window
+        current_win = _int(_resolve_context_window("large"))
+    except Exception:
+        current_win = 0
+    if current_win <= 0:
+        return frames
+
+    refreshed: List[Dict[str, Any]] = []
+    for frame in frames:
+        key = frame.get("key")
+        val = frame.get("value")
+        if key == "contextPressure" and isinstance(val, dict):
+            tokens = _int(val.get("tokens"))
+            ratio = min(max(tokens / current_win, 0.0), 1.0)
+            new_val = dict(val)
+            new_val["window"] = current_win
+            new_val["ratio"] = round(ratio, 4)
+            refreshed.append({**frame, "value": new_val})
+        elif key == "runners" and isinstance(val, dict):
+            new_val = dict(val)
+            new_val["context_window_size"] = current_win
+            if isinstance(new_val.get("large_model"), dict):
+                large = dict(new_val["large_model"])
+                large["context_window_size"] = current_win
+                new_val["large_model"] = large
+            refreshed.append({**frame, "value": new_val})
+        else:
+            refreshed.append(frame)
+    return refreshed
+
+
 # @link:block FnModulesThinkingProjectionsCurrentProjections_6c819b = Structure
 def current_projections(session_id: str) -> List[Dict[str, Any]]:
     """当前投影帧列表（按 seq 升序）；仓储不可用返回空列表。"""
@@ -74,10 +112,63 @@ def current_projections(session_id: str) -> List[Dict[str, Any]]:
         return []
     try:
         from modules.database.session_projections import get_projection_repo
-        return get_projection_repo().list_frames(session_id)
+        frames = get_projection_repo().list_frames(session_id)
+        return _refresh_window_in_frames(frames)
     except Exception as e:
         logger.debug(f"[Projection] 读取失败: {e}")
         return []
+
+
+# @link:block FnModulesThinkingProjectionsSyncActiveContextWindow_6d2c19 = Structure
+def sync_active_context_window() -> int:
+    """模型上下文窗口配置变更后，立即同步在线 runner 缓存并向活跃会话推送最新投影。"""
+    try:
+        from config.settings import settings as _cfg
+        from modules.thinking.api_stream import _resolve_context_window, connection_manager
+    except Exception as e:
+        logger.debug(f"[Projection] 同步上下文窗口导入失败: {e}")
+        return 0
+
+    active_sessions = set(connection_manager.push_sessions())
+    try:
+        from modules.thinking.core.model_runner import (
+            _runner_managers,
+            _runner_managers_lock,
+        )
+        with _runner_managers_lock:
+            managers = list(_runner_managers.items())
+        for sid, rm in managers:
+            active_sessions.add(sid)
+            for runner in list(getattr(rm, "_runners", {}).values()):
+                tier = getattr(runner, "tier", "") or "large"
+                tier_win = _int(_cfg.get_context_length(tier))
+                if tier_win <= 0:
+                    continue
+                identity = getattr(getattr(runner, "instance", None), "identity", None)
+                if identity is not None and hasattr(identity, "context_length"):
+                    identity.context_length = tier_win
+                thinker = getattr(runner, "_thinker", None)
+                if thinker is not None and hasattr(thinker, "_context_window_size"):
+                    thinker._context_window_size = tier_win
+    except Exception as e:
+        logger.debug(f"[Projection] 刷新在线 runner 窗口失败: {e}")
+
+    large_win = _int(_resolve_context_window("large"))
+    if large_win <= 0:
+        return 0
+
+    updated = 0
+    for sid in active_sessions:
+        prev_pressure = _read_value(sid, "contextPressure")
+        tokens = _int(prev_pressure.get("tokens")) if isinstance(prev_pressure, dict) else 0
+        ratio = min(max(tokens / large_win, 0.0), 1.0)
+        emit_projection(sid, "contextPressure", {
+            "tokens": tokens,
+            "window": large_win,
+            "ratio": round(ratio, 4),
+        })
+        updated += 1
+    return updated
 
 
 # @link:block FnModulesThinkingProjectionsClearProjections_b086ac = Structure
@@ -174,11 +265,50 @@ def build_context_pressure(runners: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # @link:block FnModulesThinkingProjectionsEmitRunnerState_587b11 = Structure
-def emit_runner_state(session_id: str) -> Dict[str, Any]:
-    """回合末发射 `runners` + `contextPressure`（一次收集，两次写入）。"""
+def emit_runner_state(
+    session_id: str,
+    fallback_tokens: int = 0,
+    fallback_window: int = 0,
+) -> Dict[str, Any]:
+    """回合末发射 `runners` + `contextPressure`（一次收集，两次写入）。
+
+    回合末 runner 可能已销毁/清空 thinker，`build_runners()` 会拿到
+    `context_tokens=0`。若直接覆盖投影，前端容量条会在每次回复完成后归零，
+    空闲时看到的一直是 0%（真机数据里所有活跃会话全是 0）。因此 0 视为
+    “读不到”而非“占用清零”：优先用本轮心跳记录的有效值，其次沿用上一帧。
+    """
     runners = build_runners(session_id)
+    if not _int(runners.get("context_tokens")) and _int(fallback_tokens):
+        runners["context_tokens"] = _int(fallback_tokens)
+    if not _int(runners.get("context_window_size")) and _int(fallback_window):
+        runners["context_window_size"] = _int(fallback_window)
+    prev_runners = _read_value(session_id, "runners")
+    if isinstance(prev_runners, dict):
+        for key in ("context_tokens", "context_window_size"):
+            if not _int(runners.get(key)) and _int(prev_runners.get(key)):
+                runners[key] = _int(prev_runners.get(key))
+        large = runners.get("large_model")
+        prev_large = prev_runners.get("large_model")
+        if isinstance(large, dict) and isinstance(prev_large, dict):
+            for key in ("context_tokens", "context_window_size"):
+                if not _int(large.get(key)) and _int(prev_large.get(key)):
+                    large[key] = _int(prev_large.get(key))
+
+    pressure = build_context_pressure(runners)
+    prev_pressure = _read_value(session_id, "contextPressure")
+    if not pressure["tokens"] and isinstance(prev_pressure, dict):
+        prev_tokens = _int(prev_pressure.get("tokens"))
+        if prev_tokens:
+            window = pressure["window"] or _int(prev_pressure.get("window"))
+            ratio = min(max(prev_tokens / window, 0.0), 1.0) if window > 0 else 0.0
+            pressure = {
+                "tokens": prev_tokens,
+                "window": window,
+                "ratio": round(ratio, 4),
+            }
+
     emit_projection(session_id, "runners", runners)
-    emit_projection(session_id, "contextPressure", build_context_pressure(runners))
+    emit_projection(session_id, "contextPressure", pressure)
     return runners
 
 

@@ -2,15 +2,18 @@
 defineOptions({ name: 'Pet' })
 import { ref, computed, onMounted, onUnmounted, nextTick } from 'vue'
 import { useToastStore } from '@/stores/toast.js'
-import { endpoints, request } from '@/api.js'
+import { useSensitiveSetupStore } from '@/stores/sensitiveSetup.js'
+import { endpoints, request, getApiKey } from '@/api.js'
 import Icon from '@/components/Icon.vue'
 import ToolCard from '@/components/tools/ToolCard.vue'
 import { useI18n } from 'vue-i18n'
 import { useConfirm } from '@/composables/useDialog.js'
 import { pickAudioMimeType } from '@/utils/audio.js'
+import { VoiceClient } from '@/ws/voice_client.js'
 
 const { t } = useI18n()
 const toast = useToastStore()
+const sensitiveSetup = useSensitiveSetupStore()
 const confirm = useConfirm()
 
 // ── Tab ──
@@ -66,14 +69,29 @@ function stopRecording() {
 
 async function transcribeAudio(blob) {
   try {
-    const r = await endpoints.recognizeSpeech(blob)
+    const r = await endpoints.petManualTranscribe(blob, 'zh')
     if (r?.success && r.data?.text) {
       input.value += (input.value ? ' ' : '') + r.data.text
     } else {
       toast.show(t('pet.transcribeFailed'), 'error')
     }
-  } catch {
-    toast.show(t('pet.transcribeFailed'), 'error')
+  } catch (e) {
+    if (e?.status === 403 || e?.body?.code === 'NOT_OWNER') {
+      toast.show('仅识别主人声音，非主人语音已忽略', 'warning')
+    } else {
+      toast.show(t('pet.transcribeFailed'), 'error')
+    }
+  }
+}
+
+function openOwnerVoiceWizard() {
+  sensitiveSetup.openWizard('owner')
+}
+
+function onRealtimeToggleClick(ev) {
+  if (!voiceStatus.value?.always_on_allowed) {
+    ev.preventDefault()
+    openOwnerVoiceWizard()
   }
 }
 
@@ -97,31 +115,111 @@ async function loadHistory() {
   try {
     const r = await endpoints.petHistory(100)
     messages.value = (r?.data?.items || []).map((m) => ({ id: m.id, role: m.role, content: m.content, thinking: '' }))
-    // 互动消息装饰：用户消息内容匹配动作 prompt → 渲染成图标气泡（与 Chat 页一致）
-    for (const m of messages.value) {
-      if (m.role !== 'user' || !m.content) continue
-      const act = petActs.value.find((a) => a.prompt === m.content)
-      if (act) { m.actionId = act.id; m.actionLabel = act.label; m.actionIcon = act.icon; m.content = '' }
-    }
     scrollDown()
   } catch { /* 后端未就绪时静默 */ }
 }
 
 // ── 语音播放（桌宠回复 TTS）──
 let currentAudio = null
-function playPetAudio(url) {
+function playPetAudio(url, onEnded = null) {
+  let called = false
+  const done = () => {
+    if (called) return
+    called = true
+    if (onEnded) onEnded()
+  }
   try {
     stopPetAudio()
     currentAudio = new Audio(url)
-    currentAudio.play().catch(() => {}) // 自动播放被浏览器拦截时静默（用户交互后恢复）
-  } catch { /* 忽略播放异常，不影响文本 */ }
+    // 全双工链路：播放结束（或 autoplay 被拦截）都要回执 tts_done，后端状态机才能从 SPEAKING 回 IDLE
+    if (onEnded) {
+      currentAudio.onended = done
+      currentAudio.onerror = done
+    }
+    currentAudio.play().catch(() => { done() })
+  } catch { done() }
 }
 function stopPetAudio() {
   if (currentAudio) {
-    try { currentAudio.pause(); currentAudio.currentTime = 0 } catch { /* */ }
+    try {
+      currentAudio.onended = null
+      currentAudio.onerror = null
+      currentAudio.pause()
+      currentAudio.currentTime = 0
+    } catch { /* */ }
     currentAudio = null
   }
 }
+
+// ── 全双工语音（浏览器麦克风 → WS PCM → 后端 VAD/ASR → TTS URL）──
+// 与上面"后端麦克风 + SSE"的半双工路径并存；只在用户显式开启时建立这条链路。
+const voiceFullDuplex = ref(false)
+const voicePartial = ref('')
+const voiceFinal = ref('')
+const voiceWsState = ref('')
+let voiceClient = null
+let voiceConnecting = false
+
+async function startFullDuplexVoice() {
+  if (voiceConnecting || voiceClient) return
+  voiceConnecting = true
+  let client = null
+  try {
+    client = new VoiceClient()
+    client.onState = (state) => { voiceWsState.value = state }
+    client.onPartial = (text) => { voicePartial.value = text }
+    client.onFinal = (text) => { voiceFinal.value = text; voicePartial.value = '' }
+    client.onTtsUrl = (url) => {
+      // 播放结束后发 tts_done，否则后端状态机停在 SPEAKING，下一轮无法开始
+      playPetAudio(url, () => client.sendCommand('tts_done'))
+    }
+    client.onInterrupt = () => { stopPetAudio(); voicePartial.value = '' }
+    client.onClose = () => { voiceFullDuplex.value = false; voiceWsState.value = '' }
+    client.onError = (e) => { toast.show(t('pet.voiceMicError', { err: String(e || '') }), 'error') }
+    await client.connect()
+    await client.startMic()
+    voiceClient = client
+    voiceFullDuplex.value = true
+  } catch (e) {
+    try { (client || voiceClient)?.disconnect() } catch {}
+    voiceClient = null
+    voiceFullDuplex.value = false
+    toast.show(t('pet.voiceMicError', { err: String(e || '') }), 'error')
+  } finally {
+    voiceConnecting = false
+  }
+}
+
+function stopFullDuplexVoice() {
+  try { voiceClient?.disconnect() } catch {}
+  voiceClient = null
+  voiceFullDuplex.value = false
+  voiceWsState.value = ''
+  voicePartial.value = ''
+  stopPetAudio()
+}
+
+function toggleFullDuplexVoice() {
+  if (voiceFullDuplex.value) stopFullDuplexVoice()
+  else startFullDuplexVoice()
+}
+
+function isEmptyAssistant(m) {
+  return !!(m && m.role === 'assistant' && !m.content && !m.thinking && !m.tool)
+}
+function popTrailingEmptyAssistants() {
+  while (isEmptyAssistant(messages.value[messages.value.length - 1])) {
+    messages.value.pop()
+  }
+}
+
+// 工具全部执行完毕、等待模型输出下一段文字/思考时，仅在列表末尾展示唯一一个“思考中…”
+const showPostToolWaiting = computed(() => {
+  if (!sending.value || messages.value.length === 0) return false
+  const tail = messages.value[messages.value.length - 1]
+  if (!tail || !tail.tool || tail.tool.status === 'running') return false
+  return !messages.value.some((m) => m.tool && m.tool.status === 'running')
+})
 
 // SSE 帧泵：与文本聊天/互动共用（token / chunk / round_complete / error / done）。
 // 返回流结束时的最后一条消息引用（供 noReply / 失败提示写入）
@@ -129,6 +227,13 @@ async function pumpSse(res, { last, onRoundStart, onError, onFallback } = {}) {
   const reader = res.body.getReader()
   const decoder = new TextDecoder()
   let buf = ''
+  const ensureTextBubble = () => {
+    if (!last || last.role !== 'assistant' || last.tool) {
+      messages.value.push({ role: 'assistant', content: '', thinking: '' })
+      last = messages.value[messages.value.length - 1]
+    }
+    return last
+  }
   for (;;) {
     const { done, value } = await reader.read()
     if (done) break
@@ -151,32 +256,35 @@ async function pumpSse(res, { last, onRoundStart, onError, onFallback } = {}) {
       if (evName === 'done') {
         // SSE 结束：删掉本轮最后可能遗留的空白消息（round_complete 后未再收到内容）；
         // 语音开关开启时，done 帧携带后端合成好的音频 URL → 播放桌宠回复
+        popTrailingEmptyAssistants()
         const tail = messages.value[messages.value.length - 1]
-        if (tail && tail.role === 'assistant' && !tail.content && !tail.thinking) {
-          messages.value.pop()
-          if (tail === last) last = messages.value[messages.value.length - 1]
-        }
+        if (tail && tail.role === 'assistant') last = tail
         if (evt.audio_url) playPetAudio(evt.audio_url)
         if (evt.fallback && onFallback) onFallback()
       } else if (evt.token != null) {
-        last.content += evt.token
+        ensureTextBubble().content += evt.token
         scrollDown()
       } else if (evt.chunk != null) {
-        last.thinking += evt.chunk
+        ensureTextBubble().thinking += evt.chunk
         scrollDown()
       } else if (evt.round_complete) {
         if (onRoundStart) onRoundStart()
-        messages.value.push({ role: 'assistant', content: '', thinking: '' })
+        if (!isEmptyAssistant(messages.value[messages.value.length - 1])) {
+          messages.value.push({ role: 'assistant', content: '', thinking: '' })
+        }
         last = messages.value[messages.value.length - 1]
         scrollDown()
       } else if (evt.tool && evt.tool.call_id != null) {
         const tl = evt.tool
         if (tl.event === 'tool_call') {
+          // 移走前面尚未产出任何文字/思考的空占位气泡，避免工具卡片上方悬留空白“思考中…”
+          popTrailingEmptyAssistants()
           // 新工具调用 → 生成 trace 形状对象（供 ToolCard 渲染）
           messages.value.push({
             _id: 't' + (++_uid),
             role: 'assistant',
             content: '',
+            thinking: '',
             tool: {
               callId: tl.call_id,
               name: tl.name || '',
@@ -203,20 +311,26 @@ async function pumpSse(res, { last, onRoundStart, onError, onFallback } = {}) {
         scrollDown()
       } else if (evt.error) {
         if (onError) onError(evt.error)
-        last.content = (last.content ? last.content + '\n' : '') + t('pet.error') + '：' + evt.error
+        const target = ensureTextBubble()
+        target.content = (target.content ? target.content + '\n' : '') + t('pet.error') + '：' + evt.error
         scrollDown()
       }
     })
   }
+  // 流关闭（含无显式 done 帧的收尾）：清理末尾遗留的空白占位气泡
+  popTrailingEmptyAssistants()
+  const tail = messages.value[messages.value.length - 1]
+  if (tail && tail.role === 'assistant') last = tail
   return last
 }
 
 async function send(autoText) {
   const isAuto = autoText === '' // 空字符串 = 主动思考模式
   if (!masterEnabled.value) return // 桌宠关闭：不自动回复，也不接受手动对话
-  // 任何一次发送都优先于“待启动的自动首轮”，避免重复触发
+  // 任何一次发送都优先于“待启动的自动首轮 / 续聊定时器”，避免并发重叠
   if (autoStartTimer) { clearTimeout(autoStartTimer); autoStartTimer = null }
-  if (isAuto && stopAuto) return
+  if (autoTimer) { clearTimeout(autoTimer); autoTimer = null }
+  if (isAuto && (stopAuto || sending.value)) return
   if (!isAuto) {
     stopAuto = false // 手动发消息 = 重新唤醒桌宠（自动续聊链路恢复）
   }
@@ -231,6 +345,7 @@ async function send(autoText) {
     return
   }
   if (!isAuto) input.value = ''
+  popTrailingEmptyAssistants()
   if (!isAuto) messages.value.push({ role: 'user', content: text })
   messages.value.push({ role: 'assistant', content: '', thinking: '' })
   sending.value = true
@@ -239,14 +354,22 @@ async function send(autoText) {
   abortCtl.value = ctl
   let last = messages.value[messages.value.length - 1]
   let roundCount = 0
-  // 连续思考模式（custom 循环 + max_loop_rounds=0 或 direct 连续对话）：
-  // SSE 正常结束后延迟自动发起下一轮主动思考，形成持续对话
-  // 总开关开启且未设轮次上限 → 按 min_think_interval 持续自动回复
-  const shouldContinue = () => masterEnabled.value && cfg.value.max_loop_rounds === 0
+  let chatEpochLocal = ++chatEpoch
+  const intervalSec = () => {
+    const n = Number(cfg.value.min_think_interval)
+    return Number.isFinite(n) ? Math.max(0, n) : 5
+  }
+  // 连续思考模式（永久思考常驻存在）：切走其他页面仍保持单实例续聊，仅显式停止/关总开关/设轮次上限才停
+  const shouldContinue = () => !stopAuto && masterEnabled.value && cfg.value.max_loop_rounds === 0
   try {
+    const apiKey = getApiKey()
     const res = await fetch('/api/stream/pet/chat', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+        ...(apiKey ? { 'X-API-Key': apiKey } : {}),
+      },
       body: JSON.stringify({ text }),
       signal: ctl.signal,
     })
@@ -256,8 +379,6 @@ async function send(autoText) {
     last = await pumpSse(res, {
       last,
       onRoundStart: () => {
-        // 一轮完整回复结束：第一轮关闭"接收中"
-        if (roundCount === 0) sending.value = false
         roundCount++
       },
       onError: (msg) => { streamError = msg },
@@ -267,17 +388,25 @@ async function send(autoText) {
         toast.show(t('pet.apiFallback'), 'info')
       },
     })
+    if (chatEpochLocal !== chatEpoch) return
     if (streamError) {
       // 模型/API 失败：保留本地气泡（错误原因已写入），不要用历史覆盖；
-      // 同时停掉自动续聊，避免余额不足等错误被每 30s 反复重试。
+      // 同时停掉自动续聊，避免余额不足等错误被反复重试。
       stopAuto = true
       if (autoTimer) { clearTimeout(autoTimer); autoTimer = null }
       if (autoStartTimer) { clearTimeout(autoStartTimer); autoStartTimer = null }
       if (!isAuto) toast.show(t('pet.error') + '：' + streamError, 'error')
     } else {
-      if (!isAuto && !last.content && roundCount === 0) last.content = t('pet.noReply')
+      if (!isAuto && (!last || !last.content) && roundCount === 0) {
+        if (!last || last.role !== 'assistant' || last.tool) {
+          messages.value.push({ role: 'assistant', content: t('pet.noReply'), thinking: '' })
+        } else {
+          last.content = t('pet.noReply')
+        }
+      }
       // 正常结束后重拉历史：为已持久化的消息补上 id（支持逐条删除）
       await loadHistory()
+      if (chatEpochLocal !== chatEpoch) return
       // 连续思考模式：本次思考完成后继续下一轮（间隔由后端 min_think_interval 控制）。
       // 防重护栏：本轮产出与上一条助手消息完全相同 → 模型在复述，停止自动续聊
       const historyAfter = messages.value
@@ -296,12 +425,20 @@ async function send(autoText) {
       }
       if (shouldContinue()) {
         if (autoTimer) clearTimeout(autoTimer)
-        autoTimer = setTimeout(() => { autoTimer = null; if (!sending.value) send('') }, (cfg.value.min_think_interval || 5) * 1000)
+        autoTimer = setTimeout(() => { autoTimer = null; if (!stopAuto && !sending.value) send('') }, intervalSec() * 1000)
       }
     }
   } catch (e) {
-    if (e.name !== 'AbortError') {
-      if (!last.content) last.content = t('pet.sendFailed')
+    if (e.name === 'AbortError') {
+      popTrailingEmptyAssistants()
+    } else {
+      if (!last || !last.content) {
+        if (!last || last.role !== 'assistant' || last.tool) {
+          messages.value.push({ role: 'assistant', content: t('pet.sendFailed'), thinking: '' })
+        } else {
+          last.content = t('pet.sendFailed')
+        }
+      }
       if (!isAuto) toast.show(t('pet.sendFailed'), 'error')
       stopAuto = true
       if (autoTimer) { clearTimeout(autoTimer); autoTimer = null }
@@ -310,8 +447,8 @@ async function send(autoText) {
     sending.value = false
     abortCtl.value = null
     scrollDown()
-    // 队列中有排队消息 → 自动发送下一条
-    if (sendQueue.length > 0) {
+    // 队列中有排队消息（仅当前会话仍有效时）→ 自动发送下一条
+    if (chatEpochLocal === chatEpoch && sendQueue.length > 0) {
       const next = sendQueue.shift()
       input.value = next
       send()
@@ -514,6 +651,7 @@ async function loadConfig() {
       idle_backoff_max: d.idle_backoff_max ?? 8,
       voice_enabled: !!d.voice_enabled,
       realtime_voice: !!d.realtime_voice,
+      auto_speak: !!d.auto_speak,
       tools_whitelist: Array.isArray(d.tools_whitelist) ? d.tools_whitelist : [],
     }
   } catch { /* 静默 */ }
@@ -529,7 +667,7 @@ async function saveConfig() {
       api_provider: cfg.value.api_provider,
       loop_type: cfg.value.loop_type,
       memory_enabled: cfg.value.memory_enabled,
-      min_think_interval: Number(cfg.value.min_think_interval) || 5,
+      min_think_interval: Number.isFinite(Number(cfg.value.min_think_interval)) ? Math.max(0, Number(cfg.value.min_think_interval)) : 5,
       tools_enabled: cfg.value.tools_enabled,
       max_history: Math.max(1, Number(cfg.value.max_history) || 8),
       max_output_tokens: Math.max(1, Number(cfg.value.max_output_tokens) || 512),
@@ -537,6 +675,7 @@ async function saveConfig() {
       idle_backoff_max: Math.max(1, Number(cfg.value.idle_backoff_max) || 8),
       voice_enabled: !!cfg.value.voice_enabled,
       realtime_voice: !!cfg.value.realtime_voice,
+      auto_speak: !!cfg.value.auto_speak,
       tools_whitelist: Array.isArray(cfg.value.tools_whitelist) ? cfg.value.tools_whitelist : [],
     }
     if (apiKeyDraft.value.trim()) patch.api_key = apiKeyDraft.value.trim()
@@ -565,6 +704,8 @@ async function clearHistory() {
 
 async function confirmClearHistory() {
   if (!(await confirm(t('pet.clearHistoryConfirm')))) return
+  chatEpoch++
+  sendQueue.length = 0
   stopAuto = true
   if (autoTimer) { clearTimeout(autoTimer); autoTimer = null }
   if (autoStartTimer) { clearTimeout(autoStartTimer); autoStartTimer = null }
@@ -640,9 +781,11 @@ async function savePersona() {
   finally { personaSaving.value = false }
 }
 
-// 启用人设：停掉旧人设的流式输出与自动循环，避免串会话
+// 启用人设：停掉旧人设的流式输出与自动循环，清空旧排队消息，避免串会话
 async function activatePersona(pid, { silent = false } = {}) {
   if (!pid) return
+  chatEpoch++
+  sendQueue.length = 0
   stopAuto = true
   if (autoTimer) { clearTimeout(autoTimer); autoTimer = null }
   if (autoStartTimer) { clearTimeout(autoStartTimer); autoStartTimer = null }
@@ -658,14 +801,16 @@ async function activatePersona(pid, { silent = false } = {}) {
     const active = personas.value.find((p) => p.id === pid)
     toast.show(t('pet.personaSwitched', { name: active?.name || '' }), 'success')
   }
-  // 恢复自动回复，但等一个正常思考间隔，让用户先看到该人设的既有会话
-  if (masterEnabled.value) {
+  // 恢复自动回复（仅在总开关开启且处于永久持续思考模式 max_loop_rounds===0 时）
+  if (masterEnabled.value && cfg.value.max_loop_rounds === 0) {
     stopAuto = false
     if (autoTimer) clearTimeout(autoTimer)
+    const n = Number(cfg.value.min_think_interval)
+    const waitSec = Number.isFinite(n) ? Math.max(0, n) : 5
     autoTimer = setTimeout(() => {
       autoTimer = null
-      if (!sending.value) send('')
-    }, (cfg.value.min_think_interval || 5) * 1000)
+      if (!stopAuto && !sending.value) send('')
+    }, waitSec * 1000)
   }
 }
 
@@ -733,59 +878,6 @@ async function loadVoiceStatus() {
   } catch { /* 静默 */ }
 }
 
-// ── 互动（与桌面桌宠圆环菜单同源：/stream/pet/actions + /state）──
-const petCats = ref([])      // [{id,label,icon}]
-const petActs = ref([])      // [{id,label,category,icon}]
-const activeCat = ref('')    // 当前展开的动作分类
-
-async function loadActions() {
-  try {
-    const r = await request('GET', '/stream/pet/actions')
-    petCats.value = r?.data?.categories || []
-    petActs.value = r?.data?.actions || []
-    // 动作后到：补装饰已加载历史里的互动消息
-    for (const m of messages.value) {
-      if (m.role !== 'user' || !m.content || m.actionId) continue
-      const act = petActs.value.find((a) => a.prompt === m.content)
-      if (act) { m.actionId = act.id; m.actionLabel = act.label; m.actionIcon = act.icon; m.content = '' }
-    }
-  } catch { /* 后端未就绪时静默 */ }
-}
-
-function actsOf(catId) {
-  return petActs.value.filter((a) => a.category === catId)
-}
-
-async function sendAction(action) {
-  if (sending.value) return
-  activeCat.value = ''
-  stopAuto = false // 互动算用户发言：自动续聊链路恢复
-  messages.value.push({ role: 'user', content: '', actionId: action.id, actionLabel: action.label, actionIcon: action.icon })
-  messages.value.push({ role: 'assistant', content: '', thinking: '' })
-  sending.value = true
-  scrollDown({ force: true })
-  const ctl = new AbortController()
-  abortCtl.value = ctl
-  let last = messages.value[messages.value.length - 1]
-  try {
-    const res = await fetch('/api/stream/pet/chat', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-      body: JSON.stringify({ action_id: action.id }),
-      signal: ctl.signal,
-    })
-    if (!res.ok || !res.body) throw new Error('HTTP ' + res.status)
-    last = await pumpSse(res, { last })
-    await loadHistory()
-  } catch (e) {
-    if (e.name !== 'AbortError' && last && !last.content) last.content = t('pet.sendFailed')
-  } finally {
-    sending.value = false
-    abortCtl.value = null
-    scrollDown()
-  }
-}
-
 // ── 记忆 ──
 const memories = ref([])
 const memKind = ref('fact')
@@ -829,29 +921,67 @@ async function delMemory(mid) {
   } catch { /* 静默 */ }
 }
 
+// 跨路由切换保留桌宠单实例常驻思考：
+// - 切走其他页面时，正在跑的自动思考流与续聊 autoTimer 继续运行（仅清本页轮询定时器与录音轨）；
+// - 重新回到 /pet 时，新实例清掉旧实例的挂起定时器与轮询并平滑接管单实例节律，绝不叠加并发流。
+const _PET_SINGLETON_KEY = '__cortexPetSingleton'
+
+let unmounted = false
+let chatEpoch = 0
+
 onMounted(async () => {
+  unmounted = false
+  const prev = globalThis[_PET_SINGLETON_KEY]
+  if (prev && typeof prev.handover === 'function') {
+    prev.handover()
+  }
+  const clearPolls = () => {
+    if (windowPollTimer) { clearInterval(windowPollTimer); windowPollTimer = null }
+    if (voicePollTimer) { clearInterval(voicePollTimer); voicePollTimer = null }
+  }
+  globalThis[_PET_SINGLETON_KEY] = {
+    handover: () => {
+      // 新实例接棒：停掉旧实例的轮询与待触发续聊定时器，防止新旧实例并发双跑
+      stopAuto = true
+      clearPolls()
+      if (autoTimer) { clearTimeout(autoTimer); autoTimer = null }
+      if (autoStartTimer) { clearTimeout(autoStartTimer); autoStartTimer = null }
+    },
+  }
   await loadConfig()
+  if (unmounted) return
   loadAllTools()
   await loadPersonas()
+  if (unmounted) return
   await loadHistory()
+  if (unmounted) return
   await loadMasterEnabled()
+  if (unmounted) return
   loadMemory()
-  loadActions()
   loadWindowStatus()
   loadVoiceStatus()
   // 窗口进程状态轮询（10s）：崩溃/重启后页眉徽标同步
-  if (windowPollTimer) clearInterval(windowPollTimer)
+  clearPolls()
   windowPollTimer = setInterval(loadWindowStatus, 10000)
   // 实时监听状态轮询（5s）：是否在听 / 待唤醒段数 / 发声后端
-  if (voicePollTimer) clearInterval(voicePollTimer)
   voicePollTimer = setInterval(loadVoiceStatus, 5000)
-  // 总开关开启 → 自动进入定时回复循环
+  // 总开关开启 → 启动/接管单实例自动思考循环
   if (masterEnabled.value) startAutoLoop()
 })
 
 onUnmounted(() => {
-  if (autoTimer) { clearTimeout(autoTimer); autoTimer = null }
+  unmounted = true
+  // 永久思考常驻设计：切到其他页面时不中止正在进行的自动思考流与续聊 autoTimer，
+  // 仅清理未启动的 autoStartTimer、本页重复轮询定时器、录音轨与全双工麦克风连接。
   if (autoStartTimer) { clearTimeout(autoStartTimer); autoStartTimer = null }
+  if (petMediaRecorder && petMediaRecorder.state !== 'inactive') {
+    try {
+      petMediaRecorder.onstop = null
+      petMediaRecorder.stop()
+      petMediaRecorder.stream?.getTracks().forEach((tr) => tr.stop())
+    } catch {}
+  }
+  stopFullDuplexVoice()
   if (windowPollTimer) { clearInterval(windowPollTimer); windowPollTimer = null }
   if (voicePollTimer) { clearInterval(voicePollTimer); voicePollTimer = null }
 })
@@ -900,11 +1030,6 @@ onUnmounted(() => {
             <button v-if="m.id && !sending" class="pet-msg-del" @click="delMessage(m)" :title="$t('common.delete')"><Icon name="trash" :size="11" /></button>
           </div>
           <div class="pet-msg-body">
-            <!-- 用户互动消息：图标 + 动作名（互动提示词不展示，与 Chat 页互动图标一致） -->
-            <div v-if="m.role === 'user' && m.actionIcon" class="pet-msg-action" :title="m.actionLabel">
-              <Icon :name="m.actionIcon" :size="20" />
-              <span>{{ m.actionLabel }}</span>
-            </div>
             <div v-if="m.thinking" class="pet-thinking">
               <div class="pet-thinking-label">
                 <span class="pet-thinking-dot"></span>
@@ -913,41 +1038,21 @@ onUnmounted(() => {
               <div class="pet-thinking-text">{{ m.thinking }}</div>
             </div>
             <div v-if="m.content" class="pet-msg-text">{{ stripSay(m.content) }}</div>
-            <div v-else-if="!(m.role === 'user' && m.actionIcon) && sending && !m.thinking && m.role === 'assistant'" class="pet-waiting">
+            <div v-else-if="sending && i === messages.length - 1 && !m.thinking && !m.tool && m.role === 'assistant'" class="pet-waiting">
               <span class="pet-waiting-dots"><i></i><i></i><i></i></span>
               {{ $t('pet.thinking') }}
             </div>
             <ToolCard v-if="m.tool" :trace="m.tool" />
           </div>
         </div>
-      </div>
-      <!-- 互动动作栏：与桌面桌宠圆环菜单同源（分类 → 动作） -->
-      <div class="pet-interact">
-        <div class="pet-interact-cats">
-          <button
-            v-for="c in petCats"
-            :key="c.id"
-            class="pet-interact-cat"
-            :class="{ on: activeCat === c.id }"
-            :title="c.label"
-            @click="activeCat = activeCat === c.id ? '' : c.id"
-          >
-            <Icon :name="c.icon" :size="16" />
-            <span class="pet-interact-cat-lbl">{{ c.label }}</span>
-          </button>
-        </div>
-        <div v-if="activeCat" class="pet-interact-acts">
-          <button
-            v-for="a in actsOf(activeCat)"
-            :key="a.id"
-            class="pet-interact-act"
-            :title="a.label"
-            :disabled="sending"
-            @click="sendAction(a)"
-          >
-            <Icon :name="a.icon" :size="15" />
-            <span>{{ a.label }}</span>
-          </button>
+        <div v-if="showPostToolWaiting" class="pet-msg assistant">
+          <div class="pet-msg-role">{{ $t('pet.pet') }}</div>
+          <div class="pet-msg-body">
+            <div class="pet-waiting">
+              <span class="pet-waiting-dots"><i></i><i></i><i></i></span>
+              {{ $t('pet.thinking') }}
+            </div>
+          </div>
         </div>
       </div>
       <div class="pet-input-row">
@@ -959,6 +1064,7 @@ onUnmounted(() => {
           @keydown.enter="onInputEnter"
         />
         <button class="btn btn-icon" :class="{ 'btn-recording': recording }" :disabled="!masterEnabled" @click="toggleRecording" :title="recording ? $t('pet.stopRecording') : $t('pet.startRecording')"><Icon name="mic" :size="14" /></button>
+        <button class="btn btn-icon" :class="{ 'btn-recording': voiceFullDuplex }" data-test="full-duplex-voice" @click="toggleFullDuplexVoice" :title="voiceFullDuplex ? $t('pet.stopFullDuplex') : $t('pet.startFullDuplex')"><Icon name="activity" :size="14" /></button>
         <button class="btn btn-primary" :disabled="!masterEnabled" @click="send"><Icon name="send" :size="14" /> {{ $t('pet.send') }}</button>
         <button v-if="sending" class="btn" @click="stopSend"><Icon name="x" :size="14" /> {{ $t('pet.stop') }}</button>
       </div>
@@ -1149,20 +1255,57 @@ onUnmounted(() => {
           <div class="setting-ctl"><label class="toggle-switch"><input type="checkbox" v-model="cfg.voice_enabled" /><span class="toggle-slider"></span></label></div>
         </div>
         <div class="setting-row">
-          <div class="lbl"><div class="t">{{ $t('pet.realtimeVoice') }}</div><div class="d">{{ $t('pet.realtimeVoiceDesc') }}</div></div>
-          <div class="setting-ctl"><label class="toggle-switch"><input type="checkbox" v-model="cfg.realtime_voice" data-test="realtime-voice-toggle" /><span class="toggle-slider"></span></label></div>
+          <div class="lbl">
+            <div class="t">{{ $t('pet.realtimeVoice') }}</div>
+            <div class="d">
+              {{ $t('pet.realtimeVoiceDesc') }}
+              <span v-if="!voiceStatus.always_on_allowed" style="color: #d29922; margin-left: 6px;" data-test="owner-required-hint">
+                （需先录入主人声音记忆）
+              </span>
+            </div>
+          </div>
+          <div class="setting-ctl" style="display:flex;align-items:center;gap:8px;">
+            <button
+              v-if="!voiceStatus.always_on_allowed"
+              type="button"
+              class="btn btn-sm"
+              data-test="open-owner-setup-btn"
+              @click="openOwnerVoiceWizard"
+            >
+              录入主人声音
+            </button>
+            <label class="toggle-switch" @click="onRealtimeToggleClick">
+              <input
+                type="checkbox"
+                v-model="cfg.realtime_voice"
+                :disabled="!voiceStatus.always_on_allowed"
+                data-test="realtime-voice-toggle"
+              />
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="lbl"><div class="t">{{ $t('pet.autoSpeak') }}</div><div class="d">{{ $t('pet.autoSpeakDesc') }}</div></div>
+          <div class="setting-ctl"><label class="toggle-switch"><input type="checkbox" v-model="cfg.auto_speak" data-test="auto-speak-toggle" /><span class="toggle-slider"></span></label></div>
         </div>
         <div class="setting-row voice-status">
           <div class="lbl">
             <div class="t">{{ $t('pet.voiceStatusTitle') }}</div>
             <div class="d voice-status-line">
               <span class="voice-chip" :class="voiceStatus.running ? 'on' : 'off'" data-test="voice-state">{{ voiceStateLabel }}</span>
+              <span class="voice-chip" data-test="voice-effective-mode">
+                {{ voiceStatus.effective_mode === 'always_on' ? '常开（仅主人）' : (voiceStatus.requested_always_on && !voiceStatus.always_on_allowed ? '已请求常开，但未配置主人' : '手动录音') }}
+              </span>
               <span v-if="voiceStatus.tts_backend">{{ $t('pet.voiceTts') }} {{ voiceStatus.tts_backend }}</span>
               <span v-if="voiceStatus.pending">{{ $t('pet.voicePending', { n: voiceStatus.pending }) }}</span>
               <span>{{ $t('pet.voiceCooldownHint', { sec: voiceStatus.cooldown || cfg.min_think_interval || 0 }) }}</span>
             </div>
             <div v-if="voiceStatus.last_error" class="voice-err">{{ $t('pet.voiceMicError', { err: voiceStatus.last_error }) }}</div>
             <div class="voice-say-hint">{{ $t('pet.sayHint') }}</div>
+            <div v-if="voiceFullDuplex" class="voice-say-hint" data-test="full-duplex-transcript">
+              {{ $t('pet.fullDuplexHint') }} [{{ voiceWsState }}] {{ voicePartial || voiceFinal }}
+            </div>
           </div>
         </div>
       </div>
@@ -1374,35 +1517,4 @@ onUnmounted(() => {
 .pet-mem-time { flex-shrink: 0; font-size: 11px; color: var(--text-muted); white-space: nowrap; }
 .pet-mem-del { border: none; background: none; cursor: pointer; color: var(--text-muted); }
 .pet-mem-del:hover { color: var(--danger); }
-
-/* ── 互动动作栏 ── */
-.pet-interact { border-top: 1px solid var(--border-light); padding: 8px 12px 0; }
-.pet-interact-cats { display: flex; gap: 6px; flex-wrap: wrap; }
-.pet-interact-cat {
-  display: inline-flex; align-items: center; gap: 5px;
-  padding: 5px 10px; border-radius: 999px; cursor: pointer;
-  border: 1px solid var(--border-light);
-  background: var(--bg-secondary); color: var(--text-muted);
-  font-size: 12px;
-}
-.pet-interact-cat:hover { color: var(--text-primary); border-color: var(--border-accent); }
-.pet-interact-cat.on { color: var(--info); border-color: var(--info); background: var(--info-bg); }
-.pet-interact-acts { display: flex; gap: 6px; flex-wrap: wrap; padding: 8px 0 4px; }
-.pet-interact-act {
-  display: inline-flex; align-items: center; gap: 4px;
-  padding: 4px 10px; border-radius: 999px; cursor: pointer;
-  border: 1px dashed var(--border-light);
-  background: transparent; color: var(--text-primary);
-  font-size: 12px;
-}
-.pet-interact-act:hover:not(:disabled) { border-color: var(--border-accent); color: var(--text-primary); }
-.pet-interact-act:disabled { opacity: .5; cursor: not-allowed; }
-
-/* 用户互动消息：图标 + 动作名 */
-.pet-msg-action {
-  display: inline-flex; align-items: center; gap: 6px;
-  padding: 4px 10px; border-radius: 999px;
-  background: var(--info-bg); color: var(--info);
-  font-size: 13px;
-}
 </style>

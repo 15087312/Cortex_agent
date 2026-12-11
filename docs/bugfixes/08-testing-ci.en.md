@@ -275,9 +275,9 @@ causal_tree (12%) critical paths covered.
 ### 27.12 Continued coverage: tool_discovery / context_budget / management causal-graph endpoints
 
 **New tests (full suite 1657 → 1685 green):**
-- `test_tool_discovery.py` (9) — tool discovery engine (previously 0%): exact-name/keyword/tag/category relevance,
+- `test_tool_discovery.py` (historical: 9, later 15; module + tests deleted in §137) — tool discovery engine (previously 0%): exact-name/keyword/tag/category relevance,
   sorting/limit/min_relevance, get by category/tag, task recommendation (calc hit).
-- `test_context_budget.py` (14) — context budgeting (previously 0%): allocate tiers (few/many/medium tools),
+- `test_context_budget.py` (14; module + tests deleted in §137) — context budgeting (previously 0%): allocate tiers (few/many/medium tools),
   token estimation (CN/EN), tool-description token heuristics, simplification decisions, memory/dialog-turn recommendations, role-based budgets.
 - `test_management_api_ext.py` +5 — causal-graph endpoints: graph data (nodes/edges/stats),
   metrics, node details (predecessors/successors/related events/AppError when missing), causal tree expansion.

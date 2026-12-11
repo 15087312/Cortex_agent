@@ -451,7 +451,10 @@ async def test_batch_delete_repo_error(monkeypatch):
     repo = _noop(monkeypatch)
     repo.delete_session = MagicMock(side_effect=RuntimeError("db down"))
     out = await cg.batch_delete_sessions({"session_ids": ["a"]})
-    assert out["data"]["deleted"] == ["a"]
+    # 落库失败不能再计入 deleted，响应必须暴露部分失败
+    assert out["success"] is False
+    assert out["data"]["deleted"] == []
+    assert out["data"]["failed"] == ["a"]
 
 
 async def test_batch_delete_thinker_error(monkeypatch):

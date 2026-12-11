@@ -14,11 +14,12 @@ def test_add_empty_description_skips():
     assert pool._items == []
 
 
-def test_add_dedup():
+def test_add_no_dedup():
+    """重复描述不再去重：AI 需要看到连续多次相同变化"""
     pool = PerceptionPool()
     pool.add("screen.ocr", "ocr", "hello world")
     pool.add("screen.ocr", "ocr", "hello world")
-    assert len(pool._items) == 1
+    assert len(pool._items) == 2
 
 
 def test_add_truncates_description():
@@ -36,11 +37,12 @@ def test_add_limits_items():
     assert pool._items[-1]["description"] == "desc 9"
 
 
-def test_add_hash_burst_clears():
-    pool = PerceptionPool()
-    pool._hashes = {f"h{i}" for i in range(200)}
-    pool.add("x", "s", "new item")
-    assert pool._hashes == set()
+def test_repeated_events_kept_until_capacity():
+    """同类事件反复出现时逐条保留，超出容量才裁剪"""
+    pool = PerceptionPool(max_items=5)
+    for i in range(8):
+        pool.add("screen.window", "window", "窗口切换: A → B")
+    assert len(pool._items) == 5
 
 
 def test_add_ttl_physical_purge(monkeypatch):
@@ -73,14 +75,16 @@ def test_snapshot_groups_by_type(monkeypatch):
     pool.add("screen.window", "window", "窗口: 浏览器")
     pool.add("screen.ocr", "ocr", "文字内容")
     pool.add("file.change", "file", "文件变化")
-    pool.add("screen.diff", "diff", "屏幕变化", payload={"intensity": 0.8})
     pool.add("speech.detected", "voice", "语音指令")
+    # 屏幕变化是内部触发信号，即使被加进池也不注入 AI 文本
+    pool.add("screen.diff", "diff", "屏幕变化", payload={"intensity": 0.8})
     frag = pool.snapshot()
     assert "【窗口状态】" in frag.content
     assert "【屏幕文本】" in frag.content
     assert "【文件变化】" in frag.content
-    assert "【屏幕变化】" in frag.content
     assert "【语音指令】" in frag.content
+    assert "【屏幕变化】" not in frag.content
+    assert "大幅变化" not in frag.content
     assert frag.target_roles == ("orchestrator",)
     assert frag.ttl_turns == 1
 
@@ -90,15 +94,17 @@ def test_snapshot_low_intensity_diff_skips():
     pool.add("screen.diff", "diff", "低强度变化", payload={"intensity": 0.1})
     frag = pool.snapshot()
     assert frag.content == ""
-    assert frag.target_roles == ("large",)
+    assert frag.target_roles == ("orchestrator",)  # 与有数据分支一致
 
 
 def test_snapshot_unmatched_type():
     pool = PerceptionPool()
     pool.add("mcp.resource.update", "mcp", "资源更新")
     frag = pool.snapshot()
-    assert frag.content == ""
-    assert frag.target_roles == ("large",)
+    # 未知事件类型不再静默丢弃：进入【其他感知】段落
+    assert "其他感知" in frag.content
+    assert "资源更新" in frag.content
+    assert frag.target_roles == ("orchestrator",)
 
 
 def test_snapshot_ttl_filters_stale(monkeypatch):
@@ -129,4 +135,3 @@ def test_clear():
     pool.add("x", "s", "abc")
     pool.clear()
     assert pool._items == []
-    assert pool._hashes == set()

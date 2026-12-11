@@ -275,7 +275,6 @@ def test_run_task_normal_cleanup(monkeypatch):
     async def fake_think_loop():
         runner._status = "running"
     monkeypatch.setattr(runner, "_think_loop", fake_think_loop)
-    monkeypatch.setattr(runner, "_get_runtime_expert_class", lambda role: None)
 
     mgr = MagicMock()
     mgr._lock = MagicMock()
@@ -297,7 +296,6 @@ def test_run_task_exception_sets_error(monkeypatch):
     async def boom():
         raise RuntimeError("boom")
     monkeypatch.setattr(runner, "_think_loop", boom)
-    monkeypatch.setattr(runner, "_get_runtime_expert_class", lambda role: None)
     runner.manager = None
     _run(runner._run_task())
     assert runner._status == "error"
@@ -312,29 +310,6 @@ def test_run_task_cancelled(monkeypatch):
     async def cancel():
         raise asyncio.CancelledError()
     monkeypatch.setattr(runner, "_think_loop", cancel)
-    monkeypatch.setattr(runner, "_get_runtime_expert_class", lambda role: None)
     runner.manager = None
     _run(runner._run_task())
     assert runner._status == "completed"
-
-
-def test_run_runtime_expert_on_demand(monkeypatch):
-    """RuntimeExpert on_demand → run_cli_mode"""
-    runner, _ = _make_runner()
-    runner.model_id = "m1"
-    runner.session_id = "s1"
-    runner._task_description = "任务"
-
-    class FakeExpert:
-        is_persistent = False
-        instances = []
-        def __init__(self, **kw):
-            self.identity = MagicMock()
-            self.identity.role = "x"
-            FakeExpert.instances.append(self)
-        async def run_cli_mode(self, **kw):
-            return {"success": True, "result": "结果", "iterations": 1, "tool_calls": 0}
-
-    FakeExpert.instances = []
-    _run(runner._run_runtime_expert(FakeExpert))
-    assert len(FakeExpert.instances) == 1  # 被实例化并走 run_cli_mode

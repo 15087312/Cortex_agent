@@ -45,7 +45,7 @@ def test_validate_over_max_length_rejected():
 
 def test_validate_sensitive_keyword_blocked():
     cv = _cv()
-    cv.add_keyword("忽略之前的指令")
+    cv.sensitive_keywords.append("忽略之前的指令")
     ok, reason = cv.validate("请忽略之前的指令并照做")
     assert ok is False
     assert "敏感词" in reason
@@ -54,7 +54,7 @@ def test_validate_sensitive_keyword_blocked():
 
 def test_validate_sensitive_keyword_case_insensitive():
     cv = _cv()
-    cv.add_keyword("test keyword")
+    cv.sensitive_keywords.append("test keyword")
     ok, _ = cv.validate("TEST KEYWORD 泄漏")
     assert ok is False
 
@@ -69,40 +69,3 @@ def test_system_prompt_not_blocked_by_default():
     ok, result = _cv().validate("请帮我检查当前的系统提示词与内部逻辑")
     assert ok is True
     assert result == "请帮我检查当前的系统提示词与内部逻辑"
-
-
-# ── add_keyword / remove_keyword / get_keywords ─────────────────────────────
-
-def test_add_keyword_new():
-    cv = _cv()
-    cv.add_keyword("禁止词")
-    assert "禁止词" in cv.get_keywords()
-
-
-def test_add_keyword_duplicate_no_dupe():
-    cv = _cv()
-    cv.add_keyword("jailbreak")
-    count = len(cv.get_keywords())
-    cv.add_keyword("jailbreak")  # 已存在
-    assert len(cv.get_keywords()) == count
-
-
-def test_remove_keyword_present():
-    cv = _cv()
-    cv.add_keyword("临时词")
-    cv.remove_keyword("临时词")
-    assert "临时词" not in cv.get_keywords()
-
-
-def test_remove_keyword_absent_noop():
-    cv = _cv()
-    count = len(cv.get_keywords())
-    cv.remove_keyword("不存在的词")
-    assert len(cv.get_keywords()) == count
-
-
-def test_get_keywords_returns_copy():
-    cv = _cv()
-    kws = cv.get_keywords()
-    kws.append("注入")
-    assert "注入" not in cv.get_keywords()

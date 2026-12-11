@@ -108,7 +108,7 @@ lock, so they wait on each other. `conn.close()`, queued after `resp.close()`, n
 - `pet_engine.on_message`: increments turn count on user-message persist; on assistant output, if `should_extract`, schedules batch extraction (tool observations / proactive thinking don't trigger; one schedule per send).
 - Old `schedule_extract` kept as a compat method (tests still use it), no longer called in production.
 
-**Stale comment cleanup:** `config/settings.py` (both `MEMORY_SUMMARY_ENABLED` spots), `chat_light/continuous_thinker.py` (top flow + `_extract_memory` docstring), `memory/event_reducer.py`, `memory/__init__.py`, `README.md`, `docs/ARCHITECTURE.md`, `docs/EVALUATION_REPORT.md`, `docs/MEMORY_INJECTION.md`, `docs/KNOWLEDGE_BASE_DESIGN.md` — "extract at session end / every turn" → "threshold-triggered".
+**Stale comment cleanup:** `config/settings.py` (both `MEMORY_SUMMARY_ENABLED` spots), `chat_light/continuous_thinker.py` (top flow + `_extract_memory` docstring), `memory/event_reducer.py`, `memory/__init__.py`, `README.md`, `docs/ARCHITECTURE.md`, `docs/MEMORY_INJECTION.md`, `docs/KNOWLEDGE_BASE_DESIGN.md` — "extract at session end / every turn" → "threshold-triggered".
 
 **Concepts clarified (this Q&A):**
 - **Conscience feedback** (`Conscience.analyze_feedback`, agent every turn): the LLM judges which concepts used this turn were confirmed/contradicted by the reply; confirmed node +0.05, neighbor edges +0.02, contradicted node -0.1 — an "experience calibration loop".

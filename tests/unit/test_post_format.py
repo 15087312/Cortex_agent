@@ -62,10 +62,19 @@ async def _capture_generate(client_cls, api_url, tier: str, role: str) -> dict:
     from config.settings import settings
     from config.prompts.composer import PromptComposer, PromptRequest
 
-    # CI 无 ~/.cortex/settings.json → key/url 为空；fallback 保证格式层走 openai 结构
-    api_key = settings.LARGE_MODEL_API_KEY or "test-key"
-    api_url = api_url or "http://localhost:1/v1/chat/completions"
-    client = client_cls(api_key=api_key, api_url=api_url)
+    # 格式测试必须隔离用户配置：本机把大模型切到 Gemini 后，settings.URL/PROVIDER
+    # 会让客户端走 Gemini 请求体，下面的 OpenAI 结构断言就不再测“默认格式”了。
+    api_key = "test-key"
+    if not api_url or "chat/completions" not in api_url:
+        api_url = "http://localhost:1/v1/chat/completions"
+    if client_cls.__name__ == "LargeModelClient":
+        client = client_cls(
+            api_key=api_key, api_url=api_url,
+            api_format="openai", api_provider="openai",
+            model_name="deepseek-v4-flash",
+        )
+    else:
+        client = client_cls(api_key=api_key, api_url=api_url)
 
     session = MockSession()
     client._session = session
@@ -201,4 +210,7 @@ class TestTodoInstructionInPrompt:
         for tier, role in [("large", "orchestrator"), ("supervisor", "code_supervisor"), ("expert", "code_writer")]:
             sp = composer.build_system(PromptRequest(tier=tier, role=role, mode="edit"))
             assert "todo" in sp, f"{tier} 系统提示应含 todo 指令"
-            assert "先使用 todo" in sp or "先创建" in sp or "先使用 todo 工具" in sp, f"{tier} 应有'先使用 todo'引导"
+            assert (
+                "先使用 todo" in sp or "先用 todo" in sp
+                or "先创建" in sp or "先使用 todo 工具" in sp
+            ), f"{tier} 应有'先使用/先用 todo'引导"

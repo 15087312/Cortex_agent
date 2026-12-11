@@ -11,7 +11,7 @@
 from typing import List
 
 from utils.logger import setup_logger
-from modules.thinking.context.dialog_memory import budget_trim, load_dialog_from_db
+from modules.thinking.context.dialog_memory import budget_trim, context_config, load_dialog_from_db
 
 logger = setup_logger("context_slicer")
 
@@ -39,7 +39,31 @@ class ContextSlicer:
         session_id 给定时以 DB 为唯一真源直读；DB 无记录才回退到传入的
         messages（兼容无 repo 场景）。max_chars 已废弃，仅保留签名兼容。
         """
-        dialog = load_dialog_from_db(session_id) if session_id else []
+        summary_text = ""
+        after_created_at = None
+        after_id = ""
+        if session_id:
+            try:
+                cfg = context_config()
+                if cfg.get("mode") in ("ratio", "tokens"):
+                    from modules.database.session_repo import get_session_repo
+                    state = get_session_repo().get_context_summary(session_id)
+                    if state and str(state.get("summary") or "").strip():
+                        if state.get("summarized_until_created_at") or state.get("summarized_until_id"):
+                            summary_text = str(state.get("summary") or "").strip()
+                            after_created_at = state.get("summarized_until_created_at") or None
+                            after_id = str(state.get("summarized_until_id") or "")
+            except Exception as e:
+                logger.debug(f"[Slicer] 读取滚动摘要失败 (非致命): {e}")
+
+        if session_id and (after_created_at or after_id):
+            dialog = load_dialog_from_db(
+                session_id,
+                after_created_at=after_created_at,
+                after_id=after_id,
+            )
+        else:
+            dialog = load_dialog_from_db(session_id) if session_id else []
         source = dialog or messages or []
 
         kept = budget_trim(list(source))
@@ -50,10 +74,15 @@ class ContextSlicer:
                 "role": "system",
                 "content": f"以下是从历史记忆中检索到的相关信息：\n\n{memory_context}",
             })
+        if summary_text:
+            result.append({
+                "role": "system",
+                "content": f"【更早对话摘要】\n{summary_text}",
+            })
         result.extend(kept)
 
         logger.info(
             f"[Slicer] 来源={'DB' if dialog else '入参'} "
-            f"注入={len(kept)} 条（窗口外 {len(source) - len(kept)} 条不注入）"
+            f"注入={len(kept)} 条 (摘要复用={bool(summary_text)}, 窗口外 {len(source) - len(kept)} 条不注入)"
         )
         return result

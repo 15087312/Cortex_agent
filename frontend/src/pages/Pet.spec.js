@@ -530,67 +530,17 @@ describe('Pet 页面', () => {
     expect(w.vm.messages[w.vm.messages.length - 1].content).toBe('你好')
   })
 
-  it('互动接入：加载动作，送礼物点击发送 action_id 并流式回复（不再轮询宠物状态）', async () => {
-    let chatBody = null
-    let chatCalled = false
-    let stateCalls = 0
-    const PROMPT = '你送来了一个美味的蛋糕给桌宠吃。'
-    // 拦截 /stream/pet/chat：记录 body，返回 SSE 动作回复；历史 mock 模拟落库
-    const base = routeFetchFrom([
-      {
-        match: '/stream/pet/history',
-        data: () => ({
-          data: {
-            items: chatCalled
-              ? [{ id: 1, role: 'user', content: PROMPT }, { id: 2, role: 'assistant', content: '喵呜～谢谢蛋糕！' }]
-              : [],
-          },
-        }),
-      },
-      { match: '/stream/pet/config', data: { data: {} } },
-      { match: '/stream/pet/memory', data: { data: { items: [] } } },
-      {
-        match: '/stream/pet/actions',
-        data: {
-          data: {
-            categories: [{ id: 'feed', label: '喂食', icon: 'utensils' }],
-            actions: [{ id: 'cake', label: '送蛋糕', category: 'feed', icon: 'cake', prompt: PROMPT }],
-          },
-        },
-      },
-    ])
+  it('互动动作栏已移除：不再渲染喂食/互动按钮或请求 /stream/pet/actions', async () => {
+    let actionCalls = 0
+    const base = routeFetchFrom(BASE_ROUTES())
     globalThis.fetch = vi.fn(async (url, init) => {
-      const u = String(url)
-      if (u.includes('/stream/pet/state')) stateCalls++
-      if (u.includes('/stream/pet/chat')) {
-        chatCalled = true
-        chatBody = JSON.parse(init.body)
-        return sseMockResponse(['data: {"token":"喵呜～谢谢蛋糕！"}\n\n'])
-      }
+      if (String(url).includes('/stream/pet/actions')) actionCalls++
       return base(url, init)
     })
     const w = mountPage()
     await tick()
-    // 动作已加载；状态栏已移除 → 页面不再请求/展示宠物状态
-    expect(w.vm.petCats.length).toBe(1)
-    expect(w.vm.petActs.length).toBe(1)
-    expect(stateCalls).toBe(0)
-    expect(w.find('.pet-statebar').exists()).toBe(false)
-    // 分类点开 → 动作按钮出现
-    w.vm.activeCat = 'feed'
-    await w.vm.$nextTick()
-    const actBtn = w.find('.pet-interact-act')
-    expect(actBtn.exists()).toBe(true)
-    expect(actBtn.text()).toContain('送蛋糕')
-    // 点击送礼物 → 发送 action_id（非 text）
-    await actBtn.trigger('click')
-    await tick()
-    expect(chatBody).toEqual({ action_id: 'cake' })
-    // 重拉历史后：用户侧 prompt 匹配动作 → 渲染图标气泡；助手回复入流
-    const msgs = w.vm.messages
-    expect(msgs.some((m) => m.role === 'user' && m.actionId === 'cake' && !m.content)).toBe(true)
-    expect(msgs[msgs.length - 1].content).toBe('喵呜～谢谢蛋糕！')
-    expect(stateCalls).toBe(0) // 互动后也不再刷新已删除的状态栏
+    expect(actionCalls).toBe(0)
+    expect(w.find('.pet-interact').exists()).toBe(false)
   })
 
   it('语音播放：done 帧带 audio_url → 自动播放；无 URL 不播放；停止按钮终止', async () => {
@@ -950,6 +900,112 @@ describe('Pet 页面', () => {
     expect(w.find('[data-test="voice-state"]').text()).toBe('正在听')
     expect(w.text()).toContain('piper')
     expect(w.text()).toContain('待唤醒 2 段')
+  })
+
+  it('防多个思考中窗口：工具调用/历史空消息/并发自动思考时页面最多只出现 1 个思考中', async () => {
+    routeFetch([
+      {
+        match: '/stream/pet/history',
+        data: { data: { items: [
+          { id: 1, role: 'user', content: '之前的话' },
+          { id: 2, role: 'assistant', content: '' }, // 历史空助手消息也不得在 sending 时亮起“思考中”
+        ] } },
+      },
+      ...BASE_ROUTES(),
+    ])
+    const w = mountPage()
+    await tick()
+
+    // 构造可控逐帧 SSE，检查每个阶段 DOM 中 .pet-waiting 的数量
+    const enc = new TextEncoder()
+    let ctrl
+    let chatCallCount = 0
+    const prevFetch = globalThis.fetch
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes('/stream/pet/chat')) {
+        chatCallCount++
+        const body = new ReadableStream({ start(c) { ctrl = c } })
+        return { ok: true, status: 200, body }
+      }
+      return prevFetch(url, init)
+    }
+
+    w.vm.input = '帮我查一下'
+    const sendPromise = w.vm.send()
+    await tick()
+
+    // 阶段 1：刚发出请求，仅当前末尾占位气泡显示 1 个“思考中…”，历史空消息不显示
+    expect(w.findAll('.pet-waiting').length).toBe(1)
+
+    // 阶段 1.5：发送中再次触发自动思考 send('')，应被防重护栏直接忽略
+    await w.vm.send('')
+    await tick()
+    expect(chatCallCount).toBe(1)
+    expect(w.findAll('.pet-waiting').length).toBe(1)
+
+    // 阶段 2：连续发出 2 个 tool_call，旧空占位应被清理，工具卡片本身不显示“思考中…”
+    ctrl.enqueue(enc.encode('event: tool\r\ndata: {"tool":{"event":"tool_call","call_id":"c1","name":"web_search","args":{"q":"a"}}}\r\n\r\n'))
+    ctrl.enqueue(enc.encode('event: tool\r\ndata: {"tool":{"event":"tool_call","call_id":"c2","name":"calc","args":{"expr":"1+1"}}}\r\n\r\n'))
+    await tick()
+    expect(w.findAll('.pet-waiting').length).toBe(0)
+
+    // 阶段 3：第一个工具完成、第二个仍在运行 → 仍不重复显示“思考中…”
+    ctrl.enqueue(enc.encode('event: tool\r\ndata: {"tool":{"event":"tool_result","call_id":"c1","status":"ok","preview":"ok1"}}\r\n\r\n'))
+    await tick()
+    expect(w.findAll('.pet-waiting').length).toBe(0)
+
+    // 阶段 4：全部工具完成、等待模型总结 → 仅底部出现 1 个“思考中…”
+    ctrl.enqueue(enc.encode('event: tool\r\ndata: {"tool":{"event":"tool_result","call_id":"c2","status":"ok","preview":"2"}}\r\n\r\n'))
+    await tick()
+    expect(w.findAll('.pet-waiting').length).toBe(1)
+
+    // 阶段 5：工具后收到思考片段和正文 → 落入新的独立助手气泡（不污染 ToolCard，也不出现 "undefined"）
+    ctrl.enqueue(enc.encode('event: thinking\r\ndata: {"chunk":"整理结果"}\r\n\r\n'))
+    await tick()
+    expect(w.findAll('.pet-waiting').length).toBe(0)
+    ctrl.enqueue(enc.encode('event: token\r\ndata: {"token":"查好了"}\r\n\r\n'))
+    ctrl.enqueue(enc.encode('event: round_complete\r\ndata: {"round_complete":true}\r\n\r\n'))
+    ctrl.enqueue(enc.encode('event: done\r\ndata: {"audio_url":""}\r\n\r\n'))
+    ctrl.close()
+    await sendPromise
+    await tick()
+
+    expect(w.findAll('.pet-waiting').length).toBe(0)
+    expect(w.text()).not.toContain('undefined')
+  })
+
+  it('停止发送（AbortError）会清理遗留的空白思考占位气泡', async () => {
+    routeFetch(BASE_ROUTES())
+    const w = mountPage()
+    await tick()
+    let resolveAbort
+    const aborted = new Promise((r) => { resolveAbort = r })
+    const prevFetch = globalThis.fetch
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes('/stream/pet/chat')) {
+        const body = new ReadableStream({
+          start(c) {
+            aborted.then(() => c.error(new DOMException('Aborted', 'AbortError')))
+          },
+        })
+        init.signal.addEventListener('abort', () => resolveAbort())
+        return { ok: true, status: 200, body }
+      }
+      return prevFetch(url, init)
+    }
+
+    w.vm.input = '测试取消'
+    const p = w.vm.send()
+    await tick()
+    expect(w.findAll('.pet-waiting').length).toBe(1)
+    w.vm.stopSend()
+    await p
+    await tick()
+
+    expect(w.vm.sending).toBe(false)
+    expect(w.findAll('.pet-waiting').length).toBe(0)
+    // 只剩用户消息，没有空白 assistant 气泡残留
+    expect(w.vm.messages.map((m) => m.role)).toEqual(['user'])
   })
 })
 

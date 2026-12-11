@@ -52,47 +52,6 @@
     50% { box-shadow: 0 2px 16px rgba(255,95,143,.7); }
   }
 
-  /* ── 圆环菜单 ── */
-  #menu {
-    position: fixed; left: 0; top: 0; width: 0; height: 0; z-index: 8;
-    pointer-events: none;
-  }
-  .pet-btn {
-    position: fixed; transform: translate(-50%, -50%);
-    width: 52px; height: 52px; border-radius: 50%;
-    display: flex; align-items: center; justify-content: center;
-    color: #fff; cursor: pointer; pointer-events: auto;
-    background: radial-gradient(circle at 30% 30%, rgba(255,255,255,.35), transparent 45%),
-                linear-gradient(135deg, #ff7eb3, #ff5f8f);
-    box-shadow: 0 6px 18px rgba(255,95,143,.45), inset 0 1px 0 rgba(255,255,255,.4);
-    border: 1px solid rgba(255,255,255,.35);
-    opacity: 0; z-index: 9;
-    animation: petPop .28s cubic-bezier(.34,1.56,.64,1) forwards;
-  }
-  .pet-btn .lucide { width: 24px; height: 24px; }
-  .pet-btn:hover { transform: translate(-50%, -50%) scale(1.12); filter: brightness(1.1); }
-  .pet-btn.cat {
-    width: 60px; height: 60px; font-size: 12px;
-    background: radial-gradient(circle at 30% 30%, rgba(255,255,255,.4), transparent 45%),
-                linear-gradient(135deg, #a78bfa, #7c5cff);
-    box-shadow: 0 8px 22px rgba(124,92,255,.5), inset 0 1px 0 rgba(255,255,255,.45);
-    color: #fff;
-  }
-  .pet-btn .lbl {
-    position: absolute; bottom: -20px; left: 50%; transform: translateX(-50%);
-    font-size: 11px; color: #555; white-space: nowrap;
-    background: rgba(255,255,255,.85); padding: 1px 8px; border-radius: 8px;
-    box-shadow: 0 2px 8px rgba(0,0,0,.12);
-  }
-  @keyframes petPop {
-    0% { opacity: 0; scale: .3; }
-    100% { opacity: 1; scale: 1; }
-  }
-  #menu-backdrop {
-    position: fixed; inset: 0; background: rgba(0,0,0,0);
-    pointer-events: auto; z-index: 7;
-  }
-
   /* ── 模型选择器（换装） ── */
   #picker {
     position: fixed; inset: 0; z-index: 20;
@@ -132,8 +91,6 @@
 </style>
 </head>
 <body>
-<div id="menu-backdrop" style="display:none"></div>
-<div id="menu"></div>
 <div id="bubble"></div>
 <div id="mic-bar"><button id="mic-btn" title="实时语音"><div data-lucide="mic"></div></button></div>
 <div id="picker" style="display:none"></div>
@@ -161,8 +118,6 @@
   ];
   var curModelIdx = 0;
   var bubbleEl = document.getElementById('bubble');
-  var menuEl = document.getElementById('menu');
-  var backdropEl = document.getElementById('menu-backdrop');
   var model = null;
   var app = null;
   var live2d = null;
@@ -255,118 +210,7 @@
   var micBtn = document.getElementById('mic-btn');
   if (micBtn) micBtn.addEventListener('click', showVoiceStatus);
 
-  /* ═══════════ 圆环菜单 ═══════════ */
-  var CATS = [];
-  var ACTS = [];
-  var MENU_R = 78, ACT_R = 132;
-
-  function loadActions() {
-    fetch('/stream/pet/actions', { headers: { 'Accept': 'application/json' } })
-      .then(function (r) { return r.json(); })
-      .then(function (d) {
-        var data = d && d.data;
-        if (data) { CATS = data.categories || []; ACTS = data.actions || []; }
-      })
-      .catch(function () {});
-  }
-  loadActions();
-
-  function openMenu(x, y) {
-    if (!CATS.length) loadActions();
-    closeMenu();
-    suppressClick = true;
-    backdropEl.style.display = 'block';
-    // 菜单中心 clamp 到窗口内，确保最外圈按钮（ACT_R）不超窗
-    var cx = Math.max(ACT_R + 34, Math.min(x, window.innerWidth - ACT_R - 34));
-    var cy = Math.max(ACT_R + 34, Math.min(y, window.innerHeight - ACT_R - 34));
-    CATS.forEach(function (c, i) {
-      var a = -90 + (360 / CATS.length) * i;
-      var btn = document.createElement('div');
-      btn.className = 'pet-btn cat';
-      btn.innerHTML = '<i data-lucide="' + c.icon + '"></i><span class="lbl">' + c.label + '</span>';
-      btn.style.left = (cx + MENU_R * Math.cos(a * Math.PI / 180)) + 'px';
-      btn.style.top = (cy + MENU_R * Math.sin(a * Math.PI / 180)) + 'px';
-      btn.onclick = function () { showActions(c, cx, cy); };
-      menuEl.appendChild(btn);
-    });
-    // 中心换装按钮：打开形象选择器
-    var swap = document.createElement('div');
-    swap.className = 'pet-btn';
-    swap.innerHTML = '<i data-lucide="repeat"></i><span class="lbl">换装</span>';
-    swap.style.left = cx + 'px';
-    swap.style.top = cy + 'px';
-    swap.onclick = function () {
-      closeMenu();
-      openModelPicker();
-    };
-    menuEl.appendChild(swap);
-    if (window.lucide) lucide.createIcons();
-  }
-
-  function showActions(cat, x, y) {
-    clearMenu();
-    var list = ACTS.filter(function (a) { return a.category === cat.id; });
-    list.forEach(function (a, i) {
-      var a0 = -90 + (360 / list.length) * i;
-      var btn = document.createElement('div');
-      btn.className = 'pet-btn';
-      btn.innerHTML = '<i data-lucide="' + a.icon + '"></i><span class="lbl">' + a.label + '</span>';
-      btn.style.left = (x + ACT_R * Math.cos(a0 * Math.PI / 180)) + 'px';
-      btn.style.top = (y + ACT_R * Math.sin(a0 * Math.PI / 180)) + 'px';
-      btn.onclick = function () { sendAction(a); };
-      menuEl.appendChild(btn);
-    });
-    if (window.lucide) lucide.createIcons();
-  }
-
-  function clearMenu() { menuEl.innerHTML = ''; }
-  function closeMenu() { clearMenu(); backdropEl.style.display = 'none'; }
-  var suppressClick = false;
-  backdropEl.addEventListener('click', function (e) {
-    if (suppressClick) { suppressClick = false; return; }  // 忽略打开菜单的同一次点击
-    closeMenu();
-  });
-
-  /* ═══════════ 发送互动（SSE 流式） ═══════════ */
-  function sendAction(action) {
-    closeMenu();
-    clearBubble();
-    fetch('/stream/pet/chat', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action_id: action.id }),
-    }).then(function (res) {
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      var reader = res.body.getReader();
-      var decoder = new TextDecoder();
-      var buf = '';
-      function pump() {
-        return reader.read().then(function (r) {
-          if (r.done) return;
-          buf += decoder.decode(r.value, { stream: true });
-          var parts = buf.split(/\r?\n\r?\n/);  // 兼容 SSE 的 \r\n\r\n 与 \n\n
-          buf = parts.pop();
-          parts.forEach(function (p) {
-            var data = p.split('\n')
-              .filter(function (l) { return l.indexOf('data:') === 0; })
-              .map(function (l) { return l.slice(5).trim(); })
-              .join('');
-            if (!data) return;
-            try {
-              var ev = JSON.parse(data);
-              if (ev.token) appendBubble(ev.token);
-            } catch (e) {}
-          });
-          return pump();
-        });
-      }
-      return pump();
-    }).catch(function (e) {
-      showBubble('哎呀，桌宠没回应…');
-    });
-  }
-
-  /* ═══════════ 模型选择器（换装：点击选择，上一页/下一页） ═══════════ */
+  /* ═══════════ 模型选择器（换装：双击桌宠打开） ═══════════ */
   var pickerEl = document.getElementById('picker');
   var PICKER_PAGE_SIZE = 4;
   var pickerPage = 0;
@@ -414,16 +258,7 @@
     pickerEl.onclick = function (e) { if (e.target === pickerEl) closePicker(); };
   }
 
-  /* ═══════════ 交互：拖动移动窗口（fetch 后端桥 → Qt 轮询）/ 单击开菜单 ═══════════ */
-  function openMenuAt(x, y) {
-    if (!model) return;
-    var mw = (model.width || 200) * 0.5 + 24;
-    var mh = (model.height || 400) + 16;
-    if (Math.abs(x - model.position.x) <= mw && y >= model.position.y - mh) {
-      openMenu(x, y);
-    }
-  }
-
+  /* ═══════════ 交互：拖动移动窗口（fetch 后端桥 → Qt 轮询）/ 双击换装 ═══════════ */
   var dragging = false, pressPos = null, lastScreen = null;
   function postMove(body) {
     fetch('/stream/pet/move', {
@@ -444,18 +279,19 @@
     lastScreen = { x: e.screenX, y: e.screenY };
     if (dx || dy) postMove({ dx: dx, dy: dy });
   });
-  document.addEventListener('mouseup', function (e) {
-    if (dragging && pressPos) {
-      var dist = Math.hypot(e.clientX - pressPos.x, e.clientY - pressPos.y);
-      // 菜单已打开时不重开（避免点击菜单按钮时重建菜单导致 click 丢失）
-      if (dist < 8 && backdropEl.style.display !== 'block') {
-        openMenuAt(e.clientX, e.clientY);
-      }
-    }
+  document.addEventListener('mouseup', function () {
     dragging = false;
     pressPos = null;
     lastScreen = null;
     postMove({ active: false });
+  });
+  document.addEventListener('dblclick', function (e) {
+    if (!model || pickerEl.style.display === 'flex') return;
+    var mw = (model.width || 200) * 0.5 + 24;
+    var mh = (model.height || 400) + 16;
+    if (Math.abs(e.clientX - model.position.x) <= mw && e.clientY >= model.position.y - mh) {
+      openModelPicker();
+    }
   });
 
   /* ═══════════ 实时监听状态（后端常驻麦克风，窗口只显示状态） ═══════════ */

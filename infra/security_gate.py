@@ -39,7 +39,6 @@ _LOCK = threading.RLock()
 PORT_GATE = "security.tool_gate"
 PORT_PERMISSION = "security.permission_controller"
 PORT_API = "security.api"
-PORT_EVENT_SINK = "security.event_sink"
 PORT_IDENTITIES = "security.identities"
 PORT_MODEL_FACTORY = "thinking.model_factory"
 PORT_CONTROL_TOOLS = "thinking.control_tools"
@@ -190,7 +189,10 @@ def get_delegate_write_keywords() -> set:
         return set()
     try:
         return set(provider.get_delegate_write_keywords())
-    except Exception:
+    except Exception as e:
+        # 取不到关键词时返回空集合 = plan 模式不拦截任何写操作委派（fail-open）。
+        # 必须显式告警，否则安全策略静默失效。
+        logger.warning(f"[security_gate] 写关键词提供方异常，plan 模式拦截可能失效: {e}", exc_info=True)
         return set()
 
 
@@ -511,7 +513,8 @@ def get_identities() -> Dict[str, Any]:
         return {}
     try:
         return provider.get_identities()
-    except Exception:
+    except Exception as e:
+        logger.warning(f"[security_gate] 身份提供方读取失败，按空身份处理: {e}", exc_info=True)
         return {}
 
 
@@ -536,7 +539,9 @@ def _identity_provider():
         return provider
     try:
         import modules.thinking.identity  # noqa: F401
-    except Exception:
+    except Exception as e:
+        # 自举失败=最小权限（fail-closed），但要让运维看到身份模块没加载
+        logger.warning(f"[security_gate] 身份模块自举失败，按最小权限处理: {e}", exc_info=True)
         return None
     return _ports.resolve(PORT_IDENTITIES)
 
@@ -556,7 +561,8 @@ def get_permissions(model_id: str) -> Any:
         return _MinimalPermissions()
     try:
         result = provider.get_permissions(model_id)
-    except Exception:
+    except Exception as e:
+        logger.warning(f"[security_gate] 权限查询失败 model={model_id}，按最小权限处理: {e}", exc_info=True)
         return _MinimalPermissions()
     return result if result is not None else _MinimalPermissions()
 

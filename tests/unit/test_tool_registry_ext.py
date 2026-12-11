@@ -177,19 +177,8 @@ def test_unregister_missing():
     assert ToolRegistry.unregister("ext_does_not_exist") is False
 
 
-def test_unregister_by_plugin():
-    ToolRegistry.register_tool(name="ext_p1_a", func=lambda: None, source="plugin", plugin_name="pluginA")
-    ToolRegistry.register_tool(name="ext_p1_b", func=lambda: None, source="plugin", plugin_name="pluginA")
-    ToolRegistry.register_tool(name="ext_p1_c", func=lambda: None, source="builtin", plugin_name="")
-    try:
-        n = ToolRegistry.unregister_by_plugin("pluginA")
-        assert n == 2
-        assert ToolRegistry.get_tool("ext_p1_a") is None
-        assert ToolRegistry.get_tool("ext_p1_c") is not None
-        # 不存在的插件 → count 0，不记录日志
-        assert ToolRegistry.unregister_by_plugin("nope_plugin") == 0
-    finally:
-        _cleanup("ext_p1_a", "ext_p1_b", "ext_p1_c")
+# unregister_by_plugin 已删：当前插件卸载走 provide() 返回的身份守卫 undo，
+# 不再支持按 plugin_name 批量盲删（见 docs/bugfixes/pending.md §136）。
 
 
 def test_get_func():

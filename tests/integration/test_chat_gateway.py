@@ -260,7 +260,12 @@ def test_ws_stop_cancels_active_task(gw_app, monkeypatch):
 
             # 思考进行中发送 stop
             ws.send_json({"type": "stop"})
+            # LLM 前会发一帧 require_ack 的 proactive_handshake（前端忽略显示），
+            # 它是真实协议的一部分，跳过后再断言 stop 的业务结论帧。
             ev = ws.receive_json()
+            if ev["event"] == "proactive_handshake":
+                assert ev.get("require_ack") is True
+                ev = ws.receive_json()
             assert ev["event"] == "stopped"
 
             # 连接保持，可继续发 ping → pong

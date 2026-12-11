@@ -1164,15 +1164,42 @@ async def test_generate_with_tools_control_respond_to_user(monkeypatch):
     assert out == "直接回复用户"
 
 
-async def test_generate_with_tools_control_set_memory_focus(monkeypatch):
+def _focus_messages(messages):
+    return [str(getattr(m, "content", "") or "") for m in messages]
+
+
+async def _run_focus_call(monkeypatch, args_json):
+    """直接走共享的执行入口（chat / workflow 两条路都经过它）"""
     r, mcp = _tool_runner(monkeypatch, tier="large")
-    client = _chat_client(_resp(
-        content=None,
-        calls=[_tc("set_memory_focus", '{"mix": {"topic": "股市"}}')],
-    ))
-    out = await r._generate_with_tools("system", "user", client)
-    assert isinstance(out, str)
-    assert r._thinker._memory_focus == {"topic": "股市"}
+    messages = []
+    await r._execute_react_turn_tools(
+        messages=messages, content="", turn=0, mcp=mcp,
+        query_calls=[], control_calls=[_tc("set_memory_focus", args_json)],
+        delegate_calls=[], role_calls=[], normal_calls=[], expert_errors=[],
+    )
+    return r, _focus_messages(messages)
+
+
+async def test_generate_with_tools_control_set_memory_focus(monkeypatch):
+    r, texts = await _run_focus_call(monkeypatch, '{"mix": {"coding": 0.7, "architecture": 0.3}}')
+    r._thinker.set_memory_focus.assert_called_once_with(
+        {"coding": pytest.approx(0.7), "architecture": pytest.approx(0.3)}
+    )
+    assert any("记忆焦点已设置" in t for t in texts), texts
+
+
+async def test_generate_with_tools_memory_focus_rejects_invalid(monkeypatch):
+    """§139：非数字/超范围权重必须被拒，且不改动原焦点"""
+    r, texts = await _run_focus_call(monkeypatch, '{"mix": {"topic": "股市"}}')
+    r._thinker.set_memory_focus.assert_not_called()
+    assert any("设置失败" in t for t in texts), texts
+
+
+async def test_generate_with_tools_memory_focus_reset(monkeypatch):
+    """§139：空 mix 或 reset=true 清除焦点，并给模型回执"""
+    r, texts = await _run_focus_call(monkeypatch, '{"mix": {}, "reset": true}')
+    r._thinker.set_memory_focus.assert_called_once_with(None)
+    assert any("记忆焦点已清除" in t for t in texts), texts
 
 
 async def test_generate_with_tools_control_request_skill_allowed(monkeypatch):
@@ -2235,89 +2262,10 @@ async def test_reject_session_user_responses_more(monkeypatch):
     assert reject_session_user_responses("s1") == 0
 
 
-# ── 第二轮补测：_run_runtime_expert / _think_loop 续接 / 生成失败路径 ──────
-
-def test_run_runtime_expert_persistent(monkeypatch):
-    """persistent 专家 → run_loop（check_messages_fn + task_description）"""
-    r = _runner()
-    r.model_id = "m1"
-    r._task_description = "任务"
-    calls = {}
-    class FakeExpert:
-        is_persistent = True
-        def __init__(self, **kw):
-            self.identity = MagicMock()
-            self.identity.role = "monitor"
-        async def run_loop(self, check_messages_fn, task_description):
-            calls["fn"] = check_messages_fn
-            calls["desc"] = task_description
-    r._check_messages = lambda: None
-    asyncio.run(r._run_runtime_expert(FakeExpert))
-    assert calls["desc"] == "任务"
-    assert callable(calls["fn"])
-
-
-def test_run_runtime_expert_on_demand_notify_fail(monkeypatch):
-    """on_demand 专家：通知 orchestrator 失败（bus.send 抛）→ 332-333 不致命"""
-    import modules.thinking.communication.interface as iface_mod
-    bus = MagicMock()
-    bus.send = AsyncMock(side_effect=RuntimeError("send down"))
-    monkeypatch.setattr(iface_mod, "get_message_bus_port", lambda: bus)
-    from types import SimpleNamespace
-    monkeypatch.setattr(iface_mod, "Message", MagicMock)
-    monkeypatch.setattr(iface_mod, "MessageType", SimpleNamespace(SYSTEM="SYSTEM"))
-    r = _runner()
-    r.model_id = "m1"
-    r.session_id = "s1"
-    r.tier = "expert"
-    r._task_description = "任务"
-    r._task_id = "t1"
-    r._return_to_model_id = ""
-    class FakeExpert:
-        is_persistent = False
-        def __init__(self, **kw):
-            self.identity = MagicMock()
-            self.identity.role = "code_writer"
-        async def run_cli_mode(self, **kw):
-            return {"success": True, "result": "结果", "iterations": 1, "tool_calls": 0}
-    asyncio.run(r._run_runtime_expert(FakeExpert))  # 不抛
-
-
-def test_run_runtime_expert_on_demand_wakeup_fail(monkeypatch):
-    """on_demand 专家：notify 成功但唤醒失败 → 359-360"""
-    import modules.thinking.communication.interface as iface_mod
-    bus = MagicMock()
-    sent = []
-    async def _send(msg):
-        sent.append(msg)
-        if len(sent) == 2:
-            raise RuntimeError("wakeup send down")
-    bus.send = _send
-    monkeypatch.setattr(iface_mod, "get_message_bus_port", lambda: bus)
-    from types import SimpleNamespace
-    monkeypatch.setattr(iface_mod, "Message", MagicMock)
-    monkeypatch.setattr(iface_mod, "MessageType", SimpleNamespace(SYSTEM="SYSTEM"))
-    r = _runner()
-    r.model_id = "m1"
-    r.session_id = "s1"
-    r.tier = "expert"
-    r._task_description = "任务"
-    r._task_id = "t1"
-    r._return_to_model_id = "large_primary"
-    class FakeExpert:
-        is_persistent = False
-        def __init__(self, **kw):
-            self.identity = MagicMock()
-            self.identity.role = "code_writer"
-        async def run_cli_mode(self, **kw):
-            return {"success": True, "result": "结果", "iterations": 1, "tool_calls": 0}
-    asyncio.run(r._run_runtime_expert(FakeExpert))  # 不抛
-
+# ── 第二轮补测：_think_loop 续接 / 生成失败路径 ──────
 
 async def test_think_loop_continuation(monkeypatch):
     """large 委托后等待唤醒 → 续接一轮后退出（474-492）"""
-    from config.settings import settings as _test_settings
-    monkeypatch.setattr(_test_settings, "THINKING_ENGINE_MODE", "continuous", raising=False)
     r = _runner(tier="large")
     r._running = True
     r._task_description = "任务"
@@ -2338,9 +2286,9 @@ async def test_think_loop_continuation(monkeypatch):
     thinker.continuous_think = _ct
     thinker.reset_for_continuation = MagicMock()
     thinker.add_external_prompt = MagicMock()
-    CT = MagicMock(return_value=thinker)
-    import modules.thinking.core.continuous_thinker as ct_mod
-    monkeypatch.setattr(ct_mod, "ContinuousThinker", CT)
+    WT = MagicMock(return_value=thinker)
+    import modules.thinking.core.workflow_thinker as wt_mod
+    monkeypatch.setattr(wt_mod, "WorkflowThinker", WT)
     import modules.thinking.communication.interface as iface_mod
     bus = MagicMock()
     bus.subscribe = AsyncMock()
@@ -2364,9 +2312,9 @@ async def test_think_loop_exception_break(monkeypatch):
     r.identity_key = ""
     thinker = MagicMock()
     thinker.continuous_think = AsyncMock(side_effect=RuntimeError("boom"))
-    CT = MagicMock(return_value=thinker)
-    import modules.thinking.core.continuous_thinker as ct_mod
-    monkeypatch.setattr(ct_mod, "ContinuousThinker", CT)
+    WT = MagicMock(return_value=thinker)
+    import modules.thinking.core.workflow_thinker as wt_mod
+    monkeypatch.setattr(wt_mod, "WorkflowThinker", WT)
     import modules.thinking.communication.interface as iface_mod
     bus = MagicMock()
     bus.subscribe = AsyncMock()
@@ -2388,9 +2336,9 @@ async def test_think_loop_subscribe_fail(monkeypatch):
     thinker = MagicMock()
     thinker.continuous_think = AsyncMock(return_value=[])
     thinker._pending_delegations = {}
-    CT = MagicMock(return_value=thinker)
-    import modules.thinking.core.continuous_thinker as ct_mod
-    monkeypatch.setattr(ct_mod, "ContinuousThinker", CT)
+    WT = MagicMock(return_value=thinker)
+    import modules.thinking.core.workflow_thinker as wt_mod
+    monkeypatch.setattr(wt_mod, "WorkflowThinker", WT)
     import modules.thinking.communication.interface as iface_mod
     bus = MagicMock()
     bus.subscribe = AsyncMock(side_effect=RuntimeError("bus down"))
@@ -2530,10 +2478,6 @@ async def test_write_final_result_extraction_fail(monkeypatch):
     r._thinker = thinker
     bb = MagicMock()
     r.blackboard = bb
-    import modules.thinking.api_stream as stream_mod
-    async def boom(*a, **k):
-        raise RuntimeError("extraction down")
-    monkeypatch.setattr(stream_mod, "_post_task_extraction_helper", boom)
     await r._write_final_result()
     bb.add_observation.assert_called_once()
 
@@ -2549,8 +2493,6 @@ async def test_write_final_result_snapshot_fail_history(monkeypatch):
     r._thinker = thinker
     bb = MagicMock()
     r.blackboard = bb
-    import modules.thinking.api_stream as stream_mod
-    monkeypatch.setattr(stream_mod, "_post_task_extraction_helper", AsyncMock())
     await r._write_final_result()
     bb.add_observation.assert_called_once()
 
@@ -2692,7 +2634,7 @@ def test_push_expert_output_expert():
 # ── 断点续思考（超时后从已保存上下文继续） ────────────────────────────────
 
 async def test_generate_with_tools_resume_from_checkpoint(monkeypatch):
-    """断点续思考：_resume_requested 时从已保存上下文快照继续，而非从头重建"""
+    """断点续思考：_resume_requested 时保留最新 system 并合并断点上下文继续"""
     r, mcp = _tool_runner(monkeypatch, tier="large")
     r._resume_requested = True
     r._resume_context = [
@@ -2703,9 +2645,11 @@ async def test_generate_with_tools_resume_from_checkpoint(monkeypatch):
     out = await r._generate_with_tools("system", "user", client)
     assert "继续完成" in out
     sent = client.chat.call_args.kwargs["messages"]
-    assert sent[0].role == "user"
-    assert "旧思考上下文" in sent[0].content
+    assert sent[0].role == "system"
+    assert any("旧思考上下文" in str(m.content or "") for m in sent)
+    assert any("已有结论" in str(m.content or "") for m in sent)
     assert "直接继续" in sent[-1].content
+    assert "[断点续思考]" in sent[-1].content
     # 断点已被消费，避免重复恢复
     assert r._resume_requested is False
 
@@ -2876,44 +2820,6 @@ async def test_delegate_task_records_chain(monkeypatch):
     assert d["parent_delegation_id"] == "p-parent"
     assert d["origin_task_id"] == "task_root"
     assert d["return_to_model_id"] == "large_primary"
-
-
-class _FakeOnDemandExpert:
-    """轻量 on_demand 专家：run_cli_mode 返回固定结果"""
-    is_persistent = False
-
-    def __init__(self, **kwargs):
-        self.identity = MagicMock()
-        self.identity.role = "security_monitor"
-        self.run_cli_mode = AsyncMock(return_value={
-            "success": True, "result": "监控完成", "iterations": 2, "tool_calls": 3,
-        })
-
-
-async def test_runtime_expert_thinking_result_uses_probe_id(monkeypatch):
-    """RuntimeExpert 完成通知上级时，delegation_id 用 probe_id（委托链 key）而非 task_id"""
-    import modules.thinking.communication.interface as iface_mod
-    bus = MagicMock()
-    bus.send = AsyncMock()
-    monkeypatch.setattr(iface_mod, "get_message_bus_port", lambda: bus)
-
-    expert_cls = _FakeOnDemandExpert
-
-    r = _runner(tier="expert")
-    r._delegation_id = "probe_monitor_abc123"
-    r._task_id = "task_root_1"
-    r._return_to_model_id = "large_primary"
-    r.identity.role = "security_monitor"
-
-    await r._run_runtime_expert(expert_cls)
-
-    sent = [c.args[0] for c in bus.send.call_args_list]
-    result_msgs = [m for m in sent if m.content.get("action") == "thinking_result"]
-    assert len(result_msgs) == 1
-    content = result_msgs[0].content
-    assert content["delegation_id"] == "probe_monitor_abc123"  # 委托链 key
-    assert content["task_id"] == "task_root_1"                 # 上级 pending 匹配
-    assert content["result"] == "监控完成"
 
 
 # ── 上下文 90% 自动总结（工具循环） ────────────────────────────────────────
@@ -3165,8 +3071,6 @@ async def test_maybe_summarize_system_prompt_fallback(monkeypatch):
 
 async def test_think_loop_wait_timeout_uses_tool_wait(monkeypatch):
     """委托等待超时使用工具设置的 wait_seconds（非硬编码）；超时后自动激活上级"""
-    from config.settings import settings as _test_settings
-    monkeypatch.setattr(_test_settings, "THINKING_ENGINE_MODE", "continuous", raising=False)
     r = _runner(tier="large")
     r._running = True
     r._task_description = "任务"
@@ -3182,9 +3086,9 @@ async def test_think_loop_wait_timeout_uses_tool_wait(monkeypatch):
         should_continue=True, wait_seconds=45, reason="", result_summary="", delegations=[], raw={},
     )
     thinker.continuous_think = AsyncMock(return_value=[])
-    CT = MagicMock(return_value=thinker)
-    import modules.thinking.core.continuous_thinker as ct_mod
-    monkeypatch.setattr(ct_mod, "ContinuousThinker", CT)
+    WT = MagicMock(return_value=thinker)
+    import modules.thinking.core.workflow_thinker as wt_mod
+    monkeypatch.setattr(wt_mod, "WorkflowThinker", WT)
 
     import modules.thinking.communication.interface as iface_mod
     bus = MagicMock()
@@ -3417,10 +3321,7 @@ def test_load_structured_history_uses_summary_watermark(monkeypatch):
 
 
 async def test_generate_with_tools_create_agent_workflow_mode(monkeypatch):
-    """workflow 模式（默认）下 create_agent 也必须真正创建并回包。"""
-    from config.settings import settings
-
-    monkeypatch.setattr(settings, "THINKING_ENGINE_MODE", "workflow")
+    """workflow 模式下 create_agent 也必须真正创建并回包。"""
     _stub_composer(monkeypatch)
     saved, registered = _stub_role_settings(monkeypatch)
 

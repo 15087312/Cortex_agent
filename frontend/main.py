@@ -20,11 +20,18 @@ import atexit
 import sys as _sys
 import os as _os
 _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+# 启动计时必须在重模块（PyQt6 / WebEngine / server）导入前开始，否则报告只覆盖
+# main() 之后，隐藏模块导入与后端等待的真实耗时。
+try:
+    from utils.startup_timer import mark as _startup_mark
+    _startup_mark("Qt 进程起点（开始导入模块）")
+except Exception:
+    pass
 try:
     from infra.watchdog import enable as _enable_orphan_watchdog, bind_backend as _bind_backend
     _enable_orphan_watchdog()
-except Exception:
-    pass
+except Exception as e:
+    print(f"[WARN] 孤儿看门狗启用失败: {e}", file=_sys.stderr)
 
 # ── 打包版（PyInstaller）运行时数据路径 ──
 # 在 settings 单例实例化前设置环境变量，确保：
@@ -65,19 +72,22 @@ import server
 _server_instance = None
 _server_thread = None
 _pet_proc = None
+_backend_proc = None
 _profile = None  # 持久化 WebEngine profile（命名 profile，非 off-the-record）
 
 
 class _CortexWebPage(QWebEnginePage):
-    """本地 Web UI 页面：放行麦克风，其余特性保持拒绝。"""
+    """本地 Web UI 页面：仅对本机回环页面放行麦克风（与敏感配置权限向导对齐），其余特性与来源一律拒绝。"""
 
     def featurePermissionRequested(self, securityOrigin, feature):
         try:
+            host = (securityOrigin.host() or "").lower() if securityOrigin is not None else ""
+            is_local = host in ("127.0.0.1", "localhost", "::1")
             audio_features = {QWebEnginePage.Feature.MediaAudioCapture}
             av_feature = getattr(QWebEnginePage.Feature, "MediaAudioVideoCapture", None)
             if av_feature is not None:
                 audio_features.add(av_feature)
-            if feature in audio_features:
+            if is_local and feature in audio_features:
                 self.setFeaturePermission(
                     securityOrigin, feature,
                     QWebEnginePage.PermissionPolicy.PermissionGrantedByUser,
@@ -136,9 +146,10 @@ def _window_bg(app):
 # ── Main Window ───────────────────────────────────────────
 
 class MainWindow(QMainWindow):
-    def __init__(self, app):
+    def __init__(self, app, url="http://127.0.0.1:8765"):
         super().__init__()
         self._app = app
+        self._url = url
         self._settings = QSettings("cortex", "cortex")
         self._dev_tools = None
         self._setup_window()
@@ -321,7 +332,7 @@ class MainWindow(QMainWindow):
             self.browser.loadFinished.connect(_on_loaded)
         except Exception:
             pass
-        self.browser.setUrl(QUrl("http://localhost:8765"))
+        self.browser.setUrl(QUrl(self._url))
         self.setCentralWidget(self.browser)
 
     def _restore_geometry(self):
@@ -370,6 +381,7 @@ class MainWindow(QMainWindow):
     def _quit_app(self):
         _stop_pet()
         _stop_server()
+        _stop_backend()
         self._app.quit()
 
     def closeEvent(self, event):
@@ -388,9 +400,9 @@ class MainWindow(QMainWindow):
 # ── Server Lifecycle ──────────────────────────────────────
 
 # @link:block Server_Start = Emit
-def _start_server():
+def _start_server(port=8765):
     global _server_instance
-    _server_instance = server.create_server()
+    _server_instance = server.create_server(port)
     _server_instance.serve_forever()
 
 
@@ -508,13 +520,94 @@ def _stop_pet():
         _api_stop()  # best effort：同步后端监管器 _expected=False，防后续自动重启
 
 
-atexit.register(_stop_pet)
+def _stop_backend():
+    """若后端是由本 Qt 进程独立拉起的，退出时优雅停止（避免孤儿进程或残留 PID 文件）。"""
+    global _backend_proc
+    proc = _backend_proc
+    _backend_proc = None
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+    except Exception:
+        pass
+
+
+def _pid_alive(pid: int) -> bool:
+    """检查目标 PID 是否仍存活（不依赖 watchdog 私有函数）。"""
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _pid_looks_like_backend(pid: int) -> bool:
+    """校验存活 PID 确实是 Cortex/uvicorn 后端进程（防操作系统 PID 复用误判）。"""
+    if not _pid_alive(pid):
+        return False
+    if os.name == "nt":
+        return True
+    try:
+        import subprocess as _sp
+        chk = _sp.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            capture_output=True, text=True, timeout=3,
+        )
+        cmd = (chk.stdout or "").lower()
+        return any(k in cmd for k in ("uvicorn", "api.main", "cortex"))
+    except Exception:
+        return True
 
 
 def _port_in_use(port=8765):
     import socket
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def _frontend_healthy(port=8765, timeout=1.0):
+    """端口上是否为本项目前端（/backend-port 可解析），而不是随便一个占位进程。
+
+    只看 TCP connect 会把 stale http.server / 残留服务误判成“前端已在运行”，
+    随后 Qt 加载到空响应 → loadFinished(False) 白屏。
+    """
+    import json
+    import urllib.request
+    try:
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{int(port)}/backend-port", timeout=timeout
+        ) as resp:
+            if resp.status != 200:
+                return False
+            data = json.loads(resp.read().decode("utf-8"))
+            return isinstance(data, dict) and "port" in data
+    except Exception:
+        return False
+
+
+def _reap_backend_proc(proc):
+    """回收后端子进程，避免僵尸进程骗过 watchdog。
+
+    Popen 对象若被丢弃，子进程退出后会变成 zombie；os.kill(pid, 0) 仍返回成功，
+    watchdog 会一直以为后端活着，Qt/桌宠就失去“后端退出即退出”的保护。
+    """
+    try:
+        code = proc.wait()
+    except Exception:
+        return
+    print(f"[WARN] 后端进程已退出 (code={code})，前端将随后端一起退出", flush=True)
 
 
 def _start_backend_thread(port):
@@ -540,12 +633,43 @@ def _ensure_backend(port=8080):
     - 开发版：以当前解释器起 uvicorn 子进程（cwd=项目根，保证 api.main 可导入）
     """
     try:
-        from utils.port_discovery import pick_free_port, probe_health, read_backend_port
-        # 已有一个健康后端（按发现文件 / 探测）→ 直接用，不重复启动
+        port = int(os.environ.get("SERVER_PORT") or port)
+    except (TypeError, ValueError):
+        pass
+
+    # 1) 启动器（cortex --qt / autostart_launcher）已拉起后端并透传了 CORTEX_BACKEND_PID：
+    #    后端可能还在 import/lifespan 阶段尚未绑定端口，绝不能再起第二个 uvicorn 抢占 8080。
+    raw_env_pid = os.environ.get("CORTEX_BACKEND_PID", "").strip()
+    if raw_env_pid:
+        try:
+            env_pid = int(raw_env_pid)
+            if env_pid > 1 and env_pid != os.getpid() and _pid_alive(env_pid):
+                print(f"[OK] 后端已由启动器拉起 (pid={env_pid})，等待就绪", flush=True)
+                return
+        except (TypeError, ValueError):
+            pass
+
+    # 2) ~/.cortex/backend_pid.json 已指向一个存活的后端进程（正在初始化或已运行）→ 不重复拉起
+    try:
+        from infra.watchdog import _read_backend_pid_file
+        existing_pid = _read_backend_pid_file()
+        if existing_pid > 1 and existing_pid != os.getpid() and _pid_looks_like_backend(existing_pid):
+            print(f"[OK] 检测到已有后端进程 (pid={existing_pid})，跳过重复启动", flush=True)
+            return
+    except Exception:
+        pass
+
+    try:
+        from utils.port_discovery import (
+            pick_free_port, probe_health, read_backend_port, save_backend_port,
+        )
+        # 3) 已有一个健康后端（按发现文件 / 探测）→ 直接用，不重复启动
         if probe_health(read_backend_port()):
             return
         port = pick_free_port(port)
         if probe_health(port):
+            # 发现文件过期（后端换了端口），先纠正再返回
+            save_backend_port(port)
             return
     except Exception:
         pass
@@ -553,6 +677,12 @@ def _ensure_backend(port=8080):
     try:
         env = dict(os.environ)
         env["SERVER_PORT"] = str(port)
+        # 先落盘：前端代理每次请求按发现文件动态取端口，后端启动后立即可连
+        try:
+            from utils.port_discovery import save_backend_port
+            save_backend_port(port)
+        except Exception as e:
+            print(f"[..] 后端端口落盘失败，前端可能连错端口: {e}", file=sys.stderr)
         if getattr(sys, "frozen", False):
             _backend_thread = threading.Thread(
                 target=_start_backend_thread, args=(port,), daemon=True
@@ -564,7 +694,30 @@ def _ensure_backend(port=8080):
             root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
             cmd = [sys.executable, "-m", "uvicorn", "api.main:app",
                    "--host", "127.0.0.1", "--port", str(port), "--log-level", "warning"]
-            subprocess.Popen(cmd, cwd=root, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            # devnull 会吞掉启动失败原因；落盘便于排查“后端没起来/PID 文件缺失”
+            log_path = os.path.join(os.path.expanduser("~"), ".cortex", "backend_qt.log")
+
+            def _spawn_backend(stdout):
+                global _backend_proc
+                proc = subprocess.Popen(
+                    cmd, cwd=root, env=env, stdout=stdout, stderr=stdout
+                )
+                _backend_proc = proc
+                # 明确锚定刚拉起的后端 PID，避免 bind_backend 误读陈旧 PID 文件或等待超时
+                os.environ["CORTEX_BACKEND_PID"] = str(proc.pid)
+                threading.Thread(
+                    target=_reap_backend_proc, args=(proc,),
+                    daemon=True, name="backend-reaper",
+                ).start()
+                return proc
+
+            try:
+                os.makedirs(os.path.dirname(log_path), exist_ok=True)
+                with open(log_path, "ab", buffering=0) as log_f:
+                    _spawn_backend(log_f)
+                print(f"[..] 后端日志: {log_path}", flush=True)
+            except Exception:
+                _spawn_backend(subprocess.DEVNULL)
     except Exception as e:
         print(f"[..] 后端启动失败: {e}", flush=True)
 
@@ -623,28 +776,58 @@ def main():
         print("[DBG] 未捕获异常导致退出", flush=True)
     sys.excepthook = _excepthook
 
+    # ── 单实例锁：必须在拉起后端/前端代理/注册 atexit 之前校验 ──
+    # 否则第二个实例会在退出前重复拉起后端或触发 atexit._stop_pet() 误杀首个实例的桌宠。
+    import tempfile
+    _lock_path = os.path.join(tempfile.gettempdir(), "cortex_single_instance.lock")
+    _instance_lock = QLockFile(_lock_path)
+    _instance_lock.setStaleLockTime(0)
+    if not _instance_lock.tryLock(100):
+        print("[..] cortex 已在运行，本次启动退出", flush=True)
+        sys.exit(0)
+
+    atexit.register(_stop_pet)
+    atexit.register(_stop_backend)
+
     # 打包版：预先设置 QtWebEngine 路径（必须在 QApplication/WebEngine 初始化前）
     _setup_qtwebengine_paths()
 
-    # 确保后端 API (8080) 已运行（Qt 页面 /api 请求都代理到它）
-    print("[..] 检查后端 API 服务 (8080)...")
+    # 确保后端 API 已运行（默认 8080，被占用时自动回退；Qt 页面 /api 请求都代理到它）
+    print("[..] 检查后端 API 服务 (默认 8080)...")
     _ensure_backend()
 
     # 后端就绪后再绑定其 PID（后端启动/由本进程拉起时 lifespan 会写入 PID 文件），
     # 之后后端退出 → 本 Qt 进程及桌宠/代理等卫星进程全部自动退出。
+    # 30s 足够覆盖后端 import + lifespan 起步（PID 文件写得很早）；后端启动失败时
+    # 不至于让窗口白等 2 分钟。
     try:
         from infra.watchdog import bind_backend as _bind_backend
-        _bind_backend(fail_after=120)
-    except Exception:
-        pass
+        _bind_backend(fail_after=30)
+    except Exception as e:
+        print(f"[WARN] 后端锚定失败，前端进程可能无法随后端退出: {e}", file=sys.stderr)
 
-    if _port_in_use():
-        print("[OK] 前端服务已在运行 (端口 8765)")
+    frontend_port = 8765
+    if _frontend_healthy(frontend_port):
+        print(f"[OK] 前端服务已在运行 (端口 {frontend_port})")
     else:
+        if _port_in_use(frontend_port):
+            # 端口被别的进程占着（stale http.server / 残留服务）→ 换端口，
+            # 否则 Qt 会加载到空响应并报 loadFinished(False)
+            from utils.port_discovery import pick_free_port
+            frontend_port = pick_free_port(frontend_port)
+            print(f"[..] 端口 8765 被占用或前端无响应，改用端口 {frontend_port}")
         print("[..] 启动前端服务...")
-        _server_thread = threading.Thread(target=_start_server, daemon=True)
+        _server_thread = threading.Thread(
+            target=_start_server, args=(frontend_port,), daemon=True
+        )
         _server_thread.start()
-        time.sleep(0.5)
+        # 等前端真正可访问再开窗口，避免首次 loadFinished(False) 后还要手动刷新
+        for _ in range(30):
+            if _frontend_healthy(frontend_port):
+                break
+            time.sleep(0.1)
+        else:
+            print("[WARN] 前端服务 3s 内未就绪，窗口可能显示加载失败", file=sys.stderr)
 
     atexit.register(_stop_server)
 
@@ -652,6 +835,7 @@ def main():
         print("\n[OK] 收到终止信号，正在关闭...")
         _stop_pet()
         _stop_server()
+        _stop_backend()
         sys.exit(0)
 
     if hasattr(signal, "SIGINT"):
@@ -664,16 +848,6 @@ def main():
     app.setOrganizationName("cortex")
     app.setWindowIcon(_make_app_icon())
     app.setQuitOnLastWindowClosed(False)
-
-    # ── 单实例锁：同一时间只允许一个实例，避免重复启动多个窗口 ──
-    # 用 QLockFile 检测是否已有实例在运行；有则静默退出（不新开窗口、不弹窗）。
-    import tempfile
-    _lock_path = os.path.join(tempfile.gettempdir(), "cortex_single_instance.lock")
-    _instance_lock = QLockFile(_lock_path)
-    _instance_lock.setStaleLockTime(0)
-    if not _instance_lock.tryLock(100):
-        print("[..] cortex 已在运行，本次启动退出", flush=True)
-        sys.exit(0)
 
     global _profile
     # 命名 profile + 显式持久化路径，使 localStorage/cookies 真正落盘。
@@ -691,12 +865,13 @@ def main():
         QWebEngineSettings.WebAttribute.JavascriptCanAccessClipboard, True
     )
 
-    window = MainWindow(app)
+    window = MainWindow(app, f"http://127.0.0.1:{frontend_port}")
     _mark("Qt 窗口构造完成")
     window.show()
     _mark("窗口 show（页面开始加载）")  # 页面打开的标志点
     print("[OK] cortex 已启动")
-    print("[..] 如果窗口未自动加载，请手动打开 http://localhost:8765")
+    if not _frontend_healthy(frontend_port):
+        print(f"[WARN] 前端页面不可访问: http://127.0.0.1:{frontend_port}", file=sys.stderr)
 
     # 桌宠独立进程：先启动 Qt，再延迟经后端监管器拉起桌宠窗口；
     # Qt 退出时经监管器停止（_stop_pet / atexit / 信号）。
@@ -748,6 +923,7 @@ def main():
     exit_code = app.exec()
     _stop_pet()
     _stop_server()
+    _stop_backend()
     sys.exit(exit_code)
 
 

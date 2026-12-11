@@ -31,7 +31,7 @@ def test_start_auto_monitoring(monkeypatch):
     ps.start.assert_called_once()
 
     # 结论层：真发一条 SCREEN_WINDOW 事件，断言它经订阅流进了 PerceptionPool
-    assert bus.get_stats()["total_subscribers"] >= 5
+    assert bus.get_stats()["total_subscribers"] >= 4  # SCREEN_DIFF 不再订阅
     bus.publish(PerceptionEvent(
         event_type=PerceptionEventType.SCREEN_WINDOW,
         payload={"app_name": "Terminal", "window_title": "bash"},
@@ -136,11 +136,11 @@ def test_on_event_exception():
 
 # ── _format_description 分支 ──────────────────────────────────────────
 
-def test_format_screen_diff_ratios():
+def test_format_screen_diff_not_needed():
+    """屏幕变化是内部触发信号，不生成给 AI 的描述文本"""
     f = PerceptionIntegrator._format_description
-    assert "大幅变化" in f("screen.diff", {"change_ratio": 0.5})
-    assert "中等变化" in f("screen.diff", {"change_ratio": 0.2})
-    assert "小幅变化" in f("screen.diff", {"change_ratio": 0.05})
+    assert f("screen.diff", {"change_ratio": 0.5}) == ""
+    assert f("screen.diff", {"change_ratio": 0.05}) == ""
 
 
 def test_format_window():

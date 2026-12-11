@@ -303,7 +303,7 @@ if not custom_persona:
 **修复（commit `16bd27e`）：**
 - `Delegation` 扩展为链节点（`caller/return_to/parent_delegation_id/child_delegation_ids/origin_task_id/probe_id/target_model_id/progress/context_summary`），`delegation_id` 用每次委托唯一的 `probe_id`
 - `delegate_task` 分发时 `_record_delegation_chain` 写入黑板并随黑板按 `(session_id, blackboard_id)` 落库；`probe_started` 传播 `parent_delegation_id`/`origin_task_id`；`thinking_result` 回写状态/结果
-- 工具循环每轮 `_save_resume_context` 保存 messages 断点（runner + 黑板 + 落库）；`think_once` 超时重试 `_request_resume` → runner 从断点续思考（`_resume_context` 重建 messages + "从中断处继续"指令）
+- 工具循环每轮 `_save_resume_context` 保存 messages 断点（runner + 黑板 + 落库）；原设计期望 `think_once` 超时重试调用 `_request_resume` → runner 从断点续思考（注：2026-11 审计发现 `think_once` 超时实际仍走 `_notify_timeout_retry`，消息级断点恢复的完整设计与合入状态详见 [`DEAD_CODE_AND_ARCHITECTURE_AUDIT.md`](../DEAD_CODE_AND_ARCHITECTURE_AUDIT.md)）
 - `ChatMessage/ToolCall` 加 `to_dict/from_dict`；黑板加 `persist/load`
 
 **验证：** 委托链黑板测试 7 项 + 断点续思考测试 3 项 + 相关 938+ 通过。

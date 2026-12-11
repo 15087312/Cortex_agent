@@ -32,7 +32,7 @@ def _get_manager():
     },
     risk_level="LOW",
     category="query",
-    core=True,
+    core=False,
 )
 def get_skill_detail(skill_id: str) -> Dict[str, Any]:
     """阅读技能说明书全文"""

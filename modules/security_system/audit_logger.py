@@ -52,7 +52,7 @@ class SecurityAuditLogger:
         try:
             logger.info(f"[审计] {level} {event_type}: {log_entry['result']}")
         except Exception as e:
-            logger.debug(f"审计日志输出失败: {e}")
+            logger.warning(f"审计日志输出失败 event={event_type}: {e}")
 
 # @link:block FnModulesSecuritySystemAuditLoggerSaveLocal_18e088 = Structure
     def _save_local(self, entry: Dict) -> None:
@@ -65,6 +65,8 @@ class SecurityAuditLogger:
 
 # @link:block FnModulesSecuritySystemAuditLoggerGetRecentLogs_322ab0 = Structure
     def get_recent_logs(self, limit: int = 50) -> list:
+        if limit <= 0:
+            return []
         logs = []
         try:
             with open(self.archive_path, "r", encoding="utf-8") as f:
@@ -72,7 +74,9 @@ class SecurityAuditLogger:
                 for line in lines[-limit:]:
                     try:
                         logs.append(json.loads(line.strip()))
-                    except Exception:
+                    except Exception as e:
+                        # 损坏行被跳过 → 审计历史静默截断
+                        logger.warning(f"[审计] 跳过损坏的审计记录: {e}")
                         continue
         except FileNotFoundError as _swallowed_err:
             logger.debug(f"[get_recent_logs] ignored FileNotFoundError: {_swallowed_err}")

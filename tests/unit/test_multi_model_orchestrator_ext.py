@@ -186,9 +186,11 @@ async def test_consumer_puts_result(monkeypatch):
 # ── _execute_multi_model_thinking（mock 内部依赖）──────────────────────
 
 class FakeBlackboard:
-    def __init__(self):
+    def __init__(self, session_id="", turn_id="", **kwargs):
         self.runtime_state = {}
         self.final_response = "思考完成回复"
+        self.session_id = session_id
+        self.turn_id = turn_id
 
     def set_goal(self, g):
         pass
@@ -204,6 +206,8 @@ class FakeTurnContext:
     def __init__(self, *a, **k):
         self.turn_id = "turn-1"
         self.last_user_message_time = 0.0
+        self.state = type("S", (), {"value": "planning"})()
+        self.is_active = True
 
 
 class FakeBus:
@@ -238,7 +242,20 @@ async def test_execute_multi_model_thinking_happy(monkeypatch):
     monkeypatch.setattr("modules.thinking.cognition.blackboard.CognitiveBlackboard", lambda **kw: bb)
     monkeypatch.setattr("modules.thinking.core.model_runner.get_runner_manager", lambda *a, **k: runner_manager)
     monkeypatch.setattr("modules.thinking.core.model_runner.remove_runner_manager", AsyncMock())
-    monkeypatch.setattr("modules.thinking.communication.message_bus.get_message_bus", lambda: FakeBus())
+    # 真 MessageBus：预置一条 thinking_complete，编排器靠真投递推进到完成，
+    # 旧 FakeBus 的 peek/receive 永远空 → 只能靠 24h 超时，结论根本不成立。
+    from modules.thinking.communication.addressing import orch_channel
+    from modules.thinking.communication.message_bus import (
+        Message, MessageType, ModelMessageBus,
+    )
+
+    bus = ModelMessageBus()
+    await bus.send(Message(
+        msg_type=MessageType.SYSTEM, sender="large_primary",
+        recipient=orch_channel("sess"),
+        content={"action": "thinking_complete", "tier": "large", "session_id": "sess"},
+    ))
+    monkeypatch.setattr("modules.thinking.communication.message_bus.get_message_bus", lambda: bus)
     composer = MagicMock()
     composer._build_supervisor_table = MagicMock(return_value="- 主管1")
     composer._build_expert_table = MagicMock(return_value="- 专家1")
@@ -254,9 +271,30 @@ async def test_execute_multi_model_thinking_happy(monkeypatch):
 
 async def test_execute_multi_model_thinking_exception(monkeypatch):
     orch = _orch()
+    # 初始化失败后流程仍会走到等待循环：给真总线预置完成信号，避免白等超时
+    from modules.thinking.communication.addressing import orch_channel
+    from modules.thinking.communication.message_bus import (
+        Message, MessageType, ModelMessageBus,
+    )
+
+    bus = ModelMessageBus()
+    await bus.send(Message(
+        msg_type=MessageType.SYSTEM, sender="large_primary",
+        recipient=orch_channel("s"),
+        content={"action": "thinking_complete", "tier": "large", "session_id": "s"},
+    ))
+    monkeypatch.setattr("modules.thinking.communication.message_bus.get_message_bus", lambda: bus)
+
+    # 在"非致命"初始化 try 之外注入异常，才真走到外层失败兜底；
+    # 旧版 patch TurnContext 构造异常被内层吞掉，名字叫 exception 却测不到失败路径。
+    calls = {"n": 0}
+
     def boom(*a, **k):
-        raise RuntimeError("init fail")
-    monkeypatch.setattr("modules.thinking.context.pool.TurnContext", boom)
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("init fail")
+
+    monkeypatch.setattr(mmo, "_advance_turn_state", boom)
     monkeypatch.setattr("modules.thinking.core.model_runner.remove_runner_manager", AsyncMock())
     out = await orch._execute_multi_model_thinking("q", "s", {}, None)
     assert "思考失败" in out["response"]

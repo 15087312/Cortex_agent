@@ -1,0 +1,125 @@
+import { defineStore } from 'pinia'
+import { ref, computed } from 'vue'
+import { endpoints } from '@/api.js'
+
+const FIRST_RUN_DISMISSED_KEY = 'cortex_sensitive_setup_prompted_v1'
+
+export const SENSITIVE_CONFIG_KEYS = new Set([
+  'LARGE_MODEL_API_KEY', 'LARGE_MODEL_API_URL', 'LARGE_MODEL_NAME', 'LARGE_MODEL_API_FORMAT', 'LARGE_MODEL_PROVIDER',
+  'MEDIUM_MODEL_API_KEY', 'MEDIUM_MODEL_API_URL', 'MEDIUM_MODEL_NAME', 'MEDIUM_MODEL_PROVIDER',
+  'SMALL_MODEL_API_KEY', 'SMALL_MODEL_API_URL', 'SMALL_MODEL_NAME', 'SMALL_MODEL_PROVIDER',
+  'MEMORY_MODEL_API_KEY', 'MEMORY_MODEL_API_URL', 'MEMORY_MODEL_NAME', 'MEMORY_MODEL_API_FORMAT', 'MEMORY_MODEL_PROVIDER',
+  'MENTAL_MODEL_API_KEY', 'MENTAL_MODEL_API_URL', 'MENTAL_MODEL_NAME', 'MENTAL_MODEL_API_FORMAT', 'MENTAL_MODEL_PROVIDER',
+  'VISION_API_KEY', 'VISION_API_URL', 'VISION_API_MODEL', 'VISION_API_FORMAT',
+  'OUTPUT_TTS_API_KEY',
+  'VOICEPRINT_ENABLED', 'VOICEPRINT_THRESHOLD',
+  'SIMPLE_API_KEY',
+])
+
+export const useSensitiveSetupStore = defineStore('sensitiveSetup', () => {
+  const status = ref(null)
+  const loading = ref(false)
+  const applying = ref(false)
+  const error = ref('')
+  const wizardOpen = ref(false)
+  const initialStep = ref('credentials')
+  const lastApplyResult = ref(null)
+
+  const ownerConfigured = computed(() => Boolean(status.value?.voice?.owner_configured))
+  const alwaysOnAllowed = computed(() => Boolean(status.value?.voice?.always_on_allowed))
+  const effectiveMode = computed(() => status.value?.voice?.effective_mode || 'manual')
+  const blockedReason = computed(() => status.value?.voice?.blocked_reason || '')
+  const requiresSetup = computed(() => Boolean(status.value?.requires_setup))
+
+  async function fetchStatus() {
+    loading.value = true
+    error.value = ''
+    try {
+      const r = await endpoints.sensitiveSetupStatus()
+      status.value = r?.data || null
+      return status.value
+    } catch (e) {
+      error.value = e?.body?.message || e?.message || '获取敏感配置状态失败'
+      return null
+    } finally {
+      loading.value = false
+    }
+  }
+
+  function openWizard(step = 'credentials') {
+    initialStep.value = step || 'credentials'
+    wizardOpen.value = true
+    fetchStatus()
+  }
+
+  function closeWizard() {
+    wizardOpen.value = false
+  }
+
+  async function applyAll(payload, ownerSamples = [], idempotencyKey = '') {
+    applying.value = true
+    error.value = ''
+    try {
+      const key = idempotencyKey || ('setup_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8))
+      const res = await endpoints.applySensitiveSetup(payload, ownerSamples, key)
+      lastApplyResult.value = res
+      await fetchStatus()
+      return res
+    } catch (e) {
+      const msg = e?.body?.message || e?.body?.error?.message || e?.message || '保存失败'
+      error.value = msg
+      throw e
+    } finally {
+      applying.value = false
+    }
+  }
+
+  async function testOwnerVoice(blob) {
+    return await endpoints.testOwnerVoice(blob)
+  }
+
+  async function openSystemSettings(permission) {
+    return await endpoints.openSystemSettings(permission)
+  }
+
+  async function checkFirstRunSetup() {
+    if (import.meta.env?.MODE === 'test') return
+    try {
+      if (typeof localStorage !== 'undefined' && localStorage.getItem(FIRST_RUN_DISMISSED_KEY) === '1') {
+        await fetchStatus()
+        return
+      }
+    } catch {}
+    const st = await fetchStatus()
+    if (st?.requires_setup) {
+      try {
+        if (typeof localStorage !== 'undefined') {
+          localStorage.setItem(FIRST_RUN_DISMISSED_KEY, '1')
+        }
+      } catch {}
+      openWizard('credentials')
+    }
+  }
+
+  return {
+    status,
+    loading,
+    applying,
+    error,
+    wizardOpen,
+    initialStep,
+    lastApplyResult,
+    ownerConfigured,
+    alwaysOnAllowed,
+    effectiveMode,
+    blockedReason,
+    requiresSetup,
+    fetchStatus,
+    openWizard,
+    closeWizard,
+    applyAll,
+    testOwnerVoice,
+    openSystemSettings,
+    checkFirstRunSetup,
+  }
+})

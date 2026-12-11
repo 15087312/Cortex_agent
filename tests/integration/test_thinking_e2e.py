@@ -257,10 +257,8 @@ async def test_delegation_chain_full_flow(e2e_env, monkeypatch):
     assert "probe_user_input" in state["delegations"] or len(state["delegations"]) >= 1
     assert state["final_response"] == blackboard.final_response
 
-    # 断言：断点续思考上下文已保存
-    assert blackboard.resume_context is not None
-    assert len(blackboard.resume_context) >= 2
-    assert blackboard.resume_context[0]["role"] == "system"
+    # 断言：最终结论落盘后断点已清理，不跨轮误恢复（与 test_real_e2e_functional_gaps 一致）
+    assert blackboard.resume_context is None
 
 
 async def test_query_delegation_e2e(e2e_env, monkeypatch):

@@ -41,7 +41,9 @@ ALLOWED_VIDEO_MIME = {
 # @link:block Validate_Guard = Guard
 def _validate_upload(file: UploadFile, allowed_mime: set, max_size: int = MAX_UPLOAD_SIZE_BYTES) -> None:
     """验证上传文件的 MIME 类型与大小，不合法时抛出 AppError"""
-    ct = file.content_type
+    raw_ct = file.content_type or ""
+    # 剥离如 "audio/webm;codecs=opus" 中的参数段，兼容浏览器 MediaRecorder
+    ct = raw_ct.split(";", 1)[0].strip().lower()
     if ct and ct != "application/octet-stream" and ct not in allowed_mime:
         raise AppError(
             ErrorCode.UNSUPPORTED_MEDIA_TYPE,
@@ -53,6 +55,30 @@ def _validate_upload(file: UploadFile, allowed_mime: set, max_size: int = MAX_UP
             ErrorCode.PAYLOAD_TOO_LARGE,
             f"文件过大 ({file.size} bytes)，最大允许 {max_size} bytes"
         )
+
+
+async def _read_upload_bounded(
+    file: UploadFile,
+    allowed_mime: set,
+    max_size: int = MAX_UPLOAD_SIZE_BYTES,
+) -> bytes:
+    """校验 MIME 并按块流式读取上传文件，防止无 Content-Length 时的内存撑爆。"""
+    _validate_upload(file, allowed_mime, max_size=max_size)
+    chunks = []
+    total = 0
+    chunk_size = 1024 * 1024
+    while True:
+        chunk = await file.read(chunk_size)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_size:
+            raise AppError(
+                ErrorCode.PAYLOAD_TOO_LARGE,
+                f"文件过大 (>{max_size} bytes)，最大允许 {max_size} bytes",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 router = APIRouter(prefix="/data-process", tags=["信息处理"],
@@ -85,8 +111,7 @@ async def recognize_speech(
         }
     """
     try:
-        _validate_upload(audio_file, ALLOWED_AUDIO_MIME)
-        audio_data = await audio_file.read()
+        audio_data = await _read_upload_bounded(audio_file, ALLOWED_AUDIO_MIME)
 
         recognizer = await get_default_recognizer()
         result = await recognizer.recognize(
@@ -99,6 +124,8 @@ async def recognize_speech(
             "success": True,
             "data": result
         })
+    except AppError:
+        raise
     except Exception as e:
         logger.error(f"[data_process] 语音识别失败: {type(e).__name__}: {e}")
         raise AppError(ErrorCode.INTERNAL_ERROR, "服务暂时不可用，请稍后重试")
@@ -112,11 +139,15 @@ async def recognize_speech_base64(
 ):
     """Base64音频识别"""
     try:
+        if len(audio) > (MAX_UPLOAD_SIZE_BYTES * 4 // 3) + 1024:
+            raise AppError(ErrorCode.PAYLOAD_TOO_LARGE, f"Base64 音频过大，最大允许 {MAX_UPLOAD_SIZE_BYTES} bytes")
         audio_data = base64.b64decode(audio)
         recognizer = await get_default_recognizer()
         result = await recognizer.recognize(audio_data, language)
         
         return {"success": True, "data": result}
+    except AppError:
+        raise
     except Exception:
         raise AppError(ErrorCode.INTERNAL_ERROR, "服务暂时不可用，请稍后重试")
 
@@ -147,8 +178,7 @@ async def identify_speaker(
         }
     """
     try:
-        _validate_upload(audio_file, ALLOWED_AUDIO_MIME)
-        audio_data = await audio_file.read()
+        audio_data = await _read_upload_bounded(audio_file, ALLOWED_AUDIO_MIME)
 
         classifier = await get_default_classifier()
         result = await classifier.identify_speaker(audio_data, threshold=threshold)
@@ -167,6 +197,8 @@ async def identify_speaker(
                 result["auto_registered"] = True
 
         return JSONResponse(content={"success": True, "data": result})
+    except AppError:
+        raise
     except Exception as e:
         logger.error(f"[data_process] 声纹识别失败: {type(e).__name__}: {e}")
         raise AppError(ErrorCode.INTERNAL_ERROR, "声纹识别失败，请稍后重试")
@@ -186,13 +218,14 @@ async def register_speaker(
         name: 说话人名称
     """
     try:
-        _validate_upload(audio_file, ALLOWED_AUDIO_MIME)
-        audio_data = await audio_file.read()
+        audio_data = await _read_upload_bounded(audio_file, ALLOWED_AUDIO_MIME)
 
         classifier = await get_default_classifier()
         result = await classifier.register_speaker(name, audio_data)
 
         return JSONResponse(content=result)
+    except AppError:
+        raise
     except Exception as e:
         logger.error(f"[data_process] 说话人注册失败: {type(e).__name__}: {e}")
         raise AppError(ErrorCode.INTERNAL_ERROR, "说话人注册失败")
@@ -204,7 +237,14 @@ async def list_speakers():
     """列出所有已注册的说话人"""
     classifier = await get_default_classifier()
     speakers = await classifier.list_speakers()
-    return {"success": True, "data": {"speakers": speakers, "count": len(speakers)}}
+    return {
+        "success": True,
+        "data": {
+            "speakers": speakers,
+            "count": len(speakers),
+            "backend": getattr(classifier, "backend", "unknown"),
+        },
+    }
 
 
 # @link:block FnInfraDataProcessApiDeleteSpeaker_aee568 = Structure
@@ -238,8 +278,7 @@ async def recognize_speech_with_speaker(
         auto_register: 若非空且未识别，以此名称自动注册新说话人
     """
     try:
-        _validate_upload(audio_file, ALLOWED_AUDIO_MIME)
-        audio_data = await audio_file.read()
+        audio_data = await _read_upload_bounded(audio_file, ALLOWED_AUDIO_MIME)
 
         recognizer = await get_default_recognizer()
         classifier = await get_default_classifier()
@@ -279,6 +318,8 @@ async def recognize_speech_with_speaker(
                 "speaker": speaker_result,
             }
         })
+    except AppError:
+        raise
     except Exception as e:
         logger.error(f"[data_process] 语音+声纹识别失败: {type(e).__name__}: {e}")
         raise AppError(ErrorCode.INTERNAL_ERROR, "服务暂时不可用，请稍后重试")
@@ -307,8 +348,7 @@ async def analyze_image(
         }
     """
     try:
-        _validate_upload(image_file, ALLOWED_IMAGE_MIME)
-        image_data = await image_file.read()
+        image_data = await _read_upload_bounded(image_file, ALLOWED_IMAGE_MIME)
 
         analyzer = await get_default_analyzer()
         result = await analyzer.analyze(image_data, prompt)
@@ -317,8 +357,10 @@ async def analyze_image(
             "success": True,
             "data": result
         })
+    except AppError:
+        raise
     except Exception as e:
-        logger.debug(f"[data_process] 语音识别失败: {type(e).__name__}")
+        logger.warning(f"[data_process] 图像分析失败: {type(e).__name__}: {e}", exc_info=True)
         return JSONResponse(
             status_code=500,
             content={"success": False, "error": "服务暂时不可用，请稍后重试"}
@@ -333,9 +375,13 @@ async def analyze_image_base64(
 ):
     """分析Base64编码的图片"""
     try:
+        if len(image) > (MAX_UPLOAD_SIZE_BYTES * 4 // 3) + 1024:
+            raise AppError(ErrorCode.PAYLOAD_TOO_LARGE, f"Base64 图片过大，最大允许 {MAX_UPLOAD_SIZE_BYTES} bytes")
         analyzer = await get_default_analyzer()
         result = await analyzer.analyze_base64(image, prompt)
         return {"success": True, "data": result}
+    except AppError:
+        raise
     except Exception:
         raise AppError(ErrorCode.INTERNAL_ERROR, "服务暂时不可用，请稍后重试")
 
@@ -355,15 +401,11 @@ async def analyze_video(
         {success, data: {ok, description, duration, frame_count, segment_count, segments, truncated}}
     """
     try:
-        _validate_upload(video_file, ALLOWED_VIDEO_MIME)
-        video_data = await video_file.read()
         from config.settings import settings
         max_mb = max(1, int(getattr(settings, "VIDEO_MAX_SIZE_MB", 50) or 50))
-        if len(video_data) > max_mb * 1024 * 1024:
-            return JSONResponse(
-                status_code=413,
-                content={"success": False, "error": f"视频过大（>{max_mb}MB），不支持识别"},
-            )
+        video_data = await _read_upload_bounded(
+            video_file, ALLOWED_VIDEO_MIME, max_size=max_mb * 1024 * 1024
+        )
         from infra.data_process.core.video_analyzer import get_video_analyzer
         result = await get_video_analyzer().analyze_video_bytes(video_data, video_file.filename, prompt)
         if not result.get("ok"):
@@ -372,8 +414,10 @@ async def analyze_video(
                 content={"success": False, "error": result.get("error", "视频识别失败")},
             )
         return JSONResponse(content={"success": True, "data": result})
+    except AppError:
+        raise
     except Exception as e:
-        logger.debug(f"[data_process] 视频识别失败: {type(e).__name__}")
+        logger.warning(f"[data_process] 视频识别失败: {type(e).__name__}: {e}", exc_info=True)
         return JSONResponse(
             status_code=500,
             content={"success": False, "error": "服务暂时不可用，请稍后重试"},
@@ -447,8 +491,7 @@ async def detect_ui_elements(
         }
     """
     try:
-        _validate_upload(image_file, ALLOWED_IMAGE_MIME)
-        image_data = await image_file.read()
+        image_data = await _read_upload_bounded(image_file, ALLOWED_IMAGE_MIME)
 
         types = element_types.split(",") if element_types else None
         
@@ -459,6 +502,8 @@ async def detect_ui_elements(
             "success": True,
             "data": result
         })
+    except AppError:
+        raise
     except Exception:
         raise AppError(ErrorCode.INTERNAL_ERROR, "服务暂时不可用，请稍后重试")
 
@@ -486,16 +531,17 @@ async def analyze_with_query(
         }
     """
     try:
-        _validate_upload(image_file, ALLOWED_IMAGE_MIME)
-        image_data = await image_file.read()
+        image_data = await _read_upload_bounded(image_file, ALLOWED_IMAGE_MIME)
 
         analyzer = await get_default_analyzer()
-        result = await analyzer.analyze_with_coordinates(image_data, query)  # type: ignore[attr-defined]
+        result = await analyzer.analyze_with_coordinates(image_data, query)
         
         return JSONResponse(content={
             "success": True,
             "data": result
         })
+    except AppError:
+        raise
     except Exception:
         raise AppError(ErrorCode.INTERNAL_ERROR, "服务暂时不可用，请稍后重试")
 

@@ -155,7 +155,7 @@ def test_rebuild_faiss_index_absent(monkeypatch, tmp_path):
 
 
 def test_rebuild_faiss_read_index_fails(monkeypatch, tmp_path):
-    """索引存在但读取失败 → old_dim=None → 触发重建（115-116）"""
+    """索引存在但读取失败 → 保留旧文件，不能误判成维度不匹配而删库"""
     from config.settings import settings
     monkeypatch.setattr(settings, "MEMORY_FAISS_INDEX", str(tmp_path / "bad.idx"))
     monkeypatch.setattr(settings, "MEMORY_ID_MAP", str(tmp_path / "bad.json"))
@@ -172,7 +172,8 @@ def test_rebuild_faiss_read_index_fails(monkeypatch, tmp_path):
     e = EmbeddingEngine()
     e.dim = 384
     e._rebuild_faiss_if_needed()
-    assert removed != []
+    # 读失败不是维度不匹配：删索引+id_map 会静默清空整个向量库
+    assert removed == []
 
 
 def test_rebuild_faiss_with_events(monkeypatch, tmp_path):

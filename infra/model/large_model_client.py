@@ -54,7 +54,8 @@ class LargeModelClient(BaseModelClient):
         # 响应/流式解析保留客户端特有能力，见 config/providers/registry.py）
         provider = api_provider or settings.LARGE_MODEL_PROVIDER
         from config.providers.registry import get_provider
-        self._provider = get_provider(self.model_name, key, url, self._api_format, provider)
+        # 必须传归一化后的 self.api_key / self.api_url（去掉意外的 Bearer 前缀）
+        self._provider = get_provider(self.model_name, self.api_key, self.api_url, self._api_format, provider)
         # 注入 OpenRouter 路由的上游供应商偏好（设置页「OpenRouter 供应商」，仅 openrouter 生效）
         self._provider.openrouter_supplier = settings.LARGE_MODEL_OPENROUTER_SUPPLIER
         # chat_url() 做 /v1、/chat/completions、/messages 归一化，消除"配 /v1 直接 404"
@@ -76,6 +77,8 @@ class LargeModelClient(BaseModelClient):
         if not url:
             return "openai"
         url_lower = url.lower()
+        if "generativelanguage" in url_lower:
+            return "gemini"
         if "dashscope" in url_lower or "aliyun" in url_lower:
             return "dashscope"
         if "anthropic" in url_lower or "claude" in url_lower:
@@ -117,125 +120,158 @@ class LargeModelClient(BaseModelClient):
             **provider_kwargs,
         )
 
+        if self._api_format == "anthropic":
+            from config.settings import settings as _settings
+            from infra.model.prompt_cache import apply_anthropic_cache_control
+            apply_anthropic_cache_control(
+                payload,
+                enabled=bool(getattr(_settings, "PROMPT_CACHE_ANTHROPIC_EPHEMERAL", True)),
+            )
+
+        from infra.observability.otel_tracer import get_tracer
+
         last_error = None
-        for attempt in range(1, max_retries + 1):
-            try:
-                # RES-1: Reuse pooled session instead of creating new one per request
-                session = await self._get_session()
-                self._log_request("POST", self._chat_url, len(json.dumps(payload)))
-                self._log_payload(payload)
-                async with session.post(
-                    self._chat_url,
-                    headers=headers,
-                    json=payload,
-                    timeout=self.timeout
-                ) as response:
-                    content_type = response.headers.get("Content-Type", "")
-                    logger.debug(f"[generate] Status: {response.status}, Content-Type: {content_type}")
+        with get_tracer().span(
+            "gen_ai.generate",
+            kind="client",
+            attributes={
+                "gen_ai.operation.name": "generate",
+                "gen_ai.system": self._api_format,
+                "gen_ai.request.model": self.model_name,
+            },
+        ) as otel_span:
+            for attempt in range(1, max_retries + 1):
+                try:
+                    # RES-1: Reuse pooled session instead of creating new one per request
+                    session = await self._get_session()
+                    self._log_request("POST", self._chat_url, len(json.dumps(payload)))
+                    self._log_payload(payload)
+                    req_t0 = time.monotonic()
+                    async with session.post(
+                        self._chat_url,
+                        headers=headers,
+                        json=payload,
+                        timeout=self.timeout
+                    ) as response:
+                        content_type = response.headers.get("Content-Type", "")
+                        logger.debug(f"[generate] Status: {response.status}, Content-Type: {content_type}")
 
-                    if response.status == 200:
-                        # Try to parse JSON regardless of Content-Type
-                        try:
-                            t1 = time.time()
-                            raw = await response.text()
-                            elapsed = (t1 - time.time()) * 1000
-                            data = json.loads(raw)
-                            self._log_response_body(200, elapsed, raw, tokens=data.get("usage",{}).get("total_tokens",0))
-                            logger.debug(f"[generate] API response keys: {data.keys()}")
-
-                            # Anthropic 格式响应
-                            if self._api_format == "anthropic":
-                                content_blocks = data.get("content", [])
-                                if content_blocks:
-                                    # 合并所有 text block
-                                    texts = [b.get("text", "") for b in content_blocks if b.get("type") == "text"]
-                                    return "\n".join(texts) if texts else ""
-                                return ""
-
-                            # OpenAI/DashScope 格式响应
-                            choices = data.get("choices", [])
-                            logger.debug(f"[generate] choices count: {len(choices)}")
-                            if choices:
-                                message = choices[0].get("message", {})
-                                content = message.get("content", "")
-
-                                # 默认不兜底：思考过程（reasoning_content/reasoning）不冒充正式输出
-                                if not content and fallback_to_reasoning:
-                                    reasoning = extract_reasoning_text(message)
-                                    if reasoning:
-                                        content = reasoning
-                                        logger.debug(f"[generate] 使用 reasoning: {len(content)} 字符")
-
-                                logger.debug(f"[generate] content length: {len(content) if content else 0}")
-                                return content
-                            logger.warning(f"[generate] Empty choices array in response: {data}")
-                            return ""
-                        except ValueError as je:
-                            # JSON parsing failed, try to read as text
-                            logger.warning(f"[generate] JSON decode failed (Content-Type: {content_type}), trying text fallback: {je}")
+                        if response.status == 200:
+                            # Try to parse JSON regardless of Content-Type
                             try:
-                                text = await response.text()
-                                logger.warning(f"[generate] Response body: {text[:200]}")
-                                # If it's HTML or error message, treat as error
-                                if text.strip().startswith("<"):
-                                    raise Exception("Got HTML response instead of JSON")
-                                # If we got text that looks like error, return empty and retry
-                                return ""
-                            except Exception as e:
-                                # If even text reading fails, return empty and retry
-                                logger.warning(f"读取大模型响应文本失败: {e}")
-                                return ""
-                    else:
-                        # Non-200 status - try to get error details
-                        # Always use text() first to avoid ContentTypeError from aiohttp
-                        error_text = await response.text()
-                        try:
-                            error_data = json.loads(error_text)
-                        except (json.JSONDecodeError, ValueError):
-                            error_data = error_text
-                        logger.error(f"[generate] API error status {response.status}: {error_data}")
-                        report_api_error(
-                            Exception(f"API request failed: {response.status} - {error_data}"),
-                            module="infra.model.large_model_client",
-                            function="generate",
-                            status_code=response.status,
-                            request={"model": self.model_name, "api_url": self.api_url},
-                            response=error_data,
-                            source="model_api",
-                        )
-                        raise Exception(f"API request failed: {response.status} - {error_data}")
-            except asyncio.TimeoutError:
-                last_error = Exception(f"Large model request timeout (attempt {attempt}/{max_retries})")
-                logger.warning(last_error)
-                if attempt < max_retries:
-                    wait_time = 2 ** attempt
-                    await asyncio.sleep(wait_time)
-                    continue
-            except (aiohttp.ClientConnectorError, aiohttp.ClientOSError, ssl.SSLError) as conn_err:
-                # SSL 连接错误（如 "SSL record layer failure"）通常由 keep-alive
-                # 连接失效或网络波动引起。重置 session 强制新建连接。
-                last_error = conn_err
-                logger.error(f"[generate] 连接错误 (attempt {attempt}/{max_retries}): {conn_err}")
-                self._reset_session()
-                if attempt < max_retries:
-                    wait_time = 2 ** attempt
-                    await asyncio.sleep(wait_time)
-                    continue
-                break
-            except Exception as e:
-                last_error = e
-                logger.error(f"[generate] Attempt {attempt} failed: {e}")
-                if attempt < max_retries:
-                    is_service_busy = "503" in str(e)
-                    if is_service_busy:
-                        wait_time = min(5 * (3 ** (attempt - 1)), 60)
-                    else:
-                        wait_time = 2 ** attempt
-                    await asyncio.sleep(wait_time)
-                    continue
-                break
+                                raw = await response.text()
+                                elapsed = (time.monotonic() - req_t0) * 1000.0
+                                data = json.loads(raw)
+                                usage = data.get("usage") if isinstance(data, dict) else None
+                                otel_span.record_usage(usage, model=self.model_name)
+                                self._log_response_body(
+                                    200,
+                                    elapsed,
+                                    raw,
+                                    tokens=(usage.get("total_tokens", 0) if isinstance(usage, dict) else 0),
+                                )
+                                logger.debug(f"[generate] API response keys: {data.keys()}")
 
-        raise last_error or Exception("Large model request failed after all retries")
+                                # Anthropic 格式响应
+                                if self._api_format == "anthropic":
+                                    content_blocks = data.get("content", [])
+                                    if content_blocks:
+                                        # 合并所有 text block
+                                        texts = [b.get("text", "") for b in content_blocks if b.get("type") == "text"]
+                                        return "\n".join(texts) if texts else ""
+                                    return ""
+
+                                # Gemini 原生格式：candidates[].content.parts[]
+                                if self._api_format == "gemini":
+                                    parsed = self._provider.parse_response(data)
+                                    content = parsed.get("content") or ""
+                                    logger.debug(f"[generate] Gemini content length: {len(content)}")
+                                    return content
+
+                                # OpenAI/DashScope 格式响应
+                                choices = data.get("choices", [])
+                                logger.debug(f"[generate] choices count: {len(choices)}")
+                                if choices:
+                                    message = choices[0].get("message", {})
+                                    content = message.get("content", "")
+
+                                    # 默认不兜底：思考过程（reasoning_content/reasoning）不冒充正式输出
+                                    if not content and fallback_to_reasoning:
+                                        reasoning = extract_reasoning_text(message)
+                                        if reasoning:
+                                            content = reasoning
+                                            logger.debug(f"[generate] 使用 reasoning: {len(content)} 字符")
+
+                                    logger.debug(f"[generate] content length: {len(content) if content else 0}")
+                                    return content
+                                logger.warning(f"[generate] Empty choices array in response: {data}")
+                                return ""
+                            except ValueError as je:
+                                # JSON parsing failed, try to read as text
+                                logger.warning(f"[generate] JSON decode failed (Content-Type: {content_type}), trying text fallback: {je}")
+                                try:
+                                    text = await response.text()
+                                    logger.warning(f"[generate] Response body: {text[:200]}")
+                                    # If it's HTML or error message, treat as error
+                                    if text.strip().startswith("<"):
+                                        raise Exception("Got HTML response instead of JSON")
+                                    # If we got text that looks like error, return empty and retry
+                                    return ""
+                                except Exception as e:
+                                    # If even text reading fails, return empty and retry
+                                    logger.warning(f"读取大模型响应文本失败: {e}")
+                                    return ""
+                        else:
+                            # Non-200 status - try to get error details
+                            # Always use text() first to avoid ContentTypeError from aiohttp
+                            error_text = await response.text()
+                            try:
+                                error_data = json.loads(error_text)
+                            except (json.JSONDecodeError, ValueError):
+                                error_data = error_text
+                            logger.error(f"[generate] API error status {response.status}: {error_data}")
+                            report_api_error(
+                                Exception(f"API request failed: {response.status} - {error_data}"),
+                                module="infra.model.large_model_client",
+                                function="generate",
+                                status_code=response.status,
+                                request={"model": self.model_name, "api_url": self.api_url},
+                                response=error_data,
+                                source="model_api",
+                            )
+                            raise Exception(f"API request failed: {response.status} - {error_data}")
+                except asyncio.TimeoutError:
+                    last_error = Exception(f"Large model request timeout (attempt {attempt}/{max_retries})")
+                    logger.warning(last_error)
+                    if attempt < max_retries:
+                        wait_time = 2 ** attempt
+                        await asyncio.sleep(wait_time)
+                        continue
+                except (aiohttp.ClientConnectorError, aiohttp.ClientOSError, ssl.SSLError) as conn_err:
+                    # SSL 连接错误（如 "SSL record layer failure"）通常由 keep-alive
+                    # 连接失效或网络波动引起。重置 session 强制新建连接。
+                    last_error = conn_err
+                    logger.error(f"[generate] 连接错误 (attempt {attempt}/{max_retries}): {conn_err}")
+                    self._reset_session()
+                    if attempt < max_retries:
+                        wait_time = 2 ** attempt
+                        await asyncio.sleep(wait_time)
+                        continue
+                    break
+                except Exception as e:
+                    last_error = e
+                    logger.error(f"[generate] Attempt {attempt} failed: {e}")
+                    if attempt < max_retries:
+                        is_service_busy = "503" in str(e)
+                        if is_service_busy:
+                            wait_time = min(5 * (3 ** (attempt - 1)), 60)
+                        else:
+                            wait_time = 2 ** attempt
+                        await asyncio.sleep(wait_time)
+                        continue
+                    break
+
+            raise last_error or Exception("Large model request failed after all retries")
 
     # ------------------------------------------------------------------
     # 原生工具调用 chat()
@@ -279,70 +315,114 @@ class LargeModelClient(BaseModelClient):
             **({"enable_thinking": self.enable_thinking} if self._api_format == "openai" else {}),
         )
 
+        if self._api_format == "anthropic":
+            from config.settings import settings as _settings
+            from infra.model.prompt_cache import apply_anthropic_cache_control
+            apply_anthropic_cache_control(
+                payload,
+                enabled=bool(getattr(_settings, "PROMPT_CACHE_ANTHROPIC_EPHEMERAL", True)),
+            )
+
+        from infra.observability.otel_tracer import get_tracer
+
         max_retries = kwargs.get("max_retries", 2)
         last_error = None
 
-        for attempt in range(1, max_retries + 1):
-            try:
-                # RES-1: Reuse pooled session instead of creating new one per request
-                session = await self._get_session()
-                self._log_request("POST", self._chat_url, len(json.dumps(payload)))
-                self._log_payload(payload)
-                request_start = time.time()
-                async with session.post(
-                    self._chat_url,
-                    headers=headers,
-                    json=payload,
-                    timeout=self.timeout,
-                ) as response:
-                    if response.status == 200:
-                        data = await response.json()
-                        self._log_response_body(200, (time.time() - request_start) * 1000, json.dumps(data, ensure_ascii=False))
-                        return self._parse_chat_response(data, tools=tools)
-                    else:
-                        error_data = await response.json()
-                        report_api_error(
-                            Exception(f"API request failed: {response.status} - {error_data}"),
-                            module="infra.model.large_model_client",
-                            function="generate",
-                            status_code=response.status,
-                            request={"model": self.model_name, "api_url": self.api_url},
-                            response=error_data,
-                            source="model_api",
-                        )
-                        raise Exception(
-                            f"API request failed: {response.status} - {error_data}"
-                        )
-            except asyncio.TimeoutError:
-                last_error = Exception(
-                    f"Chat request timeout (attempt {attempt}/{max_retries})"
-                )
-                if attempt < max_retries:
-                    await asyncio.sleep(2 ** attempt)
-                    continue
-            except Exception as e:
-                last_error = e
-                if isinstance(e, aiohttp.ClientError) or "ssl" in str(e).lower() or "connect" in str(e).lower():
-                    self._reset_session()
-                if attempt < max_retries:
-                    # 503 服务繁忙：使用更长退避 (5s, 15s, 30s)
-                    is_service_busy = "503" in str(e)
-                    if is_service_busy:
-                        await asyncio.sleep(min(5 * (3 ** (attempt - 1)), 60))
-                    else:
+        with get_tracer().span(
+            "gen_ai.chat",
+            kind="client",
+            attributes={
+                "gen_ai.operation.name": "chat",
+                "gen_ai.system": self._api_format,
+                "gen_ai.request.model": model,
+                "cortex.tool_count": len(tools) if tools else 0,
+            },
+        ) as otel_span:
+            for attempt in range(1, max_retries + 1):
+                try:
+                    # RES-1: Reuse pooled session instead of creating new one per request
+                    session = await self._get_session()
+                    self._log_request("POST", self._chat_url, len(json.dumps(payload)))
+                    self._log_payload(payload)
+                    request_start = time.monotonic()
+                    async with session.post(
+                        self._chat_url,
+                        headers=headers,
+                        json=payload,
+                        timeout=self.timeout,
+                    ) as response:
+                        if response.status == 200:
+                            data = await response.json()
+                            elapsed_ms = (time.monotonic() - request_start) * 1000.0
+                            parsed_resp = self._parse_chat_response(data, tools=tools)
+                            otel_span.record_usage(
+                                parsed_resp.usage,
+                                model=model,
+                                finish_reason=parsed_resp.finish_reason,
+                            )
+                            self._log_response_body(
+                                200,
+                                elapsed_ms,
+                                json.dumps(data, ensure_ascii=False),
+                                tokens=(parsed_resp.usage.get("total_tokens", 0) if isinstance(parsed_resp.usage, dict) else 0),
+                            )
+                            return parsed_resp
+                        else:
+                            error_text = await response.text()
+                            try:
+                                error_data: Any = json.loads(error_text)
+                            except (json.JSONDecodeError, ValueError):
+                                error_data = error_text[:500]
+                            report_api_error(
+                                Exception(f"API request failed: {response.status} - {error_data}"),
+                                module="infra.model.large_model_client",
+                                function="chat",
+                                status_code=response.status,
+                                request={"model": self.model_name, "api_url": self.api_url},
+                                response=error_data,
+                                source="model_api",
+                            )
+                            raise Exception(
+                                f"API request failed: {response.status} - {error_data}"
+                            )
+                except asyncio.TimeoutError:
+                    last_error = Exception(
+                        f"Chat request timeout (attempt {attempt}/{max_retries})"
+                    )
+                    if attempt < max_retries:
                         await asyncio.sleep(2 ** attempt)
-                    continue
-                break
+                        continue
+                except Exception as e:
+                    last_error = e
+                    if isinstance(e, aiohttp.ClientError) or "ssl" in str(e).lower() or "connect" in str(e).lower():
+                        self._reset_session()
+                    # 明确不可重试的 4xx 客户端错误（400/401/403/404/422）直接抛出不盲等
+                    err_str = str(e)
+                    non_retryable_4xx = any(
+                        f"failed: {code} " in err_str or f"error {code}:" in err_str
+                        for code in (400, 401, 403, 404, 422)
+                    )
+                    if non_retryable_4xx:
+                        break
+                    if attempt < max_retries:
+                        # 503 服务繁忙：使用更长退避 (5s, 15s, 30s)
+                        is_service_busy = "503" in err_str
+                        if is_service_busy:
+                            await asyncio.sleep(min(5 * (3 ** (attempt - 1)), 60))
+                        else:
+                            await asyncio.sleep(2 ** attempt)
+                        continue
+                    break
 
-        final_error = last_error or Exception("Chat request failed after all retries")
-        report_exception(
-            final_error,
-            module="infra.model.large_model_client",
-            function="chat",
-            context={"api_url": self.api_url, "model": self.model_name, "api_format": self._api_format},
-            source="model_api",
-        )
-        raise final_error
+            final_error = last_error or Exception("Chat request failed after all retries")
+            report_exception(
+                final_error,
+                module="infra.model.large_model_client",
+                function="chat",
+                context={"api_url": self.api_url, "model": self.model_name, "api_format": self._api_format},
+                source="model_api",
+            )
+            raise final_error
 
     # ------------------------------------------------------------------
     # 流式对话生成
@@ -384,54 +464,162 @@ class LargeModelClient(BaseModelClient):
             **({"enable_thinking": self.enable_thinking} if self._api_format == "openai" else {}),
         )
 
+        if self._api_format == "anthropic":
+            from config.settings import settings as _settings
+            from infra.model.prompt_cache import apply_anthropic_cache_control
+            apply_anthropic_cache_control(
+                payload,
+                enabled=bool(getattr(_settings, "PROMPT_CACHE_ANTHROPIC_EPHEMERAL", True)),
+            )
+
+        from infra.observability.otel_tracer import get_tracer
+
         # ── 发起流式请求并解析 SSE ──
         max_retries = kwargs.get("max_retries", 2)
         last_error = None
 
-        for attempt in range(1, max_retries + 1):
-            try:
-                session = await self._get_session()
-                self._log_request("POST", self._chat_url, len(json.dumps(payload)))
-                self._log_payload(payload)
-                async with session.post(
-                    self._chat_url, headers=headers, json=payload,
-                    timeout=aiohttp.ClientTimeout(total=self.timeout, sock_read=self.timeout)
-                ) as response:
-                    if response.status != 200:
-                        error_data = await response.text()
-                        # 诊断：记录实际使用的 API key 和 URL
-                        key_preview = self.api_key[:8] + "..." + self.api_key[-4:] if len(self.api_key) > 12 else "(empty)"
-                        logger.error(f"[Auth诊断] status={response.status} url={self.api_url} key={key_preview}")
-                        raise Exception(f"Stream API error {response.status}: {error_data[:200]}")
+        with get_tracer().span(
+            "gen_ai.chat_stream",
+            kind="client",
+            attributes={
+                "gen_ai.operation.name": "chat_stream",
+                "gen_ai.system": self._api_format,
+                "gen_ai.request.model": model,
+                "cortex.tool_count": len(tools) if tools else 0,
+            },
+        ) as otel_span:
+            emitted_any = False
 
-                    # 按 API 格式解析 SSE 流
-                    if self._api_format == "anthropic":
-                        result = await self._parse_anthropic_stream(response, on_token, on_reasoning)
-                    elif self._api_format == "dashscope":
-                        result = await self._parse_dashscope_stream(response, on_token, on_reasoning)
-                    else:
-                        result = await self._parse_openai_stream(response, on_token, on_reasoning)
-                    resp_text = ""
-                    if result and hasattr(result, 'message'):
-                        resp_text = getattr(result.message, 'content', '') or ""
-                    self._log_response_body(200, 0, resp_text)
-                    return result
+            def _wrapped_on_token(tok: str) -> None:
+                nonlocal emitted_any
+                emitted_any = True
+                otel_span.record_ttft()
+                if on_token:
+                    on_token(tok)
 
-            except Exception as e:
-                last_error = e
-                if isinstance(e, aiohttp.ClientError) or "ssl" in str(e).lower() or "connect" in str(e).lower():
-                    self._reset_session()
-                if attempt < max_retries:
-                    # 503 服务繁忙：使用更长退避 (5s, 15s, 30s)
-                    is_service_busy = "503" in str(e)
-                    if is_service_busy:
-                        await asyncio.sleep(min(5 * (3 ** (attempt - 1)), 60))
-                    else:
-                        await asyncio.sleep(2 ** attempt)
-                    continue
-                break
+            def _wrapped_on_reasoning(chunk: str) -> None:
+                nonlocal emitted_any
+                emitted_any = True
+                otel_span.record_ttft()
+                if on_reasoning:
+                    on_reasoning(chunk)
 
-        raise last_error or Exception("Stream chat failed after all retries")
+            for attempt in range(1, max_retries + 1):
+                try:
+                    session = await self._get_session()
+                    stream_url = (
+                        self._provider.stream_url()
+                        if self._api_format == "gemini" else self._chat_url
+                    )
+                    self._log_request("POST", stream_url, len(json.dumps(payload)))
+                    self._log_payload(payload)
+                    req_t0 = time.monotonic()
+                    async with session.post(
+                        stream_url, headers=headers, json=payload,
+                        timeout=aiohttp.ClientTimeout(total=self.timeout, sock_read=self.timeout)
+                    ) as response:
+                        if response.status != 200:
+                            error_data = await response.text()
+                            logger.error(
+                                f"[Auth诊断] status={response.status} url={self.api_url} key_configured={bool(self.api_key)}"
+                            )
+                            raise Exception(f"Stream API error {response.status}: {error_data[:200]}")
+
+                        # 按 API 格式解析 SSE 流
+                        if self._api_format == "anthropic":
+                            result = await self._parse_anthropic_stream(response, _wrapped_on_token, _wrapped_on_reasoning)
+                        elif self._api_format == "dashscope":
+                            result = await self._parse_dashscope_stream(response, _wrapped_on_token, _wrapped_on_reasoning)
+                        elif self._api_format == "gemini":
+                            result = await self._parse_gemini_stream(response, _wrapped_on_token, _wrapped_on_reasoning)
+                        else:
+                            result = await self._parse_openai_stream(response, _wrapped_on_token, _wrapped_on_reasoning)
+                        elapsed_ms = (time.monotonic() - req_t0) * 1000.0
+                        resp_text = ""
+                        if result and hasattr(result, 'message'):
+                            resp_text = getattr(result.message, 'content', '') or ""
+                        usage = getattr(result, "usage", None) if result else None
+                        otel_span.record_usage(
+                            usage,
+                            model=model,
+                            finish_reason=getattr(result, "finish_reason", "") if result else "",
+                        )
+                        self._log_response_body(
+                            200,
+                            elapsed_ms,
+                            resp_text,
+                            tokens=(usage.get("total_tokens", 0) if isinstance(usage, dict) else 0),
+                        )
+                        return result
+
+                except Exception as e:
+                    last_error = e
+                    if isinstance(e, aiohttp.ClientError) or "ssl" in str(e).lower() or "connect" in str(e).lower():
+                        self._reset_session()
+                    # 一旦已向调用方推送过 token/reasoning，禁止整轮重发以免重复拼接；
+                    # 明确不可重试的 4xx 客户端错误（400/401/403/404/422）直接抛出不盲等
+                    err_str = str(e)
+                    non_retryable_4xx = any(f"error {code}:" in err_str for code in (400, 401, 403, 404, 422))
+                    if emitted_any or non_retryable_4xx:
+                        break
+                    if attempt < max_retries:
+                        # 503 服务繁忙：使用更长退避 (5s, 15s, 30s)
+                        is_service_busy = "503" in err_str
+                        if is_service_busy:
+                            await asyncio.sleep(min(5 * (3 ** (attempt - 1)), 60))
+                        else:
+                            await asyncio.sleep(2 ** attempt)
+                        continue
+                    break
+
+            raise last_error or Exception("Stream chat failed after all retries")
+
+# @link:block FnInfraModelLargeModelClientParseGeminiStream_7c31a2 = Structure
+    async def _parse_gemini_stream(
+        self, response: aiohttp.ClientResponse, on_token: Optional[Callable],
+        on_reasoning: Optional[Callable] = None,
+    ) -> ChatResponse:
+        """解析 Gemini 原生 SSE 流（:streamGenerateContent?alt=sse）。"""
+        text_parts: List[str] = []
+        reasoning_parts: List[str] = []
+        tool_calls: List[ToolCall] = []
+        finish_reason = "stop"
+
+        async for raw_line in response.content:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line or line.startswith(":"):
+                continue
+            chunk = self._provider.parse_stream_line(line)
+            if not chunk:
+                continue
+            text = chunk.get("content") or ""
+            if text:
+                text_parts.append(text)
+                if on_token:
+                    on_token(text)
+            reasoning = chunk.get("reasoning_content") or ""
+            if reasoning:
+                reasoning_parts.append(reasoning)
+                if on_reasoning:
+                    on_reasoning(reasoning)
+            for tc in (chunk.get("tool_calls") or []):
+                tool_calls.append(ToolCall(
+                    id=tc.get("id", ""), name=tc.get("name", ""),
+                    arguments=tc.get("arguments", "{}"),
+                ))
+            fin = chunk.get("finish_reason")
+            if fin and fin != "stop":
+                finish_reason = fin
+
+        return ChatResponse(
+            message=ChatMessage(
+                role="assistant",
+                content="".join(text_parts) if text_parts else None,
+                tool_calls=tool_calls or None,
+                reasoning_content="".join(reasoning_parts) if reasoning_parts else None,
+            ),
+            finish_reason=finish_reason,
+        )
 
 # @link:block FnInfraModelLargeModelClientParseOpenaiStream_f03629 = Structure
     async def _parse_openai_stream(
@@ -444,6 +632,7 @@ class LargeModelClient(BaseModelClient):
         # tool_calls 累积: index -> {id, name, arguments_parts}
         tc_accum: Dict[int, Dict] = {}
         finish_reason = "stop"
+        stream_usage: Optional[Dict[str, Any]] = None
 
         async for raw_line in response.content:
             line = raw_line.decode("utf-8", errors="replace").strip()
@@ -458,10 +647,13 @@ class LargeModelClient(BaseModelClient):
                 except json.JSONDecodeError:
                     continue
 
+                if isinstance(chunk.get("usage"), dict):
+                    stream_usage = chunk["usage"]
+
                 choices = chunk.get("choices", [])
                 if not choices:
                     continue
-                delta = choices[0].get("delta", {})
+                delta = choices[0].get("delta") or {}
                 fr = choices[0].get("finish_reason")
                 if fr:
                     finish_reason = "tool_calls" if fr == "tool_calls" else ("length" if fr == "length" else "stop")
@@ -491,7 +683,7 @@ class LargeModelClient(BaseModelClient):
                         tc_accum[idx] = {"id": "", "name": "", "arguments_parts": []}
                     if tc_delta.get("id"):
                         tc_accum[idx]["id"] = tc_delta["id"]
-                    func = tc_delta.get("function", {})
+                    func = tc_delta.get("function") or {}
                     if func.get("name"):
                         tc_accum[idx]["name"] = func["name"]
                     if func.get("arguments"):
@@ -506,7 +698,7 @@ class LargeModelClient(BaseModelClient):
                 tool_calls.append(ToolCall(
                     id=tc["id"],
                     name=tc["name"],
-                    arguments="".join(tc["arguments_parts"]),
+                    arguments="".join(tc["arguments_parts"]) or "{}",
                 ))
 
         full_text = "".join(text_parts) if text_parts else None
@@ -519,6 +711,7 @@ class LargeModelClient(BaseModelClient):
                 reasoning_content=reasoning_full,
             ),
             finish_reason=finish_reason,
+            usage=stream_usage,
         )
 
 # @link:block FnInfraModelLargeModelClientParseAnthropicStream_350b7e = Structure
@@ -532,6 +725,7 @@ class LargeModelClient(BaseModelClient):
         tool_calls_list: List[ToolCall] = []
         current_tool: Optional[Dict] = None
         finish_reason = "stop"
+        stream_usage: Dict[str, Any] = {}
 
         async for raw_line in response.content:
             line = raw_line.decode("utf-8", errors="replace").strip()
@@ -549,7 +743,11 @@ class LargeModelClient(BaseModelClient):
 
                 event_type = data.get("type", "")
 
-                if event_type == "content_block_start":
+                if event_type == "message_start":
+                    msg_usage = (data.get("message") or {}).get("usage")
+                    if isinstance(msg_usage, dict):
+                        stream_usage.update(msg_usage)
+                elif event_type == "content_block_start":
                     block = data.get("content_block", {})
                     if block.get("type") == "tool_use":
                         current_tool = {"id": block.get("id", ""), "name": block.get("name", ""), "input_parts": []}
@@ -584,6 +782,9 @@ class LargeModelClient(BaseModelClient):
                         ))
                         current_tool = None
                 elif event_type == "message_delta":
+                    delta_usage = data.get("usage")
+                    if isinstance(delta_usage, dict):
+                        stream_usage.update(delta_usage)
                     stop = data.get("delta", {}).get("stop_reason", "")
                     if stop == "tool_use":
                         finish_reason = "tool_calls"
@@ -591,12 +792,15 @@ class LargeModelClient(BaseModelClient):
                         finish_reason = "length"
 
         full_text = "".join(text_parts) if text_parts else None
+        reasoning_full = "".join(reasoning_parts) if reasoning_parts else None
         return ChatResponse(
             message=ChatMessage(
                 role="assistant", content=full_text,
                 tool_calls=tool_calls_list if tool_calls_list else None,
+                reasoning_content=reasoning_full,
             ),
             finish_reason=finish_reason,
+            usage=stream_usage or None,
         )
 
 # @link:block FnInfraModelLargeModelClientParseDashscopeStream_500cba = Structure
@@ -675,24 +879,56 @@ class LargeModelClient(BaseModelClient):
                 turn_images = get_turn_images()
                 if turn_images:
                     clear_turn_images()
-        except Exception:
+                    if not getattr(settings, "LARGE_MODEL_ENABLE_IMAGE", True):
+                        turn_images = None
+        except Exception as e:
+            # 读取/清理失败会让用户本轮图片静默丢失，或残留到下一轮
+            logger.warning(f"[large_model_client] 回合图片读取/清理失败，本轮不带图: {e}", exc_info=True)
             turn_images = None
 
         for m in messages:
-            # Anthropic: tool 结果用 user + tool_result block
+            # Anthropic: 同一轮并发多个 tool 结果必须合并到紧随 assistant 后的单个 user 消息中，否则报 400
             if m.role == "tool" and fmt == "anthropic":
-                result.append({
-                    "role": "user",
-                    "content": [{
-                        "type": "tool_result",
-                        "tool_use_id": m.tool_call_id or "",
-                        "content": m.content or "",
-                    }],
-                })
+                block = {
+                    "type": "tool_result",
+                    "tool_use_id": m.tool_call_id or "",
+                    "content": m.content or "",
+                }
+                if (
+                    result
+                    and result[-1].get("role") == "user"
+                    and isinstance(result[-1].get("content"), list)
+                    and result[-1]["content"]
+                    and isinstance(result[-1]["content"][0], dict)
+                    and result[-1]["content"][0].get("type") == "tool_result"
+                ):
+                    result[-1]["content"].append(block)
+                else:
+                    result.append({"role": "user", "content": [block]})
                 continue
 
             msg: Dict[str, Any] = {"role": m.role}
-            if m.content is not None:
+            msg_images = getattr(m, "images", None)
+            if msg_images and m.role == "user":
+                if fmt == "anthropic":
+                    img_blocks: List[Dict[str, Any]] = []
+                    if m.content:
+                        img_blocks.append({"type": "text", "text": m.content})
+                    for img in msg_images:
+                        media, b64 = self._parse_image_dataurl(img)
+                        img_blocks.append({
+                            "type": "image",
+                            "source": {"type": "base64", "media_type": media, "data": b64},
+                        })
+                    msg["content"] = img_blocks
+                else:
+                    img_blocks = []
+                    if m.content:
+                        img_blocks.append({"type": "text", "text": m.content})
+                    for img in msg_images:
+                        img_blocks.append({"type": "image_url", "image_url": {"url": img}})
+                    msg["content"] = img_blocks
+            elif m.content is not None:
                 msg["content"] = m.content
 
             # OpenAI 格式支持 assistant.name（发言者身份名）——多 agent 历史里
@@ -800,8 +1036,8 @@ class LargeModelClient(BaseModelClient):
         """
         fmt = self._api_format
 
-        # ── OpenAI / Anthropic 格式：由 Provider 统一解析 ──
-        if fmt in ("openai", "anthropic"):
+        # ── OpenAI / Anthropic / Gemini 格式：由 Provider 统一解析 ──
+        if fmt in ("openai", "anthropic", "gemini"):
             parsed = self._provider.parse_response(data)
             tool_calls_raw = parsed.get("tool_calls")
             tool_calls = None
@@ -913,7 +1149,7 @@ class LargeModelClient(BaseModelClient):
                             ]
                             text_content = ""
             except Exception as e:
-                logger.debug(f"工具调用文本解析失败，回退纯文本: {e}")
+                logger.warning(f"工具调用文本解析失败，回退纯文本（工具调用丢失）: {e}\n片段={text_content[:200]!r}")
 
         return ChatResponse(
             message=ChatMessage(

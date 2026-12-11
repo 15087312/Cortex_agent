@@ -73,6 +73,8 @@ class SessionGraphStore:
                 self._touch_edge(edges, "__user__", model_id, "呼唤", ts, "")
                 self._touch_edge(edges, model_id, "__user__", "回复", ts, content)
 
+            self._trim_graph(g)  # 容量保护：长会话按 last_ts 淘汰最旧节点/边
+
 # @link:block FnModulesThinkingSessionGraphTouchEdge_4980e7 = Structure
     @staticmethod
     def _touch_edge(edges: dict, frm: str, to: str, etype: str, ts: float, content: str) -> None:
@@ -86,6 +88,28 @@ class SessionGraphStore:
             e["last_content"] = str(content)[:100]
         if ts:
             e["last_ts"] = ts
+
+    @staticmethod
+    def _trim_graph(g: dict) -> None:
+        """按 last_ts 淘汰最旧的边/节点，防止长会话图谱与 metadata 快照无界增长。
+
+        先裁边再裁节点；被裁掉节点的关联边一并移除，避免出现悬空边。
+        """
+        edges = g["edges"]
+        nodes = g["nodes"]
+        if len(edges) > _MAX_EDGES:
+            drop = sorted(edges, key=lambda k: (edges[k].get("last_ts") or 0))[: len(edges) - _MAX_EDGES]
+            for key in drop:
+                edges.pop(key, None)
+        if len(nodes) > _MAX_NODES:
+            drop_nodes = sorted(nodes, key=lambda k: (nodes[k].get("last_ts") or 0))[: len(nodes) - _MAX_NODES]
+            for nid in drop_nodes:
+                nodes.pop(nid, None)
+                for key in [k for k, e in edges.items()
+                            if e.get("from") == nid or e.get("to") == nid]:
+                    edges.pop(key, None)
+        if len(nodes) > _MAX_NODES or len(edges) > _MAX_EDGES:
+            logger.debug("[会话图谱] 裁剪后仍超上限，检查 last_ts 数据")
 
     # ── 查询 ──────────────────────────────────────────────────────────
 
@@ -127,6 +151,7 @@ class SessionGraphStore:
                 if isinstance(e, dict) and e.get("from") and e.get("to"):
                     key = f"{e['from']}|{e['to']}|{e.get('type', '')}"
                     g["edges"][key] = e
+            self._trim_graph(g)  # 旧快照可能来自无上限的版本，恢复时同样裁剪
             self._graphs[session_id] = g
 
 

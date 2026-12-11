@@ -145,19 +145,18 @@ def test_collect_expert_progress_empty(monkeypatch):
 def test_emit_streaming_content(monkeypatch):
     r = _runner()
     import modules.thinking.communication.message_bus as mb
-    bus = MagicMock()
-    sent = []
-    async def fake_broadcast(msg):
-        sent.append(msg)
-    bus.broadcast = fake_broadcast
+    from modules.thinking.communication.message_bus import ModelMessageBus
+
+    # 真总线：_broadcast_history 是生产真实落点，假 broadcast 只能证明"调过"
+    bus = ModelMessageBus()
     monkeypatch.setattr(mb, "get_message_bus", lambda: bus)
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     loop.run_until_complete(loop.create_task(_emit(r)))
     loop.close()
-    # 断言广播消息真实携带流式增量内容（此前只收集未断言）
-    assert sent, "流式增量必须被广播"
-    msg = sent[0]
+    # 断言真广播历史里确实有这条流式增量
+    assert len(bus._broadcast_history) == 1, "流式增量必须真被广播"
+    msg = bus._broadcast_history[0]
     c = msg.content
     assert c["entry_type"] == "streaming_delta"
     assert c["content"] == "增量"
@@ -174,23 +173,21 @@ async def _emit(r):
 def test_emit_streaming_no_loop(monkeypatch):
     r = _runner()
     import modules.thinking.communication.message_bus as mb
-    bus = MagicMock()
-    bus.broadcast = MagicMock(side_effect=RuntimeError)
+    from modules.thinking.communication.message_bus import ModelMessageBus
+
+    bus = ModelMessageBus()
     monkeypatch.setattr(mb, "get_message_bus", lambda: bus)
     r._emit_streaming_content("x", 1)  # 无 running loop 时安全
+    assert list(bus._broadcast_history) == [], "无 loop 不应真广播"
 
 
 async def test_emit_streaming_throttles_and_aggregates(monkeypatch):
     """窗口内多次增量合并成一条广播（防 1 秒刷 25 条），尾部内容不丢。"""
     r = _runner()
     import modules.thinking.communication.message_bus as mb
-    sent = []
+    from modules.thinking.communication.message_bus import ModelMessageBus
 
-    async def fake_broadcast(msg):
-        sent.append(msg)
-
-    bus = MagicMock()
-    bus.broadcast = fake_broadcast
+    bus = ModelMessageBus()
     monkeypatch.setattr(mb, "get_message_bus", lambda: bus)
 
     # 惰性初始化节流状态（_runner 用 __new__ 构造，未走 __init__）
@@ -204,12 +201,12 @@ async def test_emit_streaming_throttles_and_aggregates(monkeypatch):
         r._emit_streaming_content(piece, 1)
     await asyncio.sleep(0)
     # 窗口内不应立即广播多次
-    assert len(sent) == 0, "窗口内的增量应先聚合"
+    assert len(bus._broadcast_history) == 0, "窗口内的增量应先聚合"
     # 手动 flush（模拟定时器/结束补发）→ 合并成一条，内容完整
     r._flush_streaming_broadcast()
     await asyncio.sleep(0)
-    assert len(sent) == 1, "聚合后只广播一条"
-    assert sent[0].content["content"] == "abcde"
+    assert len(bus._broadcast_history) == 1, "聚合后只广播一条"
+    assert bus._broadcast_history[0].content["content"] == "abcde"
 
 
 def test_save_partial_result_no_thinker():
@@ -245,7 +242,6 @@ def test_run_task_cleanup(monkeypatch):
     async def fake_loop():
         return None
     r._think_loop = fake_loop
-    r._get_runtime_expert_class = lambda role: None
     import asyncio
     asyncio.run(r._run_task())
     assert r._running is False
@@ -259,7 +255,6 @@ def test_run_task_error_status(monkeypatch):
     async def bad_loop():
         raise RuntimeError("崩溃")
     r._think_loop = bad_loop
-    r._get_runtime_expert_class = lambda role: None
     import asyncio
     asyncio.run(r._run_task())
     assert r._status == "error"
@@ -273,7 +268,6 @@ def test_run_task_cancelled(monkeypatch):
     async def cancel_loop():
         raise asyncio.CancelledError()
     r._think_loop = cancel_loop
-    r._get_runtime_expert_class = lambda role: None
     import asyncio
     asyncio.run(r._run_task())
     assert r._status == "completed"
@@ -291,18 +285,10 @@ def test_run_task_manager_cleanup(monkeypatch):
     async def fake_loop():
         return None
     r._think_loop = fake_loop
-    r._get_runtime_expert_class = lambda role: None
     import asyncio
     asyncio.run(r._run_task())
     assert "large_primary" not in mgr._runners
     assert mgr._count_by_tier["large"] == 0
-
-
-def test_get_runtime_expert_class(monkeypatch):
-    import modules.thinking.runtime_expert as re_mod
-    fake = MagicMock()
-    monkeypatch.setattr(re_mod, "get_runtime_expert_class", lambda role: fake)
-    assert ModelRunner._get_runtime_expert_class("code_writer") is fake
 
 
 def test_think_loop_expert_single_round(monkeypatch):
@@ -675,8 +661,6 @@ def test_write_final_result_expert(monkeypatch):
     r._thinker = thinker
     bb = MagicMock()
     r.blackboard = bb
-    import modules.thinking.api_stream as stream_mod
-    monkeypatch.setattr(stream_mod, "_post_task_extraction_helper", AsyncMock())
     import asyncio
     asyncio.run(r._write_final_result())
     bb.add_observation.assert_called_once_with(

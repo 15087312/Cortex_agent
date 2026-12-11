@@ -8,6 +8,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from utils.logger import get_logger
+
+logger = get_logger(__name__)
+
 
 CONTINUE_THINKING_TOOL = {
     "type": "function",
@@ -531,18 +535,25 @@ SET_MEMORY_FOCUS_TOOL = {
     "function": {
         "name": "set_memory_focus",
         "description": (
-            "设置当前任务的记忆检索配比。按主题分配检索权重，"
-            "后续 prompt 中的历史事件会按此比例从各主题检索。"
-            "例如 coding=0.7, architecture=0.2, experience=0.1"
-            "会在 prompt 中注入 70% 编码相关的记忆、20% 架构、10% 经验。"
+            "设置当前任务的记忆检索配比。按主题分配检索权重，后续每轮 prompt 中的"
+            "历史事件会按此比例从各主题检索：权重决定每个主题分到的记忆条数（不是给相关性分数打折）。"
+            "例如 coding=0.7, architecture=0.2, experience=0.1 会按约 7:2:1 条数注入三个主题的历史事件。"
+            "mix 传空对象或 reset=true 可清除焦点，恢复普通检索。"
+            "注意：焦点持续到本任务结束，会对后续每轮增加少量检索开销。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "mix": {
                     "type": "object",
-                    "description": "主题及其权重，如 {\"coding\": 0.7, \"architecture\": 0.2}",
-                    "additionalProperties": {"type": "number"},
+                    "description": "主题及其权重，如 {\"coding\": 0.7, \"architecture\": 0.2}；权重需在 0~1 之间，最多 5 个主题，传空对象表示清除焦点",
+                    "additionalProperties": {"type": "number", "minimum": 0, "maximum": 1},
+                    "minProperties": 0,
+                    "maxProperties": 5,
+                },
+                "reset": {
+                    "type": "boolean",
+                    "description": "可选，true 表示清除当前记忆焦点（此时 mix 可传空对象）",
                 },
             },
             "required": ["mix"],
@@ -651,6 +662,7 @@ _CONTROL_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
     "read_context": READ_CONTEXT_TOOL,
     "narrow_my_tools": NARROW_MY_TOOLS_TOOL,
     "reset_my_tools": RESET_MY_TOOLS_TOOL,
+    "set_memory_focus": SET_MEMORY_FOCUS_TOOL,
 }
 
 
@@ -666,8 +678,8 @@ def _register_control_tools_port() -> None:
     try:
         from infra import ports as _ports
         _ports.register("thinking.control_tools", _ControlToolsProvider())
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning(f"端口注册失败 thinking.control_tools: {e}", exc_info=True)
 
 
 _register_control_tools_port()

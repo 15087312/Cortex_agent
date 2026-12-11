@@ -38,6 +38,13 @@ def split_speech(text: str) -> Tuple[str, str]:
         _SAY_RE.sub(r"\1", m.group(1)).strip()
         for m in _SAY_RE.finditer(raw)
     ]
+    # 兼容因 max_output_tokens 截断导致未闭合的 <say>... 尾巴，避免 TTS 完全静默
+    rest = _SAY_RE.sub("", raw)
+    unclosed = re.search(r"<\s*say\s*>(.*)$", rest, re.S | re.I)
+    if unclosed:
+        tail = _SAY_TAG_RE.sub("", unclosed.group(1)).strip()
+        if tail:
+            spoken_parts.append(tail)
     spoken = " ".join(p for p in spoken_parts if p).strip()
     visible = _SAY_TAG_RE.sub("", raw).strip()
     visible = re.sub(r"\n{3,}", "\n\n", visible)

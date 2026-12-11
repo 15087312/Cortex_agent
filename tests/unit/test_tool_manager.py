@@ -187,22 +187,6 @@ def test_call_tool_sync_delegates(manager, mcp_service):
     assert req.source == "sync"
 
 
-# ── call_from_json ──────────────────────────────────────────────────────────
-
-def test_call_from_json_routes(manager, monkeypatch):
-    fake = MagicMock(return_value={"success": True, "result": "ok", "error": None})
-    monkeypatch.setattr(manager, "call_tool_sync", fake)
-    out = manager.call_from_json('{"tool": "add", "params": {"a": 1}}', caller_role="expert")
-    assert out["tool"] == "add"
-    assert out["source"] == "json"
-    fake.assert_called_once_with("add", {"a": 1}, caller_role="expert")
-
-
-def test_call_from_json_no_tool(manager):
-    out = manager.call_from_json("no tool here")
-    assert out == {"success": True, "tool": "none", "result": None, "error": None}
-
-
 # ── 事件历史 ────────────────────────────────────────────────────────────────
 
 def test_get_tool_events_filters(manager):

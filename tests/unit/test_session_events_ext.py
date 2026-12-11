@@ -4,6 +4,7 @@
 seq 冲突的一次重试与重试仍失败、append_envelope 的非 dict data 与落库失败降级、
 clear 失败返回 0、_loads 兼容、全局单例。
 """
+import json
 import threading
 
 import pytest
@@ -41,7 +42,9 @@ def test_oversized_data_is_truncated(repo):
     with repo._session() as s:
         raw = s.query(se.SessionEvent).filter(se.SessionEvent.session_id == "s1").one()
         stored_len = len(raw.data_json)
-    assert stored_len == se._MAX_DATA_CHARS
+        parsed = json.loads(raw.data_json)
+    assert stored_len <= se._MAX_DATA_CHARS
+    assert parsed.get("_truncated") is True
 
 
 def test_non_dict_envelope_data_is_wrapped(repo):

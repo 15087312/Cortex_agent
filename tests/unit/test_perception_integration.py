@@ -49,45 +49,38 @@ class TestEventBusToIntegrator:
         assert args.payload["change_ratio"] == 0.15
 
     def test_attention_items_populated(self):
-        """收到事件后 pool 中新增条目"""
+        """收到事件后 pool 中新增条目（SCREEN_DIFF 是内部触发信号，不进池）"""
         self.integrator._on_perception_event(
             PerceptionEvent(
-                event_type=PerceptionEventType.SCREEN_DIFF,
-                source="screen_diff_mcp",
-                payload={"change_ratio": 0.15, "changed_regions": []},
+                event_type=PerceptionEventType.SCREEN_WINDOW,
+                source="window_detector",
+                payload={"app_name": "Terminal", "window_title": "bash"},
             )
         )
         assert len(self.integrator.pool._items) >= 1
         item = self.integrator.pool._items[-1]
-        assert "变化" in item["description"]
+        assert "当前窗口" in item["description"]
 
-    def test_attention_items_dedup(self):
-        """相同描述不重复添加（MD5 hash 去重）"""
+    def test_repeated_events_all_added(self):
+        """相同描述逐条保留（取消去重后 AI 才能数出连续次数）"""
         for i in range(5):
             self.integrator._on_perception_event(
                 PerceptionEvent(
-                    event_type=PerceptionEventType.SCREEN_DIFF,
-                    source="screen_diff_mcp",
-                    payload={
-                        "change_ratio": 0.1,
-                        "changed_regions": [],
-                    },
+                    event_type=PerceptionEventType.SCREEN_WINDOW,
+                    source="window_detector",
+                    payload={"app_name": "Terminal", "window_title": "bash"},
                 )
             )
-        # 相同的 description 只应该添加一次
-        assert len(self.integrator.pool._items) == 1
+        assert len(self.integrator.pool._items) == 5
 
     def test_different_descriptions_all_added(self):
         """不同描述的变化事件各自添加"""
-        for ratio in [0.1, 0.25, 0.50]:
+        for title in ["bash", "zsh", "fish"]:
             self.integrator._on_perception_event(
                 PerceptionEvent(
-                    event_type=PerceptionEventType.SCREEN_DIFF,
-                    source="screen_diff_mcp",
-                    payload={
-                        "change_ratio": ratio,
-                        "changed_regions": [],
-                    },
+                    event_type=PerceptionEventType.SCREEN_WINDOW,
+                    source="window_detector",
+                    payload={"app_name": "Terminal", "window_title": title},
                 )
             )
         assert len(self.integrator.pool._items) == 3
@@ -155,23 +148,20 @@ class TestEventBusToIntegrator:
         summary = self.integrator.pool.snapshot().content
         assert summary.startswith("【窗口状态】")
 
-    def test_description_contains_screen_and_change_keywords(self):
-        """SCREEN_DIFF 事件生成的描述必须包含"屏幕"和"变化"关键词"""
+    def test_description_contains_window_keywords(self):
+        """窗口事件描述包含应用名（SCREEN_DIFF 不再进 AI 感知池）"""
         self.integrator._on_perception_event(
             PerceptionEvent(
-                event_type=PerceptionEventType.SCREEN_DIFF,
-                source="screen_diff_mcp",
+                event_type=PerceptionEventType.SCREEN_WINDOW,
+                source="window_detector",
                 importance=0.6,
-                payload={
-                    "change_ratio": 0.15,
-                    "changed_regions": [{"x": 10, "y": 20, "w": 200, "h": 100}],
-                },
+                payload={"app_name": "Terminal", "window_title": "bash"},
             )
         )
         assert len(self.integrator.pool._items) == 1
         desc = self.integrator.pool._items[0]["description"]
-        assert "屏幕" in desc
-        assert "变化" in desc
+        assert "窗口" in desc
+        assert "Terminal" in desc
 
     def test_window_summary_includes_app_name(self):
         """SCREEN_WINDOW 事件的摘要应在【窗口状态】区域出现 app_name"""

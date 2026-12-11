@@ -1,28 +1,41 @@
+# Cortex Agent — 统一纯后端 Headless API Compose 配置（60 秒一键评审）
+# 启动: docker compose up -d
+# 健康检查: curl http://127.0.0.1:8080/health
+# Agent Card: curl http://127.0.0.1:8080/.well-known/agent.json
+# Trace 列表: curl http://127.0.0.1:8080/observability/traces
 services:
   app:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: ai_backend
+    image: cortex-agent-backend:latest
+    container_name: cortex_agent_backend
     restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
     environment:
       - PYTHONUNBUFFERED=1
-      - APP_ENV=production
-      - LOG_LEVEL=INFO
-      # 容器内必须监听 0.0.0.0（docker-proxy 从容器 eth0 转发）；宿主机已用 127.0.0.1 限制外部访问
+      - APP_ENV=${APP_ENV:-production}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
       - SERVER_HOST=0.0.0.0
-      # API keys — override via .env or set here
+      - DESKTOP_PET_ENABLED=${DESKTOP_PET_ENABLED:-false}
+      - AUTH_FAIL_CLOSED=${AUTH_FAIL_CLOSED:-false}
+      - PLUGIN_AUTHORING_HTTP_ENABLED=${PLUGIN_AUTHORING_HTTP_ENABLED:-false}
+      - OBSERVABILITY_TRACE_ENABLED=${OBSERVABILITY_TRACE_ENABLED:-true}
+      - PROMPT_CACHE_PREFIX_STABLE=${PROMPT_CACHE_PREFIX_STABLE:-true}
+      - OBSERVATION_MASKING_ENABLED=${OBSERVATION_MASKING_ENABLED:-true}
       - LARGE_MODEL_API_KEY=${LARGE_MODEL_API_KEY:-}
-      - LARGE_MODEL_API_URL=https://api.deepseek.com/v1/chat/completions
-      - LARGE_MODEL_NAME=deepseek-v4-flash
+      - LARGE_MODEL_API_URL=${LARGE_MODEL_API_URL:-https://openrouter.ai/api/v1}
+      - LARGE_MODEL_NAME=${LARGE_MODEL_NAME:-deepseek/deepseek-v4.1-flash}
       - MEDIUM_MODEL_API_KEY=${MEDIUM_MODEL_API_KEY:-}
-      - MEDIUM_MODEL_API_URL=https://api.deepseek.com/v1/chat/completions
-      - MEDIUM_MODEL_NAME=deepseek-v4-flash
+      - MEDIUM_MODEL_API_URL=${MEDIUM_MODEL_API_URL:-https://openrouter.ai/api/v1}
+      - MEDIUM_MODEL_NAME=${MEDIUM_MODEL_NAME:-deepseek/deepseek-v4.1-flash}
       - SMALL_MODEL_API_KEY=${SMALL_MODEL_API_KEY:-}
-      - SMALL_MODEL_API_URL=https://api.deepseek.com/v1/chat/completions
-      - SMALL_MODEL_NAME=deepseek-v4-flash
+      - SMALL_MODEL_API_URL=${SMALL_MODEL_API_URL:-https://openrouter.ai/api/v1}
+      - SMALL_MODEL_NAME=${SMALL_MODEL_NAME:-deepseek/deepseek-v4.1-flash}
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${BACKEND_PORT:-8080}:8080"
     volumes:
       - ./data:/app/data
       - ./logs:/app/logs
@@ -30,9 +43,9 @@ services:
       resources:
         limits:
           memory: 4G
-          cpus: '2.0'
+          cpus: "2.0"
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      test: ["CMD", "curl", "-sf", "http://localhost:8080/health"]
       interval: 30s
       timeout: 10s
       retries: 3

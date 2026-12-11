@@ -4,7 +4,6 @@ from unittest.mock import MagicMock, patch
 from modules.perception.screen.context import ScreenContext, UIElement
 from modules.perception.screen.router import DetectorRouter, get_detector_router
 from modules.perception.detectors.touchpoint_detector import TouchpointDetector
-from modules.perception.detectors.ocr_detector import OCRDetector
 from modules.perception.setup import PerceptionSystem, get_perception_system
 
 
@@ -52,28 +51,6 @@ def test_touchpoint_is_electron_missing():
     assert TouchpointDetector._is_electron_app("/nonexistent") is False
 
 
-def test_ocr_detector_type_and_available(monkeypatch):
-    import sys
-    import types
-    d = OCRDetector()
-    assert d.detector_type == "ocr"
-    # 不真实加载 onnxruntime：RapidOCR() 初始化会起 17 个线程池线程，
-    # 与 GIL 交互在测试进程中偶发死锁（整个 suite 随机挂起）。用假模块测两个分支。
-    monkeypatch.setitem(sys.modules, "rapidocr_onnxruntime", None)
-    assert d.is_available() is False
-    fake = types.ModuleType("rapidocr_onnxruntime")
-    fake.RapidOCR = object
-    monkeypatch.setitem(sys.modules, "rapidocr_onnxruntime", fake)
-    assert d.is_available() is True
-
-
-def test_ocr_start_requires_available():
-    d = OCRDetector()
-    with patch.object(d, "is_available", return_value=False):
-        d.start(event_bus=MagicMock())
-        assert d._running is False
-
-
 def test_perception_system_status_empty():
     ps = PerceptionSystem.__new__(PerceptionSystem)
     ps._started = False
@@ -90,6 +67,7 @@ def test_perception_system_status_empty():
 def test_perception_system_start_stop_idempotent():
     ps = PerceptionSystem.__new__(PerceptionSystem)
     ps._started = False
+    ps.voice_detector = None
     ps.ocr_detector = None
     ps._window_detector_thread = None
     ps.world_state = None
@@ -121,14 +99,13 @@ def test_setup_full_flow(monkeypatch):
 
     ps = PerceptionSystem()
     ps._setup_window_detector = MagicMock()
-    ps._setup_ocr_detector = MagicMock()
     ps.setup(voice_enabled=False)
     assert ps.event_bus is bus
     assert ps.world_state is ws
     assert ps.voice_detector is None
     assert not hasattr(ps, "pet_engine")  # 桌宠已迁出感知装配层
     ps._setup_window_detector.assert_called_once()
-    ps._setup_ocr_detector.assert_called_once()
+    assert ps.get_status()["ocr_detector_available"] is False
 
 
 
@@ -171,30 +148,3 @@ def test_setup_window_detector_real_impl_exception(monkeypatch):
     ps = PerceptionSystem()
     ps._setup_window_detector()
     assert ps.window_detector is None
-
-
-def test_setup_ocr_detector_real_impl_available(monkeypatch):
-    """_setup_ocr_detector 真实控制流：OCR 可用 → start"""
-    from modules.perception.setup import PerceptionSystem
-    import modules.perception.detectors.ocr_detector as ocr_mod
-
-    fake = MagicMock()
-    fake.is_available.return_value = True
-    monkeypatch.setattr(ocr_mod, "OCRDetector", lambda **kw: fake)
-
-    ps = PerceptionSystem()  # 真实 __init__
-    ps.event_bus = MagicMock()
-    ps._setup_ocr_detector()
-    assert ps.ocr_detector is fake
-    fake.start.assert_called_once_with(event_bus=ps.event_bus)
-
-
-def test_setup_ocr_detector_real_impl_unavailable(monkeypatch):
-    from modules.perception.setup import PerceptionSystem
-    import modules.perception.detectors.ocr_detector as ocr_mod
-    fake = MagicMock()
-    fake.is_available.return_value = False
-    monkeypatch.setattr(ocr_mod, "OCRDetector", lambda **kw: fake)
-    ps = PerceptionSystem()
-    ps._setup_ocr_detector()
-    assert ps.ocr_detector is None

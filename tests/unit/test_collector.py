@@ -24,10 +24,6 @@ def test_registry_get_and_update():
     info = r.get_module("thinking")
     assert info is not None
     assert len(r.get_all_modules()) == len(r.modules)
-    r.update_status("thinking", "healthy", {"extra": 1})
-    assert r.modules["thinking"].status == "healthy"
-    assert r.modules["thinking"].info == {"extra": 1}
-    r.update_status("不存在", "healthy")  # 不影响
 
 
 def test_status_collector_collect_all():

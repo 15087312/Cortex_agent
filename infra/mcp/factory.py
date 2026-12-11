@@ -18,6 +18,7 @@ _service: Optional[MCPToolService] = None
 _manager: Optional[MCPServerManager] = None
 _service_lock = threading.Lock()
 _manager_lock = threading.Lock()
+_startup_tasks: set[asyncio.Task] = set()
 
 
 # @link:block get_server_manager_Emit = Emit
@@ -81,28 +82,42 @@ def _default_mcp_tool_service() -> MCPToolService:
                     executor=executor,
                     permission=AllowAllToolPermission(),
                 )
-                # 异步启动 MCP server 连接
+                # 仅在已运行的持久事件循环上调度 MCP 启动，保留强引用避免 Task 被 GC；
+                # 无运行循环时绝不调用 asyncio.run()（临时循环结束即关闭会导致所有 transport 绑定到死循环）
                 try:
-                    try:
-                        asyncio.create_task(server_mgr.start_all())
-                    except RuntimeError:
-                        asyncio.run(server_mgr.start_all())
+                    task = asyncio.create_task(server_mgr.start_all())
+                    _startup_tasks.add(task)
+                    if hasattr(task, "add_done_callback"):
+                        task.add_done_callback(_startup_tasks.discard)
+                except RuntimeError:
+                    logger.debug("[MCP] 当前无运行事件循环，延后至异步入口/lifespan 启动 MCP server 连接")
                 except Exception as e:
                     logger.warning(f"[MCP] 启动 server 连接失败 (非致命): {e}")
     return _service
 
 
-# @link:block FnInfraMcpFactoryShutdownMcp_21ce33 = Structure
-def shutdown_mcp():
-    """关闭所有 MCP 连接（服务关闭时调用）"""
+async def shutdown_mcp_async() -> None:
+    """在 lifespan 中 await 的 MCP 收尾版本。
+
+    直接 await manager.shutdown()，避免在已运行的事件循环内开新 loop；
+    端口接管的 manager 不在 ``_manager`` 里时，也从端口取一次再关。
+    """
     global _service, _manager
+    manager = _manager
+    if manager is None:
+        try:
+            from infra.tool_manager.service_registry import get_capability
+            factory = get_capability("mcp_server_manager")
+            if factory is not None:
+                manager = factory()
+        except Exception as e:
+            logger.debug(f"[MCP] 端口取 manager 失败: {e}")
     try:
-        if _manager:
-            loop = asyncio.new_event_loop()
-            loop.run_until_complete(_manager.shutdown())
-            loop.close()
+        if manager is not None:
+            await manager.shutdown()
+            logger.info("[MCP] 连接已优雅关闭")
     except Exception as e:
-        logger.debug(f"[MCP] 关闭异常 (非致命): {e}")
+        logger.warning(f"[MCP] 关闭失败 (非致命): {e}")
     _service = None
     _manager = None
 

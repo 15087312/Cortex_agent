@@ -21,6 +21,7 @@ class PerceptionIntegrator:
         self._auto_monitoring = True
         self._context_injection_enabled = True
         self._sub_id: str = ""
+        self._file_source = None
         self.pool = PerceptionPool()
         logger.info("感知集成器初始化完成")
 
@@ -34,6 +35,13 @@ class PerceptionIntegrator:
                 ps.setup()
                 ps.start()
             self._subscribe_events()
+            # 文件变化源：轮询发布 file.change，经订阅进入感知池
+            try:
+                from modules.perception.difference.sources.file_source import get_file_change_source
+                self._file_source = get_file_change_source()
+                self._file_source.start()
+            except Exception as e:
+                logger.warning(f"[感知] 文件变化源启动失败（非致命）: {e}")
             logger.info("感知监控已启动，已订阅感知事件")
 
 # @link:block FnModulesPerceptionIntegrationSubscribeEvents_b65a3e = Structure
@@ -43,20 +51,33 @@ class PerceptionIntegrator:
             from modules.perception.events.types import PerceptionEventType
 
             event_bus = get_event_bus()
+            if not hasattr(self, "_sub_ids"):
+                self._sub_ids = []
+            # 防止重复订阅泄漏：先清理旧订阅
+            for old_id in list(self._sub_ids):
+                try:
+                    event_bus.unsubscribe(old_id)
+                except Exception:
+                    pass
+            self._sub_ids.clear()
+
             for event_type in [
-                PerceptionEventType.SCREEN_DIFF,
+                # SCREEN_DIFF 是触发屏幕检测的内部信号，不进 AI 感知池
                 PerceptionEventType.SCREEN_WINDOW,
                 PerceptionEventType.SCREEN_OCR,
                 PerceptionEventType.SPEECH_DETECTED,
+                PerceptionEventType.FILE_CHANGE,
                 PerceptionEventType.DIFFERENCE_DETECTED,
             ]:
                 try:
-                    event_bus.subscribe(event_type, self._on_perception_event)
-                except Exception as _swallowed_err:
-                    logger.debug(f"[_subscribe_events] ignored Exception: {_swallowed_err}")
-            logger.info("已订阅感知事件")
+                    sid = event_bus.subscribe(event_type, self._on_perception_event)
+                    if sid:
+                        self._sub_ids.append(sid)
+                except Exception as e:
+                    logger.warning(f"[感知] 订阅 {event_type} 失败，该事件流不可用: {e}", exc_info=True)
+            logger.info("已订阅感知事件（失败项见上方 warning）")
         except Exception as e:
-            logger.debug(f"订阅感知事件失败 (非致命): {e}")
+            logger.warning(f"感知事件总线不可用，集成器无法收到任何感知事件: {e}", exc_info=True)
 
 # @link:block FnModulesPerceptionIntegrationOnPerceptionEvent_7138cf = Structure
     def _on_perception_event(self, event) -> None:
@@ -69,21 +90,17 @@ class PerceptionIntegrator:
             if description:
                 self.pool.add(event_type, source, description, payload)
         except Exception as e:
-            logger.debug(f"处理感知事件异常 (非致命): {e}")
+            logger.warning(f"[感知] 处理事件失败，该事件未进入感知池: {e}", exc_info=True)
 
 # @link:block FnModulesPerceptionIntegrationFormatDescription_fcfae3 = Structure
     @staticmethod
     def _format_description(event_type: str, payload: Dict[str, Any]) -> str:
         try:
-            if event_type == "screen.diff":
-                ratio = payload.get("change_ratio", 0)
-                if ratio > 0.3:
-                    return f"屏幕大幅变化 ({ratio*100:.0f}% 面积)"
-                elif ratio > 0.1:
-                    return f"屏幕中等变化 ({ratio*100:.0f}% 面积)"
-                return f"屏幕小幅变化 ({ratio*100:.0f}% 面积)"
+            if event_type == "file.change":
+                # 文件变化源已经写好描述（含路径与变更类型）
+                return payload.get("description", "")[:200]
 
-            elif event_type == "screen.window":
+            if event_type == "screen.window":
                 app_name = payload.get("app_name", "")
                 window_title = payload.get("window_title", "")
                 prev_app = payload.get("prev_app", "")
@@ -109,9 +126,25 @@ class PerceptionIntegrator:
                 count = payload.get("element_count", 0)
                 return f"屏幕UI: {count}个元素" + (f", {desc}" if desc else "")
 
+            elif event_type == "screen.vision":
+                desc = payload.get("description", "")
+                return f"屏幕画面: {desc[:200]}" if desc else ""
+
             elif event_type == "speech.detected":
                 text = payload.get("text", "")
-                return f"语音: {text}" if text else ""
+                if not text:
+                    return ""
+                owner_verified = payload.get("owner_verified")
+                speaker_role = payload.get("speaker_role")
+                if owner_verified is False or (speaker_role is not None and speaker_role != "owner"):
+                    return ""
+                if owner_verified is not True:
+                    from modules.desktop_pet.voice.voice_policy import get_owner_status_sync
+                    has_owner, _, _ = get_owner_status_sync()
+                    if has_owner:
+                        return ""
+                speaker = (payload.get("speaker") or "").strip()
+                return f"语音 [{speaker}]: {text}" if speaker else f"语音: {text}"
 
             elif event_type == "difference.detected":
                 description = payload.get("description", "")
@@ -123,16 +156,29 @@ class PerceptionIntegrator:
 
 # @link:block FnModulesPerceptionIntegrationStop_6ed832 = Structure
     def stop(self) -> None:
+        if self._file_source is not None:
+            try:
+                self._file_source.stop()
+            except Exception as e:
+                logger.debug(f"[stop] 文件变化源停止失败: {e}")
+            self._file_source = None
         from modules.perception import get_perception_system
         ps = get_perception_system()
         ps.stop()
-        if self._sub_id:
+        sub_ids = list(getattr(self, "_sub_ids", []) or [])
+        if self._sub_id and self._sub_id not in sub_ids:
+            sub_ids.append(self._sub_id)
+        if sub_ids:
             try:
                 from modules.perception.events.bus import get_event_bus
-                get_event_bus().unsubscribe(self._sub_id)
-            except Exception as _swallowed_err:
-                logger.debug(f"[stop] ignored Exception: {_swallowed_err}")
+                bus = get_event_bus()
+                for sid in sub_ids:
+                    bus.unsubscribe(sid)
+            except Exception as e:
+                logger.warning(f"[stop] 注销感知事件订阅失败，旧回调可能残留: {e}")
             self._sub_id = ""
+            if hasattr(self, "_sub_ids"):
+                self._sub_ids.clear()
         logger.info("感知监控已停止")
 
 

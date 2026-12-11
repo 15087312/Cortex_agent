@@ -15,6 +15,7 @@ import SessionList from '@/components/SessionList.vue'
 import ModelSelector from '@/components/ModelSelector.vue'
 import ThinkingIndicator from '@/components/ThinkingIndicator.vue'
 import ThinkingStatusPanel from '@/components/ThinkingStatusPanel.vue'
+import ContextPanel from '@/components/ContextPanel.vue'
 import ToolCard from '@/components/tools/ToolCard.vue'
 import SessionSettings from '@/components/SessionSettings.vue'
 import Icon from '@/components/Icon.vue'
@@ -39,6 +40,17 @@ const todoDone = computed(() => todos.value.filter((t) => t.status === 'complete
 // session_projection(contextPressure) 恢复——两路都写 store，这里只读
 const contextTokens = computed(() => chat.contextTokens)
 const contextWindowSize = computed(() => chat.contextWindowSize)
+const showContext = ref(false)
+// 常驻的容量指示：处理中由 thinking_progress 更新，空闲时由 contextPressure 投影保留
+const contextPct = computed(() => {
+  const win = contextWindowSize.value || 0
+  if (!win || !contextTokens.value) return 0
+  return Math.max(0, Math.min(100, Math.round((contextTokens.value / win) * 100)))
+})
+// 有用量但占比 <0.5% 时四舍五入会得到 0%，显示为 0% 是误导
+const contextPctLabel = computed(() =>
+  contextPct.value === 0 && contextTokens.value > 0 ? '<1%' : contextPct.value + '%'
+)
 
 // 当前激活技能：从 thinking_progress 的 large 模型 runner 提取（后端 active_skill 字段）
 const activeSkill = computed(() => {
@@ -238,6 +250,9 @@ const _onDone = (d) => {
   }
   chat.markTurnDone()
   chat.finalizeStream('')
+  // 兜底：回合末投影帧可能先于 done 到达，也可能因 WS 抖动丢失（真机遇到过），
+  // REST 再读一次确保容量条显示的是最终占用而不是 0。
+  chat.loadProjections(session.sessionId)
 }
 const _onError = (d) => {
   if (d.session_id && d.session_id !== session.sessionId) {
@@ -417,7 +432,13 @@ function scrollBottom(force = false) {
   })
 }
 
+function _onContextWindowUpdated(e) {
+  const win = Number(e?.detail?.window || 0)
+  if (win > 0) chat.contextWindowSize = win
+}
+
 onMounted(async () => {
+  window.addEventListener('cortex-context-window-updated', _onContextWindowUpdated)
   // 先注册 WS 监听，避免会话列表请求（快速启动时可能重试）阻塞对话功能初始化
   await chat.init()
   // 支持从仪表盘等通过 ?session= 跳转到指定会话
@@ -466,6 +487,7 @@ onActivated(() => {
 })
 
 onUnmounted(() => {
+  window.removeEventListener('cortex-context-window-updated', _onContextWindowUpdated)
   ws.wsClient.off('thinking', _onThinking)
   ws.wsClient.off('message', _onMessage)
   ws.wsClient.off('mental', _onMessage)
@@ -590,6 +612,18 @@ async function handleEditMessage(idx) {
   if (!ok) toast.show(t('chat.editFailed'), 'error')
 }
 
+async function handleClearTodos() {
+  if (!todos.value.length || !session.sessionId) return
+  if (!(await confirm(t('chat.confirmClearTodos')))) return
+  try {
+    const r = await endpoints.clearTodos(session.sessionId)
+    if (r?.success === false) throw new Error(r?.error?.message || 'failed')
+    chat.clearTodos()
+  } catch (e) {
+    toast.show(t('chat.todoClearFailed') + ': ' + String(e?.message || e), 'error')
+  }
+}
+
 async function handleClearChat() {
   if (chat.messages.length === 0) return
   if (!(await confirm(t('chat.confirmClear')))) return
@@ -642,6 +676,14 @@ function handleAnswerIntent(requestId, answer) {
           <span v-if="activeSkill" class="chat-skill-chip" :title="$t('chat.currentSkillTitle', { skill: activeSkill })">⚡ {{ activeSkill }}</span>
         </div>
         <div class="chat-header-right">
+          <button
+            v-if="contextWindowSize"
+            class="chat-ctx-chip"
+            :class="{ warn: contextPct >= 70, danger: contextPct >= 90 }"
+            :title="$t('chat.contextChipTitle', { pct: contextPct })"
+            @click="showContext = !showContext"
+          ><Icon name="activity" :size="13" /> {{ contextPctLabel }}</button>
+          <button class="chat-btn-icon" :class="{ active: showContext }" @click="showContext = !showContext" :title="$t('chat.contextButton')"><Icon name="database" :size="15" /></button>
           <button class="chat-btn-icon" @click="showTodos = !showTodos" :title="$t('chat.todoList')"><Icon name="list" :size="15" /></button>
           <button class="chat-btn-icon" @click="showSettings = true" v-if="session.sessionId" :title="$t('chat.sessionSettingsTitle')"><Icon name="settings" :size="15" /></button>
           <button class="chat-btn-icon" @click="chat.stop()" v-if="chat.processing" :title="$t('chat.stop')"><Icon name="square" :size="15" /></button>
@@ -749,10 +791,21 @@ function handleAnswerIntent(requestId, answer) {
       </ChatInput>
     </div>
 
+    <!-- 上下文预览面板：容量检查 + 下一轮将发送的上下文结构 -->
+    <ContextPanel
+      v-if="showContext"
+      :session-id="session.sessionId"
+      :context-tokens="contextTokens"
+      :context-window-size="contextWindowSize"
+      @sync-window="(w) => { if (w > 0) chat.contextWindowSize = w }"
+      @close="showContext = false"
+    />
+
     <!-- todo 待办面板（模型通过 todo 工具维护，按当前会话隔离） -->
     <div v-if="showTodos" class="todo-panel">
       <div class="todo-header">
         <span>{{ $t('chat.todoCount', { done: todoDone, total: todos.length }) }}</span>
+        <button class="chat-btn-icon" :disabled="!todos.length" @click="handleClearTodos" :title="$t('chat.todoClear')"><Icon name="trash" :size="14" /></button>
         <button class="chat-btn-icon" @click="showTodos = false" :title="$t('chat.collapse')"><Icon name="right" :size="14" /></button>
       </div>
       <div class="todo-progress">

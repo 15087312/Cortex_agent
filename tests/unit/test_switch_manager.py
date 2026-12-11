@@ -13,43 +13,33 @@ def test_init_default_state():
     assert state == {"L0": True, "L1": True, "L4": True}
 
 
-def test_get_switch_state_known_level():
-    m = _mgr()
-    assert m.get_switch_state(SecurityLevel.CONTENT) is True
-
-
-def test_get_switch_state_unknown_level():
-    m = _mgr()
-    assert m.get_switch_state("L9") is False
-
-
 def test_set_switch_core_refused():
     """L0 核心安全层不可关闭"""
     m = _mgr()
     assert m.set_switch(SecurityLevel.CORE, False, user_auth=True) is False
-    assert m.get_switch_state(SecurityLevel.CORE) is True
+    assert m.is_enabled(SecurityLevel.CORE) is True
 
 
 def test_set_switch_requires_user_auth():
     """非用户授权一律拒绝"""
     m = _mgr()
     assert m.set_switch(SecurityLevel.CONTENT, False, user_auth=False) is False
-    assert m.get_switch_state(SecurityLevel.CONTENT) is True
+    assert m.is_enabled(SecurityLevel.CONTENT) is True
 
 
 def test_set_switch_disable_enable():
     m = _mgr()
     assert m.set_switch(SecurityLevel.CONTENT, False, user_auth=True) is True
-    assert m.get_switch_state(SecurityLevel.CONTENT) is False
+    assert m.is_enabled(SecurityLevel.CONTENT) is False
     assert m.get_all_state()["L1"] is False
     assert m.set_switch(SecurityLevel.CONTENT, True, user_auth=True) is True
-    assert m.get_switch_state(SecurityLevel.CONTENT) is True
+    assert m.is_enabled(SecurityLevel.CONTENT) is True
 
 
 def test_set_switch_output_level():
     m = _mgr()
     assert m.set_switch(SecurityLevel.OUTPUT, False, user_auth=True) is True
-    assert m.get_switch_state(SecurityLevel.OUTPUT) is False
+    assert m.is_enabled(SecurityLevel.OUTPUT) is False
 
 
 def test_is_enabled_core_always_true():

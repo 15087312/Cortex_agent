@@ -304,7 +304,7 @@ Conclusion: Class B had a single leak in chat_light, now fixed; agent-mode sched
 **Fix (commit `16bd27e`):**
 - `Delegation` extended into a chain node (`caller/return_to/parent_delegation_id/child_delegation_ids/origin_task_id/probe_id/target_model_id/progress/context_summary`); `delegation_id` uses the per-delegation-unique `probe_id`
 - On `delegate_task` dispatch, `_record_delegation_chain` writes the blackboard and persists alongside it by `(session_id, blackboard_id)`; `probe_started` propagates `parent_delegation_id`/`origin_task_id`; `thinking_result` writes back status/result
-- Each tool-loop round, `_save_resume_context` saves a messages checkpoint (runner + blackboard + persisted); on `think_once` timeout retries, `_request_resume` → the runner resumes thinking from the checkpoint (`_resume_context` rebuilds messages + a "continue from interruption" instruction)
+- Each tool-loop round, `_save_resume_context` saves a messages checkpoint (runner + blackboard + persisted); originally intended for `think_once` timeout retries to call `_request_resume` and resume from the checkpoint (note: the 2026-11 audit found `think_once` timeouts still went through `_notify_timeout_retry`; see [`DEAD_CODE_AND_ARCHITECTURE_AUDIT.en.md`](../DEAD_CODE_AND_ARCHITECTURE_AUDIT.en.md) for the updated design and merge status)
 - `ChatMessage/ToolCall` gain `to_dict/from_dict`; the blackboard gains `persist/load`
 
 **Verification:** 7 delegation-chain blackboard tests + 3 resume-from-checkpoint tests + 938+ related pass.

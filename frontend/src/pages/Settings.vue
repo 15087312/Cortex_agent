@@ -1,7 +1,8 @@
 <script setup>
-import { ref, computed, watch, onMounted } from 'vue'
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { endpoints } from '@/api.js'
 import { useConfigStore } from '@/stores/config.js'
+import { useSensitiveSetupStore, SENSITIVE_CONFIG_KEYS } from '@/stores/sensitiveSetup.js'
 import { useToastStore } from '@/stores/toast.js'
 import { useConfirm, usePrompt } from '@/composables/useDialog.js'
 import Icon from '@/components/Icon.vue'
@@ -15,6 +16,7 @@ const toast = useToastStore()
 const prompt = usePrompt()
 const confirm = useConfirm()
 const configStore = useConfigStore()
+const sensitiveSetup = useSensitiveSetupStore()
 const appVersion = __APP_VERSION__
 
 /* ── Tabs ── */
@@ -49,8 +51,15 @@ async function loadMemoryLibs() {
   return false
 }
 
-// 切到「记忆库」tab 时重新加载（兜底 onMounted 时序/首次失败）
-watch(activeTab, (v) => { if (v === 'memory') loadMemoryLibs() })
+// 切到「记忆库」/「感知」/「系统」tab 时按需刷新动态列表
+watch(activeTab, (v) => {
+  if (v === 'memory') loadMemoryLibs()
+  if (v === 'perception') loadSpeakers()
+  if (v === 'system') {
+    loadDoctor()
+    restoreActiveInstallTask()
+  }
+})
 async function switchLib(name) {
   try {
     await endpoints.switchMemoryLib(name)
@@ -105,8 +114,14 @@ function _bool(v, fallback) {
 }
 function _str(v, fallback) { return v != null ? String(v) : fallback }
 
-/** 保存 Cortex 配置（乐观更新 + 后端持久化） */
+/** 保存 Cortex 配置（非敏感配置直接保存；敏感配置统一交由敏感配置向导提交） */
 async function saveCfg(k, v) {
+  if (SENSITIVE_CONFIG_KEYS.has(String(k || '').toUpperCase())) {
+    const step = String(k || '').toUpperCase().startsWith('VOICEPRINT_') ? 'owner' : 'credentials'
+    toast.show('敏感配置已收归统一向导，请在向导中一次性保存', 'info')
+    sensitiveSetup.openWizard(step)
+    return
+  }
   configStore.$patch((state) => { state.config = { ...state.config, [k]: v } })
   try { await configStore.updateConfig(k, v); toast.show(k + ' ' + t('settings.updated'), 'success') }
   catch (e) { toast.show(t('settings.saveFailed') + ': ' + (e.body?.error?.message || e.status), 'error') }
@@ -221,10 +236,190 @@ const doctorItemKeys = {
   embedding_models: 'settings.doctor.items.embeddingModels',
   whisper: 'settings.doctor.items.whisper',
   pyaudio: 'settings.doctor.items.pyaudio',
+  pynput: 'settings.doctor.items.pynput',
   pyautogui: 'settings.doctor.items.pyautogui',
+  pyserial: 'settings.doctor.items.pyserial',
   flac: 'settings.doctor.items.flac',
   whisper_weights: 'settings.doctor.items.whisperWeights',
+  resemblyzer: 'settings.doctor.items.resemblyzer',
 }
+
+/* ── 依赖选择与真实进度下载（设置 → 系统）── */
+const selectedComponents = ref([])
+const activeInstallTask = ref(null)
+const installCancelling = ref(false)
+const expandedLogItems = ref({})
+let _installAbort = null
+let _installPollTimer = null
+
+const isInstallRunning = computed(() => {
+  const st = activeInstallTask.value?.status
+  return st === 'pending' || st === 'running'
+})
+const missingInstallable = computed(() =>
+  (doctor.value?.checks || []).filter((c) => !c.ok && c.installable)
+)
+const standardMissingInstallable = computed(() =>
+  missingInstallable.value.filter((c) => !c.heavy_memory)
+)
+
+function isComponentSelected(name) {
+  return selectedComponents.value.includes(name)
+}
+function toggleComponentSelection(name) {
+  if (isComponentSelected(name)) {
+    selectedComponents.value = selectedComponents.value.filter((x) => x !== name)
+  } else {
+    selectedComponents.value = [...selectedComponents.value, name]
+  }
+}
+function selectStandardMissing() {
+  selectedComponents.value = standardMissingInstallable.value.map((c) => c.name)
+}
+function clearComponentSelection() {
+  selectedComponents.value = []
+}
+function toggleInstallLog(comp) {
+  expandedLogItems.value = { ...expandedLogItems.value, [comp]: !expandedLogItems.value[comp] }
+}
+function fmtDownloadBytes(n) {
+  const v = Number(n) || 0
+  if (v <= 0) return ''
+  if (v < 1024) return `${v} B`
+  if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} KB`
+  return `${(v / (1024 * 1024)).toFixed(1)} MB`
+}
+function installStatusText(st) {
+  const map = {
+    pending: 'settings.doctor.statusPending',
+    running: 'settings.doctor.statusRunning',
+    installed: 'settings.doctor.statusInstalled',
+    already_installed: 'settings.doctor.statusAlready',
+    failed: 'settings.doctor.statusFailed',
+    cancelled: 'settings.doctor.statusCancelled',
+  }
+  return t(map[st] || st || '')
+}
+
+function _stopInstallWatchers() {
+  if (_installAbort) { try { _installAbort.abort() } catch {} _installAbort = null }
+  if (_installPollTimer) { clearInterval(_installPollTimer); _installPollTimer = null }
+}
+
+async function _handleInstallTerminal(snap) {
+  _stopInstallWatchers()
+  installCancelling.value = false
+  if (snap.status === 'done') toast.show(t('settings.doctor.downloadDone'), 'success')
+  else if (snap.status === 'partial') toast.show(t('settings.doctor.downloadPartial'), 'warning')
+  else if (snap.status === 'cancelled') toast.show(t('settings.doctor.downloadCancelled'), 'info')
+  else if (snap.status === 'failed') toast.show(t('settings.doctor.downloadFailed'), 'error')
+  // 移除已成功安装的勾选项并刷新系统体检状态
+  const doneSet = new Set(
+    (snap.items || [])
+      .filter((it) => it.status === 'installed' || it.status === 'already_installed')
+      .map((it) => it.component)
+  )
+  if (doneSet.size) {
+    selectedComponents.value = selectedComponents.value.filter((c) => !doneSet.has(c))
+  }
+  await loadDoctor()
+}
+
+function _startPollingInstallTask(taskId) {
+  if (_installPollTimer) return
+  _installPollTimer = setInterval(async () => {
+    try {
+      const r = await endpoints.getInstallTask(taskId)
+      const snap = r?.data || null
+      if (!snap) { _stopInstallWatchers(); return }
+      activeInstallTask.value = snap
+      if (snap.status !== 'pending' && snap.status !== 'running') {
+        await _handleInstallTerminal(snap)
+      }
+    } catch {
+      _stopInstallWatchers()
+    }
+  }, 400)
+}
+
+function _watchInstallTask(taskId) {
+  _stopInstallWatchers()
+  if (typeof endpoints.streamInstallTask === 'function') {
+    const ctrl = new AbortController()
+    _installAbort = ctrl
+    endpoints.streamInstallTask(
+      taskId,
+      (snap) => {
+        activeInstallTask.value = snap
+        if (snap.status !== 'pending' && snap.status !== 'running') {
+          _handleInstallTerminal(snap)
+        }
+      },
+      ctrl.signal,
+    ).catch(() => {
+      // SSE 断开或环境不支持流式 body 时无缝退化为轮询，确保进度条始终实时更新
+      if (activeInstallTask.value?.task_id === taskId && isInstallRunning.value) {
+        _startPollingInstallTask(taskId)
+      }
+    })
+  } else {
+    _startPollingInstallTask(taskId)
+  }
+}
+
+async function startComponentDownload(components) {
+  const list = (components || []).filter(Boolean)
+  if (!list.length) {
+    toast.show(t('settings.doctor.selectAtLeastOne'), 'warning')
+    return
+  }
+  if (isInstallRunning.value) return
+  installCancelling.value = false
+  try {
+    const r = await endpoints.startInstallTask(list)
+    const snap = r?.data || null
+    if (!snap?.task_id) {
+      toast.show(t('settings.doctor.downloadFailed'), 'error')
+      return
+    }
+    activeInstallTask.value = snap
+    if (snap.status === 'pending' || snap.status === 'running') {
+      _watchInstallTask(snap.task_id)
+    } else {
+      await _handleInstallTerminal(snap)
+    }
+  } catch (e) {
+    toast.show(t('settings.doctor.downloadFailed') + ': ' + (e.body?.error?.message || e.message || e.status || ''), 'error')
+  }
+}
+
+async function cancelComponentDownload() {
+  const tid = activeInstallTask.value?.task_id
+  if (!tid || installCancelling.value) return
+  installCancelling.value = true
+  try {
+    const r = await endpoints.cancelInstallTask(tid)
+    if (r?.data) activeInstallTask.value = r.data
+  } catch {}
+}
+
+async function restoreActiveInstallTask() {
+  if (isInstallRunning.value) return
+  if (typeof endpoints.listInstallTasks !== 'function') return
+  try {
+    const r = await endpoints.listInstallTasks()
+    const tasks = r?.data?.tasks || []
+    const running = tasks.find((tk) => tk.status === 'running' || tk.status === 'pending')
+    if (running) {
+      activeInstallTask.value = running
+      _watchInstallTask(running.task_id)
+    }
+  } catch {}
+}
+
+onUnmounted(() => {
+  _stopInstallWatchers()
+})
 const debugEnabled = boolCfg('DEBUG', false)
 const loggingEnabled = boolCfg('LOGGING_ENABLED', true)
 const logLevel = segCfg('LOG_LEVEL', 'INFO')
@@ -273,6 +468,133 @@ const ttsApiKey = txtCfg('OUTPUT_TTS_API_KEY', '')
 const ttsApiUrl = txtCfg('OUTPUT_TTS_API_URL', '')
 const ttsApiModel = txtCfg('OUTPUT_TTS_API_MODEL', '')
 const ttsApiVoice = txtCfg('OUTPUT_TTS_API_VOICE', '')
+
+/* ── 声纹识别（说话人管理） ── */
+const voiceprintEnabled = boolCfg('VOICEPRINT_ENABLED', false)
+const voiceprintThreshold = numCfg('VOICEPRINT_THRESHOLD', 0.75)
+const voiceprintAutoRegister = boolCfg('VOICEPRINT_AUTO_REGISTER', false)
+const speakers = ref([])
+const speakersLoading = ref(false)
+const newSpeakerName = ref('')
+const speakerBusy = ref(false)
+const speakerRecording = ref(false)
+const speakerIdentifyResult = ref(null)
+let _speakerRecorder = null
+let _speakerStream = null
+let _speakerChunks = []
+
+async function loadSpeakers() {
+  speakersLoading.value = true
+  try {
+    const r = await endpoints.listSpeakers()
+    speakers.value = r?.data?.speakers || r?.speakers || []
+  } catch {
+    speakers.value = []
+  } finally {
+    speakersLoading.value = false
+  }
+}
+
+async function registerSpeakerBlob(blob) {
+  const name = newSpeakerName.value.trim()
+  if (!name) { toast.show(t('settings.voiceprint.needName'), 'warning'); return }
+  speakerBusy.value = true
+  try {
+    const r = await endpoints.registerSpeaker(blob, name)
+    if (r?.success !== false) {
+      toast.show(t('settings.voiceprint.registered', { name }), 'success')
+      newSpeakerName.value = ''
+      await loadSpeakers()
+    } else {
+      toast.show(t('settings.voiceprint.registerFailed') + ': ' + (r?.message || r?.error?.message || ''), 'error')
+    }
+  } catch (e) {
+    toast.show(t('settings.voiceprint.registerFailed') + ': ' + (e.message || ''), 'error')
+  } finally {
+    speakerBusy.value = false
+  }
+}
+
+async function identifySpeakerBlob(blob) {
+  speakerBusy.value = true
+  speakerIdentifyResult.value = null
+  try {
+    const r = await endpoints.identifySpeaker(blob, voiceprintThreshold.value)
+    const d = r?.data || r || {}
+    speakerIdentifyResult.value = d
+    const sim = Math.round((Number(d.similarity) || 0) * 100)
+    if (d.identified && d.speaker) {
+      toast.show(t('settings.voiceprint.identifiedResult', { speaker: d.speaker, sim }), 'success')
+    } else {
+      toast.show(t('settings.voiceprint.unidentifiedResult', { sim }), 'info')
+    }
+  } catch (e) {
+    toast.show(t('settings.voiceprint.identifyFailed') + ': ' + (e.message || ''), 'error')
+  } finally {
+    speakerBusy.value = false
+  }
+}
+
+async function onSpeakerFileRegister(e) {
+  const file = e?.target?.files?.[0]
+  if (e?.target) e.target.value = ''
+  if (!file) return
+  await registerSpeakerBlob(file)
+}
+
+async function onSpeakerFileIdentify(e) {
+  const file = e?.target?.files?.[0]
+  if (e?.target) e.target.value = ''
+  if (!file) return
+  await identifySpeakerBlob(file)
+}
+
+async function toggleRecordSpeaker() {
+  if (speakerRecording.value && _speakerRecorder) {
+    _speakerRecorder.stop()
+    return
+  }
+  if (!newSpeakerName.value.trim()) {
+    toast.show(t('settings.voiceprint.needName'), 'warning')
+    return
+  }
+  try {
+    _speakerStream = await navigator.mediaDevices.getUserMedia({ audio: true })
+    _speakerChunks = []
+    _speakerRecorder = new MediaRecorder(_speakerStream)
+    _speakerRecorder.ondataavailable = (ev) => { if (ev.data && ev.data.size) _speakerChunks.push(ev.data) }
+    _speakerRecorder.onstop = async () => {
+      speakerRecording.value = false
+      const blob = new Blob(_speakerChunks, { type: _speakerRecorder?.mimeType || 'audio/webm' })
+      if (_speakerStream) { _speakerStream.getTracks().forEach(tr => tr.stop()); _speakerStream = null }
+      _speakerRecorder = null
+      if (blob.size > 0) await registerSpeakerBlob(blob)
+    }
+    _speakerRecorder.start()
+    speakerRecording.value = true
+  } catch {
+    speakerRecording.value = false
+    toast.show(t('settings.voiceprint.micDenied'), 'error')
+  }
+}
+
+async function deleteSpeakerProfile(name) {
+  if (!(await confirm(t('settings.voiceprint.deleteConfirm', { name })))) return
+  speakerBusy.value = true
+  try {
+    const r = await endpoints.deleteSpeaker(name)
+    if (r?.success !== false) {
+      toast.show(t('settings.voiceprint.deleted', { name }), 'success')
+      await loadSpeakers()
+    } else {
+      toast.show(t('settings.voiceprint.deleteFailed'), 'error')
+    }
+  } catch (e) {
+    toast.show(t('settings.voiceprint.deleteFailed') + ': ' + (e.message || ''), 'error')
+  } finally {
+    speakerBusy.value = false
+  }
+}
 async function openFolder(folder) {
   try {
     const r = await fetch('/api/management/open-folder', {
@@ -520,31 +842,13 @@ async function saveMentalModelForm() {
   finally { mentalModelSaving.value = false }
 }
 
-/* ── 视觉模型 ── */
-const visionBackend = segCfg('VISION_BACKEND', 'local')
+/* ── 云端视觉 API 与 Embedding 启动预加载策略 ── */
+const embeddingPreloadOnStartup = boolCfg('EMBEDDING_PRELOAD_ON_STARTUP', true)
 const visionApiUrl = txtCfg('VISION_API_URL', '')
 const visionApiKey = txtCfg('VISION_API_KEY', '')
 const visionApiModel = txtCfg('VISION_API_MODEL', '')
 const visionApiFormat = txtCfg('VISION_API_FORMAT', '')
-const visionLocalModel = txtCfg('VISION_LOCAL_MODEL', '')
-const visionMlxModel = txtCfg('VISION_MLX_MODEL', '')
 const chatImageMode = segCfg('CHAT_IMAGE_MODE', 'describe')
-
-// 本地模型文件夹扫描
-const visionModelList = ref([])
-const visionModelDir = ref('')
-async function loadVisionModels() {
-  try {
-    const r = await endpoints.visionModels()
-    if (r.success) {
-      visionModelList.value = r.data.models || []
-      visionModelDir.value = r.data.dir || ''
-    }
-  } catch {}
-}
-function onVisionBackendChange() {
-  if (visionBackend.value === 'local') loadVisionModels()
-}
 
 /* ── 通用设置 computed（原有） ── */
 const launchAtStartup = computed({
@@ -632,7 +936,6 @@ async function editConfig(k, v) {
 /* ── Init ── */
 onMounted(async () => {
   loadMemoryLibs()
-  loadVisionModels()
   await configStore.loadConfig()
   await configStore.loadModelStatus()
   loadModelForm()
@@ -1024,6 +1327,81 @@ onMounted(async () => {
 
         <div class="settings-divider"></div>
 
+        <div class="settings-group" data-test="owner-voice-card">
+          <div class="settings-group-title">主人声音记忆与敏感配置向导</div>
+          <p class="settings-hint">
+            模型 API Key、桌宠 API Key、主人声纹与 macOS 隐私权限统一由向导一次性配置。普通说话人仅用于高级识别测试，不会进入常开上下文。
+          </p>
+          <div class="setting-row">
+            <div class="lbl">
+              <div class="t">主人声音记忆</div>
+              <div class="d">
+                {{ sensitiveSetup.ownerConfigured ? `已配置主人：${sensitiveSetup.status?.voice?.owner_name || '主人'}` : '尚未配置主人声纹（常开麦克风不可用）' }}
+              </div>
+            </div>
+            <div class="setting-ctl" style="display:flex;gap:8px;">
+              <button type="button" class="btn btn-sm btn-primary" data-test="settings-open-owner-wizard" @click="sensitiveSetup.openWizard('owner')">
+                {{ sensitiveSetup.ownerConfigured ? '管理 / 重新录入主人声音' : '录入主人声音' }}
+              </button>
+              <button type="button" class="btn btn-sm" data-test="settings-open-sensitive-wizard" @click="sensitiveSetup.openWizard('credentials')">
+                打开敏感配置与权限向导
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-divider"></div>
+
+        <div class="settings-group">
+          <div class="settings-group-title">{{ $t('settings.voiceprint.title') }}（高级：普通说话人不会进入常开上下文）</div>
+          <p class="settings-hint">{{ $t('settings.voiceprint.desc') }}</p>
+          <div class="setting-row">
+            <div class="lbl"><div class="t">{{ $t('settings.voiceprint.enabled') }}</div><div class="d">{{ $t('settings.voiceprint.enabledDesc') }}</div></div>
+            <div class="setting-ctl"><label class="toggle-switch"><input type="checkbox" :checked="voiceprintEnabled" @change="voiceprintEnabled = !voiceprintEnabled" /><span class="toggle-slider"></span></label></div>
+          </div>
+          <div class="setting-row">
+            <div class="lbl"><div class="t">{{ $t('settings.voiceprint.threshold') }}</div><div class="d">{{ $t('settings.voiceprint.thresholdDesc') }}</div></div>
+            <div class="setting-ctl"><input class="input w-110" type="number" min="0.5" max="0.95" step="0.05" v-model.number="voiceprintThreshold" /></div>
+          </div>
+          <div class="setting-row">
+            <div class="lbl"><div class="t">{{ $t('settings.voiceprint.autoRegister') }}</div><div class="d">{{ $t('settings.voiceprint.autoRegisterDesc') }}</div></div>
+            <div class="setting-ctl"><label class="toggle-switch"><input type="checkbox" :checked="voiceprintAutoRegister" @change="voiceprintAutoRegister = !voiceprintAutoRegister" /><span class="toggle-slider"></span></label></div>
+          </div>
+          <div class="setting-row">
+            <div class="lbl"><div class="t">{{ $t('settings.voiceprint.profiles') }}</div><div class="d">{{ $t('settings.voiceprint.profilesDesc') }}</div></div>
+            <div class="setting-ctl flex-wrap">
+              <input class="input w-160" v-model="newSpeakerName" :placeholder="$t('settings.voiceprint.namePlaceholder')" />
+              <button class="btn btn-sm btn-accent" @click="toggleRecordSpeaker" :disabled="speakerBusy">
+                {{ speakerRecording ? $t('settings.voiceprint.stopRecord') : $t('settings.voiceprint.record') }}
+              </button>
+              <label class="btn btn-sm" :class="{ disabled: speakerBusy }">
+                {{ $t('settings.voiceprint.uploadRegister') }}
+                <input type="file" accept="audio/*" style="display:none" @change="onSpeakerFileRegister" :disabled="speakerBusy" />
+              </label>
+              <label class="btn btn-sm" :class="{ disabled: speakerBusy }">
+                {{ $t('settings.voiceprint.testIdentify') }}
+                <input type="file" accept="audio/*" style="display:none" @change="onSpeakerFileIdentify" :disabled="speakerBusy" />
+              </label>
+              <button class="btn btn-sm" @click="loadSpeakers" :disabled="speakersLoading" :title="$t('common.refresh')"><Icon name="refresh" :size="14" /></button>
+            </div>
+          </div>
+          <div class="speaker-list" v-if="speakers.length">
+            <div v-for="sp in speakers" :key="sp.name || sp" class="speaker-chip">
+              <span class="speaker-name">{{ sp.name || sp }}</span>
+              <span v-if="sp.sample_count" class="muted-sm">({{ sp.sample_count }})</span>
+              <button class="btn btn-sm btn-danger" @click="deleteSpeakerProfile(sp.name || sp)" :disabled="speakerBusy">{{ $t('common.delete') }}</button>
+            </div>
+          </div>
+          <div v-else class="muted-sm" style="margin: 4px 0 8px;">{{ $t('settings.voiceprint.empty') }}</div>
+          <div v-if="speakerIdentifyResult" class="muted-sm" style="margin-bottom: 6px;">
+            {{ speakerIdentifyResult.identified && speakerIdentifyResult.speaker
+              ? $t('settings.voiceprint.identifiedResult', { speaker: speakerIdentifyResult.speaker, sim: Math.round((Number(speakerIdentifyResult.similarity) || 0) * 100) })
+              : $t('settings.voiceprint.unidentifiedResult', { sim: Math.round((Number(speakerIdentifyResult.similarity) || 0) * 100) }) }}
+          </div>
+        </div>
+
+        <div class="settings-divider"></div>
+
         <div class="settings-group">
           <div class="settings-group-title">{{ $t('settings.vision.title') }}</div>
           <p class="settings-hint">{{ $t('settings.vision.hint') }}</p>
@@ -1037,60 +1415,21 @@ onMounted(async () => {
             </div>
           </div>
           <div class="setting-row">
-            <div class="lbl"><div class="t">{{ $t('settings.vision.backend') }}</div></div>
-            <div class="setting-ctl">
-              <div class="seg">
-                <button :class="{ on: visionBackend === 'api' }" @click="visionBackend = 'api'; onVisionBackendChange()" :title="$t('settings.vision.apiTitle')">API</button>
-                <button :class="{ on: visionBackend === 'local' }" @click="visionBackend = 'local'; onVisionBackendChange()" :title="$t('settings.vision.localTitle')">{{ $t('settings.vision.local') }}</button>
-              </div>
-            </div>
+            <div class="lbl"><div class="t">{{ $t('settings.model.apiUrl') }}</div><div class="d">{{ $t('settings.vision.emptyOpenAI') }}</div></div>
+            <div class="setting-ctl"><input class="input w-280" v-model="visionApiUrl" placeholder="https://api.openai.com/v1/chat/completions" /></div>
           </div>
-          <!-- API 模式 -->
-          <template v-if="visionBackend === 'api'">
-            <div class="setting-row">
-              <div class="lbl"><div class="t">{{ $t('settings.model.apiUrl') }}</div><div class="d">{{ $t('settings.vision.emptyOpenAI') }}</div></div>
-              <div class="setting-ctl"><input class="input w-280" v-model="visionApiUrl" placeholder="https://api.openai.com/v1/chat/completions" /></div>
-            </div>
-            <div class="setting-row">
-              <div class="lbl"><div class="t">{{ $t('settings.model.apiKey') }}</div></div>
-              <div class="setting-ctl"><input class="input w-280" v-model="visionApiKey" type="password" placeholder="sk-..." /></div>
-            </div>
-            <div class="setting-row">
-              <div class="lbl"><div class="t">{{ $t('settings.model.name') }}</div><div class="d">{{ $t('settings.vision.apiModelDesc') }}</div></div>
-              <div class="setting-ctl"><input class="input w-240" v-model="visionApiModel" /></div>
-            </div>
-            <div class="setting-row">
-              <div class="lbl"><div class="t">{{ $t('settings.model.apiFormat') }}</div><div class="d">{{ $t('settings.vision.apiFormatDesc') }}</div></div>
-              <div class="setting-ctl"><input class="input w-160" v-model="visionApiFormat" placeholder="openai" /></div>
-            </div>
-          </template>
-          <!-- 本地模式 -->
-          <template v-if="visionBackend === 'local'">
-            <div class="setting-row">
-              <div class="lbl"><div class="t">{{ $t('settings.vision.modelFolder') }}</div><div class="d">{{ $t('settings.vision.modelFolderDesc') }}</div></div>
-              <div class="setting-ctl flex-gap-8">
-                <button class="btn btn-sm" @click="openFolder('vision')">{{ $t('settings.vision.openFolder') }}</button>
-                <button class="btn btn-sm" @click="loadVisionModels" :title="$t('common.refresh')"><Icon name="refresh" :size="14" /></button>
-              </div>
-            </div>
-            <div v-if="visionModelDir" class="setting-row">
-              <div class="lbl"><div class="t">{{ $t('settings.vision.path') }}</div></div>
-              <div class="setting-ctl"><code class="text-xs text-muted">{{ visionModelDir }}</code></div>
-            </div>
-            <div v-if="visionModelList.length" class="setting-row">
-              <div class="lbl"><div class="t">{{ $t('settings.vision.selectModel') }}</div><div class="d">{{ $t('settings.vision.detected', { count: visionModelList.length }) }}</div></div>
-              <div class="setting-ctl">
-                <select class="input w-280" v-model="visionLocalModel">
-                  <option value="">{{ $t('settings.vision.auto') }}</option>
-                  <option v-for="m in visionModelList" :key="m.path" :value="m.path">{{ m.name }}{{ m.model_type ? ' (' + m.model_type + ')' : '' }}</option>
-                </select>
-              </div>
-            </div>
-            <div v-if="visionModelList.length === 0" class="setting-row">
-              <div class="lbl"><div class="t">{{ $t('common.status') }}</div></div>
-              <div class="setting-ctl"><span class="text-muted text-sm">{{ $t('settings.vision.noModel') }}</span></div>
-            </div>
-          </template>
+          <div class="setting-row">
+            <div class="lbl"><div class="t">{{ $t('settings.model.apiKey') }}</div></div>
+            <div class="setting-ctl"><input class="input w-280" v-model="visionApiKey" type="password" placeholder="sk-..." /></div>
+          </div>
+          <div class="setting-row">
+            <div class="lbl"><div class="t">{{ $t('settings.model.name') }}</div><div class="d">{{ $t('settings.vision.apiModelDesc') }}</div></div>
+            <div class="setting-ctl"><input class="input w-240" v-model="visionApiModel" /></div>
+          </div>
+          <div class="setting-row">
+            <div class="lbl"><div class="t">{{ $t('settings.model.apiFormat') }}</div><div class="d">{{ $t('settings.vision.apiFormatDesc') }}</div></div>
+            <div class="setting-ctl"><input class="input w-160" v-model="visionApiFormat" placeholder="openai" /></div>
+          </div>
         </div>
 
         <div class="settings-divider"></div>
@@ -1216,20 +1555,160 @@ onMounted(async () => {
       <!-- ═══════════════ 系统 ═══════════════ -->
       <div v-if="activeTab === 'system'" class="settings-section">
         <div class="settings-group">
+          <div class="settings-group-title">{{ $t('settings.system.localModelsTitle') }}</div>
+          <p class="settings-hint">{{ $t('settings.system.localModelsHint') }}</p>
+          <div class="setting-row">
+            <div class="lbl">
+              <div class="t">{{ $t('settings.system.embeddingPreload') }}</div>
+              <div class="d">{{ $t('settings.system.embeddingPreloadDesc') }}</div>
+            </div>
+            <div class="setting-ctl">
+              <label class="toggle-switch">
+                <input type="checkbox" :checked="embeddingPreloadOnStartup" @change="embeddingPreloadOnStartup = !embeddingPreloadOnStartup" />
+                <span class="toggle-slider"></span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-divider"></div>
+
+        <div class="settings-group">
           <div class="settings-group-title">{{ $t('settings.doctor.title') }}</div>
           <p class="settings-hint">{{ $t('settings.doctor.hint') }}</p>
-          <div class="setting-row" v-for="c in (doctor?.checks || [])" :key="c.name">
-            <div class="lbl">
-              <div class="t"><span :style="{ color: c.ok ? '#3ba55d' : (c.severity === 'required' ? '#ed4245' : '#faa61a') }" >●</span> {{ $t(doctorItemKeys[c.name] || c.name) }}<span v-if="c.severity === 'optional'" class="d">（{{ $t('settings.doctor.optional') }}）</span></div>
-              <div class="d">{{ c.detail }}</div>
-              <div class="d" v-if="!c.ok && c.fix" style="opacity:0.85"><b>{{ $t('settings.doctor.fix') }}:</b> {{ c.fix }}</div>
+
+          <!-- 实时下载进度面板 -->
+          <div v-if="activeInstallTask" class="install-progress-box">
+            <div class="install-progress-head">
+              <div class="install-progress-title">
+                <span>{{ $t('settings.doctor.progressTitle') }}</span>
+                <span class="mono-sm">
+                  {{ Math.round(activeInstallTask.overall_percent || 0) }}%
+                  ({{ activeInstallTask.done_count || 0 }}/{{ activeInstallTask.total_count || 0 }})
+                </span>
+              </div>
+              <button
+                v-if="isInstallRunning"
+                class="btn btn-sm btn-danger"
+                :disabled="installCancelling"
+                @click="cancelComponentDownload"
+              >
+                {{ installCancelling ? $t('settings.doctor.cancelling') : $t('settings.doctor.cancelDownload') }}
+              </button>
             </div>
-            <div class="setting-ctl"></div>
+            <div class="progress-track">
+              <div
+                class="progress-fill"
+                :class="{
+                  running: isInstallRunning,
+                  done: activeInstallTask.status === 'done',
+                  error: activeInstallTask.status === 'failed' || activeInstallTask.status === 'partial',
+                }"
+                :style="{ width: Math.min(100, Math.max(0, Number(activeInstallTask.overall_percent) || 0)) + '%' }"
+              ></div>
+            </div>
+            <div class="install-items-list">
+              <div v-for="it in (activeInstallTask.items || [])" :key="it.component" class="install-item-card">
+                <div class="install-item-top">
+                  <span class="pkg-name">{{ $t(doctorItemKeys[it.component] || it.component) }}</span>
+                  <div class="install-item-meta">
+                    <span v-if="it.total_bytes > 0" class="mono-sm muted-sm">
+                      {{ fmtDownloadBytes(it.downloaded_bytes) }} / {{ fmtDownloadBytes(it.total_bytes) }}
+                    </span>
+                    <span v-else-if="it.downloaded_bytes > 0" class="mono-sm muted-sm">
+                      {{ fmtDownloadBytes(it.downloaded_bytes) }}
+                    </span>
+                    <span class="mono-sm">{{ Math.round(it.percent || 0) }}%</span>
+                    <span class="pkg-status" :class="it.status">{{ installStatusText(it.status) }}</span>
+                  </div>
+                </div>
+                <div class="progress-track sm">
+                  <div
+                    class="progress-fill"
+                    :class="{
+                      running: it.status === 'running',
+                      done: it.status === 'installed' || it.status === 'already_installed',
+                      error: it.status === 'failed',
+                    }"
+                    :style="{ width: Math.min(100, Math.max(0, Number(it.percent) || 0)) + '%' }"
+                  ></div>
+                </div>
+                <div class="install-item-stage">
+                  <span class="muted-sm">{{ it.stage || it.detail }}</span>
+                  <button
+                    v-if="it.logs && it.logs.length"
+                    class="btn-link-sm"
+                    @click="toggleInstallLog(it.component)"
+                  >
+                    {{ expandedLogItems[it.component] ? $t('settings.doctor.hideLogs') : $t('settings.doctor.showLogs') }}
+                  </button>
+                </div>
+                <pre v-if="expandedLogItems[it.component] && it.logs && it.logs.length" class="install-logs">{{ it.logs.join('\n') }}</pre>
+              </div>
+            </div>
           </div>
-          <div class="setting-row">
-            <div class="lbl"><div class="d">{{ doctorFailed.length ? $t('settings.doctor.summaryFail', { n: doctorFailed.length }) : $t('settings.doctor.summaryOk') }}</div></div>
+
+          <!-- 检测列表 + 多选复选框 + 单项下载 -->
+          <div class="setting-row" v-for="c in (doctor?.checks || [])" :key="c.name">
+            <div class="lbl doctor-lbl-row">
+              <input
+                v-if="!c.ok && c.installable"
+                type="checkbox"
+                class="doctor-checkbox"
+                :checked="isComponentSelected(c.name)"
+                :disabled="isInstallRunning"
+                @change="toggleComponentSelection(c.name)"
+              />
+              <div class="flex-1">
+                <div class="t">
+                  <span :style="{ color: c.ok ? '#3ba55d' : (c.severity === 'required' ? '#ed4245' : '#faa61a') }">●</span>
+                  {{ $t(doctorItemKeys[c.name] || c.name) }}
+                  <span v-if="c.severity === 'optional'" class="d">（{{ $t('settings.doctor.optional') }}）</span>
+                  <span v-if="c.size_hint" class="dep-badge">{{ c.size_hint }}</span>
+                  <span v-if="c.heavy_memory" class="dep-badge warn">{{ $t('settings.doctor.heavyMemBadge') }}</span>
+                </div>
+                <div class="d">{{ c.detail }}</div>
+                <div class="d" v-if="!c.ok && c.fix" style="opacity:0.85"><b>{{ $t('settings.doctor.fix') }}:</b> {{ c.fix }}</div>
+              </div>
+            </div>
             <div class="setting-ctl">
-              <button class="btn btn-sm" :disabled="doctorLoading" @click="loadDoctor">{{ $t('settings.doctor.rerun') }}</button>
+              <span v-if="c.ok" class="dep-ready-badge">{{ $t('settings.doctor.ready') }}</span>
+              <button
+                v-else-if="c.installable"
+                class="btn btn-sm"
+                :disabled="isInstallRunning"
+                @click="startComponentDownload([c.name])"
+              >
+                {{ isInstallRunning && activeInstallTask?.current_component === c.name ? $t('settings.doctor.installing') : $t('settings.doctor.download') }}
+              </button>
+            </div>
+          </div>
+
+          <!-- 汇总与批量选择下载操作栏 -->
+          <div class="setting-row">
+            <div class="lbl">
+              <div class="d">{{ doctorFailed.length ? $t('settings.doctor.summaryFail', { n: doctorFailed.length }) : $t('settings.doctor.summaryOk') }}</div>
+            </div>
+            <div class="setting-ctl">
+              <button class="btn btn-sm" :disabled="doctorLoading || isInstallRunning" @click="loadDoctor">{{ $t('settings.doctor.rerun') }}</button>
+              <button
+                v-if="standardMissingInstallable.length"
+                class="btn btn-sm"
+                :disabled="isInstallRunning"
+                @click="selectStandardMissing"
+              >{{ $t('settings.doctor.selectMissing') }}</button>
+              <button
+                v-if="selectedComponents.length"
+                class="btn btn-sm"
+                :disabled="isInstallRunning"
+                @click="clearComponentSelection"
+              >{{ $t('settings.doctor.clearSelection') }}</button>
+              <button
+                v-if="missingInstallable.length"
+                class="btn btn-sm btn-primary"
+                :disabled="isInstallRunning || selectedComponents.length === 0"
+                @click="startComponentDownload(selectedComponents)"
+              >{{ $t('settings.doctor.downloadSelected', { n: selectedComponents.length }) }}</button>
             </div>
           </div>
         </div>
@@ -1504,12 +1983,12 @@ onMounted(async () => {
 .w-80 { width: 80px; }
 .w-110 { width: 110px; text-align: right; }
 .w-120 { width: 120px; }
-.w-160 { width: 160px; }
-.w-200 { width: 200px; }
-.w-220 { width: 220px; }
-.w-240 { width: 240px; }
-.w-280 { width: 280px; }
-.w-360 { width: 360px; }
+.w-160 { width: 160px; max-width: 100%; box-sizing: border-box; }
+.w-200 { width: 200px; max-width: 100%; box-sizing: border-box; }
+.w-220 { width: 220px; max-width: 100%; box-sizing: border-box; }
+.w-240 { width: 240px; max-width: 100%; box-sizing: border-box; }
+.w-280 { width: 280px; max-width: 100%; box-sizing: border-box; }
+.w-360 { width: 360px; max-width: 100%; box-sizing: border-box; }
 .w-flex-260 { flex: 1; min-width: 0; max-width: 260px; }
 .w-flex-220 { flex: 1; min-width: 220px; }
 .flex-gap-8 { display: flex; gap: 8px; align-items: center; }
@@ -1521,7 +2000,37 @@ onMounted(async () => {
 .install-item { display: flex; justify-content: space-between; gap: 12px; }
 .pkg-name { color: var(--text-primary); }
 .pkg-status { font-weight: 500; }
-.pkg-status.already_installed, .pkg-status.installed { color: #4ade80; }
-.pkg-status.install_failed, .pkg-status.error { color: #f87171; }
+.pkg-status.already_installed, .pkg-status.installed { color: #3ba55d; }
+.pkg-status.running { color: var(--link, #3b82f6); }
+.pkg-status.install_failed, .pkg-status.failed, .pkg-status.error { color: #ef4444; }
+.pkg-status.cancelled { color: var(--text-muted); }
 .install-msg { margin-top: 4px; color: var(--text-secondary); font-style: italic; }
+
+/* 依赖选择与实时下载进度条 */
+.doctor-lbl-row { display: flex; align-items: flex-start; gap: 10px; }
+.doctor-checkbox { margin-top: 3px; width: 15px; height: 15px; cursor: pointer; flex-shrink: 0; accent-color: var(--link, #3b82f6); }
+.dep-badge { display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 4px; font-size: 11px; background: var(--bg-secondary); border: 1px solid var(--border); color: var(--text-secondary); vertical-align: middle; }
+.dep-badge.warn { background: rgba(250,166,26,.12); border-color: rgba(250,166,26,.35); color: #d97706; }
+.dep-ready-badge { font-size: 11px; font-weight: 500; color: #3ba55d; padding: 2px 8px; border-radius: 999px; background: rgba(59,165,93,.12); }
+.install-progress-box { margin: 8px 0 14px; padding: 12px 14px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg-secondary); display: flex; flex-direction: column; gap: 10px; }
+.install-progress-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.install-progress-title { display: flex; align-items: center; gap: 10px; font-size: 13px; font-weight: 600; color: var(--text-primary); }
+.progress-track { width: 100%; height: 8px; border-radius: 999px; background: var(--bg-inset, rgba(128,128,128,.16)); overflow: hidden; }
+.progress-track.sm { height: 5px; }
+.progress-fill { height: 100%; border-radius: 999px; background: var(--link, #3b82f6); transition: width 0.22s ease; }
+.progress-fill.done { background: #3ba55d; }
+.progress-fill.error { background: #ef4444; }
+.install-items-list { display: flex; flex-direction: column; gap: 8px; }
+.install-item-card { padding: 8px 10px; border-radius: 6px; background: var(--bg-tertiary); border: 1px solid var(--border-light); display: flex; flex-direction: column; gap: 5px; }
+.install-item-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 12px; }
+.install-item-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.install-item-stage { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.btn-link-sm { background: none; border: none; padding: 0; font-size: 11px; color: var(--link, #3b82f6); cursor: pointer; }
+.btn-link-sm:hover { text-decoration: underline; }
+.install-logs { margin: 4px 0 0; padding: 8px; max-height: 150px; overflow: auto; border-radius: 6px; background: var(--bg-inset, rgba(0,0,0,.06)); font-family: var(--font-mono); font-size: 11px; line-height: 1.45; white-space: pre-wrap; word-break: break-all; color: var(--text-secondary); }
+
+/* 声纹说话人列表 */
+.speaker-list { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0 8px; }
+.speaker-chip { display: inline-flex; align-items: center; gap: 8px; padding: 4px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-inset); font-size: 12px; }
+.speaker-name { font-weight: 500; color: var(--text-primary); }
 </style>

@@ -22,17 +22,12 @@ import inspect
 import time
 import uuid
 from dataclasses import dataclass, field
-from enum import Enum
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 from infra.error_bus import ErrorContext, get_error_bus
 from modules.thinking.core.control_tools import (
     ThinkingControlDecision,
     ThinkingTaskContext,
-)
-from modules.thinking.core.delegation_port import (
-    DelegationPort,
-    create_delegation_port,
 )
 from modules.thinking.core.process_collector import (
     ThinkingProcessCollector,
@@ -44,13 +39,13 @@ from utils.suspension import pausable_wait_for
 
 logger = setup_logger(__name__)
 
-
-class WorkflowNodeStatus(str, Enum):
-    IDLE = "idle"
-    RUNNING = "running"
-    COMPLETED = "completed"
-    SUSPENDED = "suspended"
-    FAILED = "failed"
+# 防编造硬约束（原 _build_final_synthesis_prompt 的 evidence_rule，2026-11-25 前移到任务契约）。
+# 放在每轮的 prompt 里，零额外模型调用；只在"无真实工具/专家结果"时约束模型不得陈述外部事实。
+EVIDENCE_RULE_HINT = (
+    "- 【事实边界】涉及桌面/文件/网页/系统状态等外部事实时，"
+    "只能基于真实成功的工具/专家结果作答；未取得结果时明确说明尚未获取或调用失败，"
+    "不得编造软件列表、文件列表、网页内容或观察结论。"
+)
 
 
 @dataclass
@@ -62,7 +57,6 @@ class WorkflowThinkingState:
     tier: str = "large"
     round_num: int = 0
     max_rounds: int = 30
-    min_rounds: int = 1
     running: bool = True
     
     # 当前轮次上下文
@@ -102,37 +96,29 @@ class WorkflowThinker:
         self,
         think_fn: Optional[Callable[[str], Awaitable[str]]] = None,
         max_rounds: int = 30,
-        min_rounds: int = 1,
         interval: float = 3.0,
         memory_manager: Optional[Any] = None,
         session_id: Optional[str] = None,
-        tool_validator: Optional[Callable[[Dict[str, Any], str], Awaitable[Any]]] = None,
-        gcm_pool: Optional[Any] = None,
         model_id: str = "",
         tier: str = "large",
         task_context: Optional[ThinkingTaskContext] = None,
         prompt_builder: Optional[Callable[..., Any]] = None,
         process_collector: Optional[ThinkingProcessCollector] = None,
-        delegation_port: Optional[DelegationPort] = None,
         blackboard: Optional[Any] = None,
         runner_ref: Optional[Any] = None,
     ):
         self.think_fn = think_fn
         self.max_rounds = max_rounds
-        self.min_rounds = min_rounds
         self.interval = interval
         self.memory = memory_manager
         self._session_id: str = session_id or str(uuid.uuid4())
         self._model_id = model_id
         self._tier = tier
         self._task_context = task_context
-        self._tool_validator = tool_validator
-        self.gcm_pool = gcm_pool
         self._blackboard = blackboard
         self._runner_ref = runner_ref
         self._external_prompt_builder = prompt_builder
         self._process_collector = process_collector or create_thinking_process_collector()
-        self._delegation_port = delegation_port or create_delegation_port()
 
         self._persistent_prompts: List[str] = []
         self._transient_prompts: List[str] = []
@@ -153,10 +139,6 @@ class WorkflowThinker:
         self._last_control_data: Optional[Dict[str, Any]] = None
         self._last_control_decision: Optional[ThinkingControlDecision] = None
         self._last_process_snapshot: Optional[ThinkingProcessSnapshot] = None
-        self._total_tool_calls_in_session: int = 0
-        self._supervisor_strict_retries: int = 0
-        self._consecutive_new_delegation_rounds: int = 0
-        self._last_sd_read_count: int = 0
         self._context_tokens: int = 0
 
         # 兼容旧版传入的 MemoryManager：把本次会话 ID 同步给它
@@ -186,8 +168,9 @@ class WorkflowThinker:
 # @link:block FnModulesThinkingCoreWorkflowThinkerResetForContinuation_f10737 = Structure
     def reset_for_continuation(self) -> None:
         """重置状态用于被唤醒后的继续（保留记忆和委托状态）"""
-        self._consecutive_new_delegation_rounds = 0
         self.history_thoughts = self.history_thoughts[-5:] if self.history_thoughts else []
+        # 记忆焦点是"当前任务"级设置：任务结束被唤醒后不再沿用
+        self.set_memory_focus(None)
         self.logger.debug("[WorkflowThinker] 已重置状态用于继续任务")
 
 # @link:block FnModulesThinkingCoreWorkflowThinkerProcessDelegationResponse_11cebb = Structure
@@ -255,6 +238,7 @@ class WorkflowThinker:
 # @link:block FnModulesThinkingCoreWorkflowThinkerClearMemory_85344b = Structure
     def clear_memory(self) -> None:
         """清除短期记忆和记事本（兼容旧版 MemoryManager 接口）"""
+        self.set_memory_focus(None)
         history = getattr(self, "history_thoughts", None)
         if history is not None:
             history.clear()
@@ -527,6 +511,13 @@ class WorkflowThinker:
                     "（以下为曾经发生的事，是过去的历史事件记忆，仅供参考。"
                     "回答请优先基于当前会话的【对话历史】进行，不要把下列过去的任务当作当前任务执行）",
                 ]
+                # 让模型和前端能看出本轮记忆来自焦点检索，便于调参与排错
+                active_focus = getattr(self, "_memory_focus", None)
+                if active_focus:
+                    focus_text = "、".join(
+                        f"{k} {float(v):.0%}" for k, v in active_focus.items()
+                    )
+                    parts.append(f"（检索焦点：{focus_text}；历史记忆按各主题权重分配条数）")
                 for i, ev in enumerate(events, 1):
                     date = str(getattr(ev, "time", "") or "")[:10] or "未知日期"
                     ev_type = getattr(ev, "type", "fact")
@@ -614,15 +605,6 @@ class WorkflowThinker:
         except Exception as e:
             self.logger.debug(f"[技能建议] 跳过: {e}")
 
-        composer = PromptComposer()
-        prompt = composer.build(
-            pool,
-            role=role,
-            tier=getattr(self, "_tier", "large"),
-            question=initial_question,
-            context_length=getattr(self, "_context_window_size", 0),
-        )
-
         try:
             from config.settings import settings as _cfg
             from modules.thinking.identity import ModelIdentity
@@ -639,6 +621,15 @@ class WorkflowThinker:
                 self._context_window_size = _cfg.get_context_length(self._tier)
         except Exception:
             self._context_window_size = 128000
+
+        composer = PromptComposer()
+        prompt = composer.build(
+            pool,
+            role=role,
+            tier=getattr(self, "_tier", "large"),
+            question=initial_question,
+            context_length=getattr(self, "_context_window_size", 0),
+        )
 
         try:
             from modules.thinking.context.compression import get_compression_engine
@@ -712,6 +703,7 @@ class WorkflowThinker:
                 self.logger.warning(f"[工作流思考] {last_error} (第 {retries}/{self.MAX_THINK_RETRIES} 次)")
                 if retries < self.MAX_THINK_RETRIES:
                     self._notify_timeout_retry(retries)
+                    self._request_resume()
                     await asyncio.sleep(0.5)
                 else:
                     try:
@@ -753,6 +745,15 @@ class WorkflowThinker:
                 self.logger.warning(f"[工作流思考] 第 {retries} 次尝试失败: {e}")
                 if retries >= self.MAX_THINK_RETRIES:
                     break
+                # 若工具链已有已完成进展，瞬态异常重试也启用断点续思考，避免重复执行有副作用的工具
+                try:
+                    from modules.thinking.core.resume_checkpoint import has_completed_tool_progress
+                    _runner = getattr(self, "_runner_ref", None)
+                    _cp = getattr(_runner, "_resume_context", None) if _runner is not None else None
+                    if _cp and has_completed_tool_progress(_cp):
+                        self._request_resume()
+                except Exception:
+                    pass
                 await asyncio.sleep(0.5)
 
         # @link:block ThinkStep_Emit = Emit
@@ -903,13 +904,15 @@ class WorkflowThinker:
         """构建最终整合可见上下文时的安全清洗。"""
         import re
         cleaned = self._strip_control_markers(str(text or ""))
+        # 函数调用标记只删调用本身（原 [^\n]* 会吃到行尾，把调用后的正常结论一起删掉）；
+        # 纯说明性行（MessageBus / SharedDialog / probe_started）仍按整行清理。
         blocked_patterns = (
-            r'probe_start\([^\n]*',
+            r'probe_start\([^)]*\)',
             r'probe_started[^\n]*',
             r'MessageBus[^\n]*',
             r'SharedDialog[^\n]*',
-            r'continue_thinking[^\n]*',
-            r'delegate_task[^\n]*',
+            r'continue_thinking\([^)]*\)',
+            r'delegate_task\([^)]*\)',
         )
         for pattern in blocked_patterns:
             cleaned = re.sub(pattern, '', cleaned, flags=re.IGNORECASE)
@@ -1001,14 +1004,21 @@ class WorkflowThinker:
                 "- 不要把内部工具名、委托协议、控制标记写进自然语言回复。"
             )
 
-        return (
+        contract = (
             "【本次连续思考循环契约】\n"
             f"- 任务ID：{ctx.task_id}\n"
             f"- 循环目标：{ctx.loop_goal}\n"
             f"- 发起模型：{(_readable(ctx.origin_model_id) or ctx.origin_model_id or 'unknown') if self._tier == 'expert' else (ctx.origin_model_id or 'unknown')}\n"
             f"- 结果返回给：{(_readable(ctx.return_to_model_id) or ctx.return_to_model_id or '用户/主流程') if self._tier == 'expert' else (ctx.return_to_model_id or '用户/主流程')}\n"
             + control_hint
+            + "\n" + EVIDENCE_RULE_HINT
         )
+        # 可观测：真机可通过日志确认防编造规则确实注入了本轮 prompt（防假绿）
+        logger.info(
+            f"[TaskContract] evidence_rule 已注入 tier={tier} "
+            f"session={str(getattr(self, '_session_id', ''))[:8]} len={len(contract)}"
+        )
+        return contract
 
 # @link:block FnModulesThinkingCoreWorkflowThinkerHasSuccessfulExternalResult_598555 = Structure
     def _has_successful_external_result(self, text: str) -> bool:
@@ -1074,7 +1084,9 @@ class WorkflowThinker:
             start_time = time.time()
             final_text = await self.think_fn(prompt)
             duration_ms = (time.time() - start_time) * 1000
-            final_text = self._strip_control_markers(str(final_text or ""))
+            # 用带正则的清洗（清 probe_start/continue_thinking/MessageBus 等内部协议），
+            # 不能用只压换行的 _strip_control_markers——后者会原样输出控制标记给用户。
+            final_text = self._sanitize_final_context_text(str(final_text or ""))
             record = {
                 "thought": final_text,
                 "final_output": final_text,
@@ -1173,7 +1185,8 @@ class WorkflowThinker:
                 f"task={ctx.task_id}"
             )
         except Exception as e:
-            self.logger.debug(f"[思考结果回传] 失败 (非致命): {e}")
+            # 这是 §130 识别的"委托后没反应"根因边界：回传失败会让父级等 300s
+            self.logger.warning(f"[思考结果回传] 失败，父级可能等待到超时: {e}", exc_info=True)
 
     # ── 节点 4：收尾节点 (FinalizeNode) ──
     # @link:block ThinkLoop_Emit = Emit
@@ -1201,6 +1214,26 @@ class WorkflowThinker:
                 "is_final_synthesis": True,
             }
             results.append(final_synthesis)
+        elif (
+            results
+            and self.think_fn
+            and error is None
+            and getattr(self, "_last_break_reason", "") != "delegation"
+        ):
+            # 强制收口但模型未给 result_summary（max_rounds 耗尽 / duplicate_break /
+            # 文本兜底等）：用一次兜底合成净化内部标记并产出可交付结果。
+            # 有 pending 委托 或 break_reason=delegation 时跳过——子任务仍在跑，
+            # 提前合成会把中间思考当最终结果（占位结果腰斩下级 runner）。
+            self.logger.info(
+                f"[最终整合] 无 result_summary，触发兜底合成 "
+                f"tier={self._tier} results={len(results)} "
+                f"session={str(getattr(self, '_session_id', ''))[:8]}"
+            )
+            final_synthesis = await self._run_final_synthesis(question, results)
+            if final_synthesis:
+                results.append(final_synthesis)
+            else:
+                self.logger.warning("[最终整合] 兜底合成失败，回退候选结果")
 
         final_summary = self._select_final_result(results, self._last_control_decision)
         metadata: Dict[str, Any] = {
@@ -1217,13 +1250,6 @@ class WorkflowThinker:
                 metadata=metadata,
             )
 
-        gcm_pool = getattr(self, "gcm_pool", None)
-        if gcm_pool is not None and final_summary:
-            try:
-                gcm_pool.update(self._session_id, {"final_thought": final_summary})
-            except Exception as e:
-                self.logger.debug(f"[工作流收尾] GCM 更新跳过: {e}")
-
         await self._notify_return_target(self._task_context, final_summary)
         return final_summary
 
@@ -1233,7 +1259,6 @@ class WorkflowThinker:
         self,
         question: str,
         max_rounds: Optional[int] = None,
-        min_rounds: Optional[int] = None,
         callback: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None,
         task_context: Optional[ThinkingTaskContext] = None,
     ) -> List[Dict[str, Any]]:
@@ -1247,7 +1272,6 @@ class WorkflowThinker:
             return []
 
         rounds = max_rounds if max_rounds is not None else self.max_rounds
-        min_rounds_req = min_rounds if min_rounds is not None else 1
         self._running = True
 
         previous_task_context = self._task_context
@@ -1255,11 +1279,8 @@ class WorkflowThinker:
             self._task_context = task_context
         self._last_control_decision = None
         self._pending_delegations.clear()
-        self._consecutive_new_delegation_rounds = 0
-        self._last_sd_read_count = 0
         self._delegation_results.clear()
         self._last_control_data = None
-        self._supervisor_strict_retries = 0
         self._process_collector.reset(
             session_id=self._session_id,
             model_id=self._model_id,
@@ -1273,11 +1294,10 @@ class WorkflowThinker:
             model_id=self._model_id,
             tier=self._tier,
             max_rounds=rounds,
-            min_rounds=min_rounds_req,
         )
 
         self.logger.info(
-            f"[工作流思维内核] 会话[{self._session_id[:8]}] 启动: max_rounds={rounds}, min_rounds={min_rounds_req}"
+            f"[工作流思维内核] 会话[{self._session_id[:8]}] 启动: max_rounds={rounds}"
         )
 
         projector = getattr(self, "_topology_projector", None)
@@ -1354,6 +1374,8 @@ class WorkflowThinker:
                     await asyncio.sleep(wait_seconds)
 
             # 4. 节点 4：收尾处理
+            # 把本轮终止原因留给收尾逻辑：委托挂起必须跳过兜底合成
+            self._last_break_reason = state.break_reason or ""
             _emit_topo("on_node_start", "finalize")
             await self._finalize_thinking_results(question, state.results)
             _emit_topo("on_node_end", "finalize")
@@ -1411,27 +1433,31 @@ class WorkflowThinker:
             return
         try:
             runner._resume_requested = True
-            if getattr(runner, "_resume_context", None):
+            cp = getattr(runner, "_resume_context", None)
+            if not cp:
+                bb = getattr(runner, "blackboard", None)
+                cp = getattr(bb, "resume_context", None) if bb is not None else None
+            if cp:
+                msg_count = len(cp.get("messages", [])) if isinstance(cp, dict) else len(cp)
                 self.logger.info(
-                    f"[WorkflowThinker] 超时重试将从断点续思考 "
-                    f"({len(runner._resume_context)} 条上下文消息)"
+                    f"[WorkflowThinker] 超时/异常重试将从断点续思考 ({msg_count} 条上下文消息)"
                 )
         except Exception as e:
             self.logger.debug(f"[WorkflowThinker] 断点续思考设置失败 (非致命): {e}")
 
 # @link:block FnModulesThinkingCoreWorkflowThinkerDeepThink_fc9d02 = Structure
-    def deep_think(self, question: str, max_rounds: int = 10, min_rounds: int = 1) -> List[Dict[str, Any]]:
+    def deep_think(self, question: str, max_rounds: int = 10) -> List[Dict[str, Any]]:
         """同步版本的深度思考 — 兼容事件循环内/外调用"""
         import concurrent.futures
 
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            return asyncio.run(self.continuous_think(question, max_rounds, min_rounds))
+            return asyncio.run(self.continuous_think(question, max_rounds))
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             return pool.submit(
                 asyncio.run,
-                self.continuous_think(question, max_rounds, min_rounds),
+                self.continuous_think(question, max_rounds),
             ).result()
 
 # @link:block FnModulesThinkingCoreWorkflowThinkerProduceIntermediateResponse_8f4d70 = Structure

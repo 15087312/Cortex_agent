@@ -42,7 +42,7 @@ def _get_formatter():
     category="admin",
     tags=["value_system", "evolution", "admin"],
     risk_level="CRITICAL",
-    core=True,
+    core=False,
 )
 def modify_value_system(
     action: str,
@@ -192,7 +192,7 @@ def modify_value_system(
     category="query",
     tags=["value_system", "query"],
     risk_level="LOW",
-    core=True,
+    core=False,
 )
 def get_current_values(format: str = "compact") -> str:
     """查看当前的价值观规则

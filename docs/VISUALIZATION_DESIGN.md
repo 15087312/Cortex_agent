@@ -372,6 +372,9 @@ function apply(ev) {
 
 - 存储：`session_projections`（主键 `(session_id, key)`）**覆盖写**，每个 key 只留最新一版；
   投影**不进** `session_events`，避免每次状态变化追加一行把表撑大。
+- **真源生命周期**（§145）：todo 的权威数据仍是 `~/.cortex/todos/{session_id}.json`；
+  `todo(action='clear')` / `DELETE /management/todos` / `chat_gateway._clear_session_projections`
+  会删除该文件，避免清空消息或删除会话后旧任务复活、以及孤儿文件随会话数无界增长。
 - seq：与事件日志**共用同一个每会话计数器**（`SessionEventRepository.next_seq`），所以客户端能把两类帧
   放在一个序号空间比较；仓储在重启用事件表 max(seq) 重建计数器，可能与投影水位撞号，
   `ProjectionRepository._allocate_seq` 取“事件计数器 vs 投影水位 + 1”的较大值（中间空号无害）。

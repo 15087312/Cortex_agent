@@ -16,6 +16,10 @@ ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
 DASHSCOPE_URL = "https://dashscope.aliyuncs.com/api/v1"
 
 OPENAI_OK = {"choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]}
+GEMINI_OK = {
+    "candidates": [{"content": {"parts": [{"text": "成功"}]}, "finishReason": "STOP"}],
+    "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 2},
+}
 
 
 @pytest.fixture(autouse=True)
@@ -129,6 +133,48 @@ def _attach(client, **kw):
 def _no_retries(client):
     client.timeout = 5
     return client
+
+
+class TestGeminiNativeResponse:
+    """Gemini 主模型（如 gemini-4-hydrogen）的 candidates/parts 响应解析。"""
+
+    def test_parse_chat_response(self):
+        client = LargeModelClient(
+            api_key="test-key",
+            api_url="https://generativelanguage.googleapis.com/v1beta",
+            api_format="gemini",
+            model_name="gemini-4-hydrogen",
+        )
+        resp = client._parse_chat_response(GEMINI_OK)
+        assert resp.message.content == "成功"
+        assert resp.finish_reason == "stop"
+        assert resp.usage["prompt_tokens"] == 5
+
+    def test_generate_reads_candidates(self):
+        client = _make_client(
+            api_url="https://generativelanguage.googleapis.com/v1beta",
+            api_format="gemini", model_name="gemini-4-hydrogen",
+        )
+        _attach(client, responses=[_MockResponse(status=200, data=GEMINI_OK)])
+        out = asyncio.run(client.generate("hi", system_prompt="sys", max_retries=1))
+        assert out == "成功"
+
+    def test_stream_parser(self):
+        client = LargeModelClient(
+            api_key="test-key",
+            api_url="https://generativelanguage.googleapis.com/v1beta",
+            api_format="gemini",
+            model_name="gemini-4-hydrogen",
+        )
+        lines = [
+            'data: {"candidates":[{"content":{"parts":[{"text":"你"}]}}]}\n'.encode(),
+            'data: {"candidates":[{"content":{"parts":[{"text":"好"}]},"finishReason":"STOP"}]}\n'.encode(),
+        ]
+        toks = []
+        resp = asyncio.run(client._parse_gemini_stream(_MockResponse(lines=lines), toks.append))
+        assert toks == ["你", "好"]
+        assert resp.message.content == "你好"
+        assert resp.finish_reason == "stop"
 
 
 # ---------------------------------------------------------------------------

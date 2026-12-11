@@ -380,3 +380,13 @@ def test_old_schema_nodes_get_confidence_columns(tmp_path):
     assert node.confidence_daily_count == 0
     assert node.confidence_last_reset == ""
     assert graph.boost_confidence(nid, 0.05) > node.confidence
+
+
+def test_get_metrics_reflects_actual_counts(graph):
+    """get_metrics 必须按表重算 node/edge 总数，否则管理 API 恒显示 0"""
+    a = graph.add_node(label="指标节点A")
+    b = graph.add_node(label="指标节点B")
+    graph.add_edge(from_id=a, to_id=b)
+    m = graph.get_metrics()
+    assert m["causal_graph_nodes_total"] == 2
+    assert m["causal_graph_edges_total"] == 1

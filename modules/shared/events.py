@@ -18,6 +18,7 @@ class PerceptionEventType:
     SCREEN_OCR = "screen.ocr"               # OCR 文本变化
     SCREEN_UI = "screen.ui"                 # UI 元素变化
     SCREEN_WINDOW = "screen.window"         # 窗口状态变化
+    SCREEN_VISION = "screen.vision"         # 主动视觉画面理解
     FILE_CHANGE = "file.change"             # 文件变化
     SPEECH_DETECTED = "speech.detected"     # 语音识别结果
     MCP_RESOURCE_UPDATE = "mcp.resource.update"  # MCP 资源更新

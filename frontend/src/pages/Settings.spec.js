@@ -92,34 +92,15 @@ describe('Settings.vue', () => {
     expect(w.text()).toContain('lib_b')
   })
 
-  it('视觉模型列表加载渲染（切至 local → 扫描目录 → 下拉/消息栏刷新副作用断言）', async () => {
-    mockApi({
-      visionModels: { success: true, data: { models: [
-        { name: 'model_a', path: '/tmp/vision/model_a', model_type: 'bert' },
-        { name: 'model_b', path: '/tmp/vision/model_b' },
-      ], dir: '/tmp/vision' } },
-    })
+  it('视觉模型仅保留云端 API 配置（不再展示本地模型切换与文件夹扫描）', async () => {
+    mockApi()
     const w = await mountSettings()
     await w.findAll('.settings-tab').find((t) => t.text() === '感知').trigger('click')
     await new Promise((r) => setTimeout(r, 30))
-    // 未配置 VISION_BACKEND → segCfg 兜底 'local'，挂载时 loadVisionModels 已扫描目录
-    expect(w.vm.visionBackend).toBe('local')
-    const modelOpts = () => w.findAll('.input.w-280 option').filter((o) => /model_a|model_b/.test(o.text()))
-    expect(modelOpts().length).toBe(2)
-    expect(modelOpts()[0].text()).toBe('model_a (bert)')
-    // 消息栏：检测数量 + 扫描目录路径
-    expect(w.vm.visionModelDir).toBe('/tmp/vision')
-    expect(w.findAll('.setting-row .d').some((d) => d.text().includes('检测到 2 个模型'))).toBe(true)
-    // 切至 API → 本地模式区块（含模型下拉）消失
-    await w.findAll('button').find((b) => b.text().trim() === 'API').trigger('click')
-    await new Promise((r) => setTimeout(r, 10))
-    expect(w.vm.visionBackend).toBe('api')
-    expect(modelOpts().length).toBe(0)
-    // 切回本地 → onVisionBackendChange 重新扫描，下拉恢复
-    await w.findAll('button').find((b) => b.attributes('title') === '本地模型（自动检测）').trigger('click')
-    await new Promise((r) => setTimeout(r, 10))
-    expect(w.vm.visionBackend).toBe('local')
-    expect(modelOpts().length).toBe(2)
+    const visionGroup = w.findAll('.settings-group').find((g) => g.text().includes('云端视觉模型'))
+    expect(visionGroup).toBeTruthy()
+    expect(visionGroup.find('input[placeholder="https://api.openai.com/v1/chat/completions"]').exists()).toBe(true)
+    expect(w.findAll('button').some((b) => b.attributes('title') === '本地模型（自动检测）')).toBe(false)
   })
 
   it('switchLib 切换记忆库', async () => {
@@ -394,17 +375,6 @@ describe('Settings.vue', () => {
     expect(w.vm.installResult.message).toBe('依赖安装完成')
     expect(w.vm.installingDeps).toBe(false)
     expect(reqs).toContain('POST')
-  })
-
-  it('onVisionBackendChange 本地模式时加载视觉模型列表（副作用验证）', async () => {
-    mockApi()
-    const w = await mountSettings()
-    // 断言真实副作用：loadVisionModels 填充 visionModelList（来自 /api/management/vision-models mock）
-    w.vm.visionModelList = []
-    w.vm.visionBackend = 'local'
-    w.vm.onVisionBackendChange()
-    await new Promise((r) => setTimeout(r, 30))
-    expect(w.vm.visionModelList).toEqual(['mlx'])
   })
 
   it('loadMemoryLibs 全部失败后重试 3 次并 toast', async () => {
@@ -712,25 +682,20 @@ describe('Settings.vue', () => {
     expect(w.vm.installResult?.message).toBe('已安装')
   })
 
-  it('感知 tab：视觉 API 字段 + 本地模型切换 + 桌宠字段', async () => {
+  it('感知 tab：云端视觉模式持久化与敏感字段引导', async () => {
     mockApi()
     const w = await mountSettings()
     await w.findAll('.settings-tab').find((t) => t.text() === '感知').trigger('click')
-    // 视觉后端 → API（onVisionBackendChange 触发）
-    await w.findAll('button').find((b) => b.text().trim() === 'API').trigger('click')
-    expect(w.vm.visionBackend).toBe('api')
-    // 填视觉 API 字段（txtCfg setter → PUT）
-    const visionGroup = w.findAll('.settings-group').find((g) => g.text().includes('视觉模型'))
-    await visionGroup.find('input[placeholder="https://api.openai.com/v1/chat/completions"]').setValue('https://vision')
-    expect(w.vm.visionApiUrl).toBe('https://vision')
-    expect(writes.some((x) => x.url.includes('VISION_API_URL'))).toBe(true)
-    await visionGroup.find('input[placeholder="sk-..."]').setValue('sk-v')
-    expect(w.vm.visionApiKey).toBe('sk-v')
-    await visionGroup.find('input[placeholder="openai"]').setValue('openai')
-    expect(w.vm.visionApiFormat).toBe('openai')
-    // 切回本地（视觉后端，title 定位避免与语音本地按钮重名）→ 加载本地模型列表
-    await w.findAll('button').find((b) => b.attributes('title') === '本地模型（自动检测）').trigger('click')
-    expect(w.vm.visionBackend).toBe('local')
+    await new Promise((r) => setTimeout(r, 20))
+    const visionGroup = w.findAll('.settings-group').find((g) => g.text().includes('云端视觉模型'))
+    // 对话图片模式直接持久化
+    await visionGroup.findAll('button').find((b) => b.text().includes('直连')).trigger('click')
+    expect(w.vm.chatImageMode).toBe('direct')
+    expect(writes.some((x) => x.url.includes('CHAT_IMAGE_MODE'))).toBe(true)
+    // 云端 API 字段输入框存在，不再显示本地模型选项
+    expect(visionGroup.find('input[placeholder="https://api.openai.com/v1/chat/completions"]').exists()).toBe(true)
+    expect(visionGroup.find('input[placeholder="sk-..."]').exists()).toBe(true)
+    expect(visionGroup.find('input[placeholder="openai"]').exists()).toBe(true)
   })
 
   it('高级 tab：配置行编辑（editConfig + prompt）', async () => {
@@ -881,5 +846,178 @@ it('感知 tab：心理活动专用模型配置独立保存', async () => {
     expect.arrayContaining(['MENTAL_MODEL_API_URL', 'MENTAL_MODEL_NAME', 'MENTAL_MODEL_MAX_TOKENS'])
   )
   expect(w.vm.mentalModelForm.NAME).toBe('dots/mental-test')
+  vi.restoreAllMocks()
+})
+
+it('感知 tab：声纹识别开关/说话人列表/注册与删除 + 主动视觉开关', async () => {
+  const speakerList = [{ name: '主人', sample_count: 2 }]
+  routeFetch([
+    { match: '/api/config/memory-libs', data: { success: true, data: { libs: [], current: '默认' } } },
+    { match: '/api/config/', data: (u, init) => {
+      writes.push({ url: String(u), method: init?.method, body: JSON.parse(init.body) })
+      return { success: true }
+    } },
+    { match: '/api/config', data: { success: true, data: {
+      VOICEPRINT_ENABLED: false,
+      VOICEPRINT_THRESHOLD: 0.75,
+      VOICEPRINT_AUTO_REGISTER: false,
+      PERCEPTION_PROACTIVE_VISION_ENABLED: false,
+      PERCEPTION_PROACTIVE_VISION_COOLDOWN: 15,
+    } } },
+    { match: '/api/data-process/speaker/list', data: () => ({ success: true, data: { speakers: [...speakerList], count: speakerList.length } }) },
+    { match: '/api/data-process/speaker/register', data: (u, init) => {
+      writes.push({ url: String(u), method: init?.method })
+      speakerList.push({ name: '访客A', sample_count: 1 })
+      return { success: true }
+    } },
+    { match: '/api/data-process/speaker/identify', data: () => ({ success: true, data: { identified: true, speaker: '主人', similarity: 0.89 } }) },
+    { match: '/api/data-process/speaker/', data: (u, init) => {
+      writes.push({ url: String(u), method: init?.method })
+      const idx = speakerList.findIndex((s) => u.includes(encodeURIComponent(s.name)))
+      if (idx >= 0) speakerList.splice(idx, 1)
+      return { success: true }
+    } },
+    { match: '/api/management/thinking', data: { success: true, data: { models: {} } } },
+    { match: '/api/management/vision-models', data: { success: true, data: { models: [], dir: '' } } },
+    { match: '/api/', data: { success: true, data: { version: '1.0.0', storage_path: '/tmp/c' } } },
+  ])
+  const w = await mountSettings()
+  await w.findAll('.settings-tab').find((t) => t.text() === '感知').trigger('click')
+  await new Promise((r) => setTimeout(r, 40))
+
+  // 已加载说话人列表
+  expect(w.text()).toContain('主人')
+
+  // 切换声纹开关持久化（主动视觉注入已移除）
+  w.vm.voiceprintEnabled = true
+  w.vm.voiceprintAutoRegister = true
+  await new Promise((r) => setTimeout(r, 30))
+  const cfgKeys = writes.filter((x) => x.url.includes('/api/config/')).map((x) => decodeURIComponent(x.url.split('/api/config/')[1]))
+  expect(cfgKeys).toEqual(expect.arrayContaining(['VOICEPRINT_AUTO_REGISTER']))
+
+  // 上传音频注册新说话人 + 识别测试 + 删除说话人
+  w.vm.newSpeakerName = '访客A'
+  await w.vm.registerSpeakerBlob(new Blob(['fake-audio'], { type: 'audio/webm' }))
+  await new Promise((r) => setTimeout(r, 30))
+  expect(w.vm.speakers.some((s) => s.name === '访客A')).toBe(true)
+
+  await w.vm.identifySpeakerBlob(new Blob(['fake-audio'], { type: 'audio/webm' }))
+  expect(w.vm.speakerIdentifyResult.speaker).toBe('主人')
+
+  const delPromise = w.vm.deleteSpeakerProfile('访客A')
+  await new Promise((r) => setTimeout(r, 10))
+  resolveDialog(true)
+  await delPromise
+  expect(w.vm.speakers.some((s) => s.name === '访客A')).toBe(false)
+
+  w.unmount()
+  vi.restoreAllMocks()
+})
+
+it('设置-系统：本地模型预加载开关、依赖检测多选下载与实时进度条渲染', async () => {
+  const writes = []
+  let installedResem = false
+  let pollStep = 0
+  const makeDoctor = () => ({
+    success: true,
+    data: {
+      healthy: true,
+      checks: [
+        { name: 'ffmpeg', ok: true, severity: 'required', installable: true, size_hint: '~60 MB', heavy_memory: false, detail: 'ffmpeg ok' },
+        { name: 'resemblyzer', ok: installedResem, severity: 'optional', installable: true, size_hint: '~40 MB', heavy_memory: false, detail: installedResem ? 'ok' : 'missing' },
+        { name: 'vision_local_deps', ok: false, severity: 'optional', installable: true, size_hint: '~400 MB / 4GB+ 内存', heavy_memory: true, detail: 'optional local vision' },
+      ],
+    },
+  })
+  routeFetch([
+    { match: '/api/config/memory-libs', data: { success: true, data: { libs: [], current: '' } } },
+    { match: '/api/config/', data: (u, init) => {
+      writes.push({ url: String(u), method: init?.method, body: init?.body ? JSON.parse(init.body) : null })
+      return { success: true }
+    } },
+    { match: '/api/config', data: { success: true, data: {
+      VISION_BACKEND: 'api',
+      VISION_PRELOAD_ON_STARTUP: false,
+      EMBEDDING_PRELOAD_ON_STARTUP: true,
+    } } },
+    { match: '/api/system/doctor', data: () => makeDoctor() },
+    { match: '/api/management/install-tasks/inst_01/stream', data: () => ({ ok: false, status: 500 }) },
+    { match: '/api/management/install-tasks/inst_01', data: () => {
+      pollStep += 1
+      if (pollStep === 1) {
+        return {
+          success: true,
+          data: {
+            task_id: 'inst_01', status: 'running', overall_percent: 55, done_count: 0, total_count: 1,
+            current_component: 'resemblyzer',
+            items: [{ component: 'resemblyzer', status: 'running', percent: 55, stage: '正在下载 resemblyzer', downloaded_bytes: 524288, total_bytes: 1048576, logs: ['Downloading resemblyzer'] }],
+          },
+        }
+      }
+      installedResem = true
+      return {
+        success: true,
+        data: {
+          task_id: 'inst_01', status: 'done', overall_percent: 100, done_count: 1, total_count: 1,
+          current_component: '',
+          items: [{ component: 'resemblyzer', status: 'installed', percent: 100, stage: 'resemblyzer 安装完成', downloaded_bytes: 1048576, total_bytes: 1048576, logs: ['Successfully installed resemblyzer'] }],
+        },
+      }
+    } },
+    { match: '/api/management/install-tasks', data: (u, init) => {
+      if (init?.method === 'POST') {
+        writes.push({ url: String(u), method: 'POST', body: JSON.parse(init.body) })
+        return {
+          success: true,
+          data: {
+            task_id: 'inst_01', status: 'running', overall_percent: 10, done_count: 0, total_count: 1,
+            current_component: 'resemblyzer',
+            items: [{ component: 'resemblyzer', status: 'running', percent: 10, stage: '正在解析依赖', downloaded_bytes: 0, total_bytes: 0, logs: [] }],
+          },
+        }
+      }
+      return { success: true, data: { tasks: [] } }
+    } },
+    { match: '/api/management/thinking', data: { success: true, data: { models: {} } } },
+    { match: '/api/management/vision-models', data: { success: true, data: { models: [], dir: '' } } },
+    { match: '/api/', data: { success: true, data: { version: '1.0.0', storage_path: '/tmp/c' } } },
+  ])
+
+  const w = await mountSettings()
+  await w.findAll('.settings-tab').find((t) => t.text() === '系统').trigger('click')
+  await new Promise((r) => setTimeout(r, 40))
+
+  // 1) 本地模型与内存策略卡片渲染 + Embedding 预加载开关持久化（不再有本地视觉开关）
+  expect(w.text()).toContain('本地模型与内存策略')
+  expect(w.vm.embeddingPreloadOnStartup).toBe(true)
+  w.vm.embeddingPreloadOnStartup = false
+  await new Promise((r) => setTimeout(r, 20))
+  const cfgWrites = writes.filter((x) => x.url.includes('/api/config/')).map((x) => [decodeURIComponent(x.url.split('/api/config/')[1]), x.body?.value])
+  expect(cfgWrites).toEqual(expect.arrayContaining([
+    ['EMBEDDING_PRELOAD_ON_STARTUP', false],
+  ]))
+
+  // 2) 全选常规缺失：自动选中 resemblyzer，但不自动勾选高内存 vision_local_deps
+  w.vm.selectStandardMissing()
+  await w.vm.$nextTick()
+  expect(w.vm.selectedComponents).toEqual(['resemblyzer'])
+
+  // 3) 启动所选下载 → 进度面板渲染并实时推进到 100%，自动刷新 doctor
+  await w.vm.startComponentDownload(w.vm.selectedComponents)
+  await w.vm.$nextTick()
+  const postTask = writes.find((x) => x.url.includes('/api/management/install-tasks') && x.method === 'POST')
+  expect(postTask?.body).toEqual({ components: ['resemblyzer'] })
+  expect(w.find('.install-progress-box').exists()).toBe(true)
+  expect(w.find('.progress-fill').attributes('style')).toContain('10%')
+
+  // 等待轮询推进至完成（100%）
+  await new Promise((r) => setTimeout(r, 950))
+  expect(w.vm.activeInstallTask.status).toBe('done')
+  expect(w.vm.activeInstallTask.overall_percent).toBe(100)
+  expect(w.find('.progress-fill').attributes('style')).toContain('100%')
+  expect(w.vm.selectedComponents).toEqual([])
+  expect(w.vm.doctor.checks.find((c) => c.name === 'resemblyzer').ok).toBe(true)
+
+  w.unmount()
   vi.restoreAllMocks()
 })

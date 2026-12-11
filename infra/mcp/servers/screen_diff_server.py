@@ -15,14 +15,17 @@ MCP Screen Diff Server — 像素级帧差检测
 import base64
 import io
 import json
-import subprocess
 import sys
-import tempfile
 import os
 import traceback
 import time
 
 import numpy as np
+
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+
 from utils.logger import setup_logger
 
 
@@ -374,7 +377,7 @@ def main():
     # 防残留: 绑定后端进程（env > ~/.cortex/backend_pid.json），后端退出则自动退出。
     # 正常路径靠 stdin EOF 退出，此处兜底 stdin 被重定向/未关闭的场景。
     try:
-        _root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
+        _root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
         if _root not in sys.path:
             sys.path.insert(0, _root)
         from infra.watchdog import bind_backend
@@ -413,6 +416,8 @@ def main():
             _handle_list_tools(req)
         elif method == "tools/call":
             _handle_call_tool(req)
+        elif "id" in req:
+            _send({"jsonrpc": "2.0", "id": req.get("id"), "error": {"code": -32601, "message": f"Method not found: {method}"}})
 
         # 心跳日志（不依赖 stderr 事件）
         now = time.time()

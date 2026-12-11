@@ -628,7 +628,7 @@ MCPServerManager
 └── _refresh_tools(name)            # 重连成功后刷新工具索引（模型可见列表即时更新）
 ```
 
-- **独立热插拔**：`remove_server` 逆序清理（先摘工具让模型立刻看不到 → 断开 → 清索引），不影响其他 server；`replace_server` 改配置热替换
+- **独立热插拔**：`remove_server` 逆序清理（先摘工具让模型立刻看不到 → 断开 → 清索引），不影响其他 server；`replace_server` 改配置热替换（14 个配置字段保真，先连新再切旧，失败保留旧连接，在途调用排空）；已通过 `mcp_replace_server` 工具暴露给模型（large 白名单）
 - **自动重连**：`MCPServerConfig.reconnect` 配置开启，断线后指数退避自愈，重连成功后重新 list_tools
 - **防任务遗留**：`remove_server`/`shutdown` 停止全部监控任务（asyncio task cancel + 停止事件），杜绝后台任务泄漏
 
@@ -841,7 +841,7 @@ run_learn_pipeline() 自动执行
 - 并发保护：`asyncio.Lock` 限制同时只能执行一个学习管线
 - 超时保护：整体 120 秒超时
 - 精度降级检测：识别 OCR-only 低精度模式，提前报错
-- 语义动作：`click_element("保存按钮")` 在运行时重新通过 OmniParser 检测坐标，不依赖固定像素位置
+- 语义动作：`click_element("保存按钮")` 在运行时重新通过 OmniParser 检测坐标，不依赖固定像素位置（历史 Learn Mode 管线已移除；当前可用形态是 `ui_find_and_click` / `ui_type_at_element` / `ui_hover_element` / `ui_scroll_at_element` / `ui_find_image` 五个元素级工具，见 `infra/tool_manager/tools/ui_semantic_tools.py`）
 
 ---
 
@@ -891,7 +891,7 @@ infra/tool_manager/tool_registry.py          # 进程级注册表，本身不管
 ├── @ToolRegistry.register / register(replace=False)  # 「核心声明这块槽归我」→ 重名即 DuplicateToolError
 ├── ToolRegistry.provide(name, func, plugin_name=…)   # 「插件有意接管」→ 允许遮蔽，返回 undo
 ├── ToolRegistry.register_tool(…)                     # 历史覆盖写（management 侧依赖 source="dynamic"），不走重名拒绝
-└── get_plugins() / list_by_source() / unregister_by_plugin()   # 由 provide 填入的 source/plugin_name 喂活
+└── get_plugins() / list_by_source()                       # 由 provide 填入的 source/plugin_name 喂活；卸载走 undo（身份守卫）
 
 modules/shared/plugin_api.py                 # 契约层：只加时效，不碰依赖方向
 ├── Ctx                    具名服务槽（沿父链解析）+ LIFO 效应栈 + 子作用域

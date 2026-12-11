@@ -37,16 +37,14 @@ class PetEngine:
         self._reply_listeners = []  # (session_id, 回调) 前端/桌宠订阅回复
         self.last_reply = None       # {"time": epoch, "text": str} 桌宠窗口轮询取
         self._loop = None
-        # 输出前视觉注入的缓存/熔断（不做持续后台检测）：
-        #   _vision_cache 命中窗口内复用，避免连续问答重复花钱
-        #   _vision_fail_at 连续失败后短暂静默，避免每次回复被坏后端拖慢
-        self._vision_cache: Dict[str, Any] = {"time": 0.0, "text": ""}
-        self._vision_fail_at: float = 0.0
+        # 同 API 多模态截图短缓存（仅在视觉 API == 桌宠文本 API 时按需附原图，不做视觉文本注入）
+        self._screen_img_cache: Dict[str, Any] = {"time": 0.0, "dataurl": ""}
         # 实时语音：转写文字先进缓冲，等冷却（min_think_interval）到了再合并唤醒
         self._loop_async = None
         self._pending_voice: list = []
         self._wake_task = None
         self._mic = None
+        self._last_rejected_reason: str = ""
         self._player = _AudioPlayer()
 
 # @link:block FnModulesDesktopPetPetEngineGetInstance_6ca107 = Structure
@@ -117,7 +115,7 @@ class PetEngine:
                 PerceptionEventType.SPEECH_DETECTED,
                 async_handler=self._on_speech,
             )
-            logger.info("[Pet] 桌宠已启动（独立页面形态 + 语音订阅；视觉仅在输出前采集注入）")
+            logger.info("[Pet] 桌宠已启动（独立页面形态 + 语音订阅）")
         else:
             logger.warning("[Pet] 无事件总线，语音触发不可用")
 
@@ -134,13 +132,13 @@ class PetEngine:
             except Exception:
                 pass
             self._wake_task = None
-        getattr(self, "_pending_voice", []).clear()
         mic = getattr(self, "_mic", None)
         if mic is not None:
             try:
                 mic.stop()
             except Exception as _mic_err:
                 logger.debug(f"[Pet] 停止麦克风失败: {_mic_err}")
+        getattr(self, "_pending_voice", []).clear()
         player = getattr(self, "_player", None)
         if player is not None:
             try:
@@ -158,14 +156,16 @@ class PetEngine:
             self.task_queue.shutdown()
         except Exception as _q_err:
             logger.debug(f"[Pet] 关闭任务队列失败: {_q_err}")
-        mem_client = getattr(self, "_memory_client", None)
-        if mem_client is not None:
-            try:
-                from infra.model.config_fingerprint import close_client_session
-                close_client_session(mem_client)
-            except Exception as _swallowed_err:
-                logger.debug(f"[stop] close memory client: {_swallowed_err}")
-            self._memory_client = None
+        for attr in ("_client", "_memory_client"):
+            cli = getattr(self, attr, None)
+            if cli is not None:
+                try:
+                    from infra.model.config_fingerprint import close_client_session
+                    close_client_session(cli)
+                except Exception as _swallowed_err:
+                    logger.debug(f"[stop] close {attr}: {_swallowed_err}")
+                setattr(self, attr, None)
+        self._client_cfg = None
         logger.info("[Pet] 桌宠已停止")
 
     # ── 独立 LLM client（PetConfig 的 API 配置，未配置时回退全局） ──
@@ -203,19 +203,38 @@ class PetEngine:
     def _build_client(cfg: dict):
         from infra.model.large_model_client import LargeModelClient
         from config.settings import settings
+
+        api_url = cfg.get("api_url") or None
+        # 桌宠配置没填 format/provider 时，必须按它自己的 api_url 推断，
+        # 不能继承全局大模型设置：全局切成 Gemini 后曾把 DeepSeek 也当成
+        # Gemini 调（URL 变成 ...:generateContent → 401）。
+        api_format = (cfg.get("api_format") or "").strip()
+        api_provider = (cfg.get("api_provider") or "").strip()
+        if not api_format:
+            api_format = LargeModelClient._detect_api_format(api_url or "")
+        if not api_provider:
+            api_provider = api_format
         return LargeModelClient(
             api_key=cfg.get("api_key") or None,
-            api_url=cfg.get("api_url") or None,
-            api_format=cfg.get("api_format") or "",
+            api_url=api_url,
+            api_format=api_format,
             model_name=cfg.get("api_model") or None,
-            api_provider=cfg.get("api_provider") or "",            enable_thinking=settings.LARGE_MODEL_ENABLE_THINKING,
+            api_provider=api_provider,
+            enable_thinking=settings.LARGE_MODEL_ENABLE_THINKING,
             timeout=180,
         )
 
     # ── 实时语音（后端麦克风）：转写累积 + 冷却唤醒 ──
 
 # @link:block FnModulesDesktopPetPetEngineSubmitUtterance_438fac = Structure
-    def submit_utterance(self, text: str, source: str = "mic") -> None:
+    def submit_utterance(
+        self,
+        text: str,
+        source: str = "mic",
+        *,
+        owner_verified: bool = True,
+        speaker_role: str = "owner",
+    ) -> None:
         """接收一段转写文字：入缓冲，等冷却后合并唤醒（线程安全）
 
         冷却时间 = 桌宠配置的 min_think_interval（用户自己设的那个间隔）。
@@ -224,7 +243,11 @@ class PetEngine:
         text = (text or "").strip()
         if not text or not self._running:
             return
-        # 用户在说话 → 立刻停掉正在播的 TTS（打断）
+        if not owner_verified or (speaker_role and speaker_role != "owner"):
+            self._last_rejected_reason = "not_owner"
+            logger.info(f"[Pet] 丢弃未通过主人验证的语音输入 (source={source}, role={speaker_role})")
+            return
+        # 主人在说话 → 立刻停掉正在播的 TTS（打断）
         player = getattr(self, "_player", None)
         if player is not None:
             try:
@@ -238,7 +261,7 @@ class PetEngine:
         try:
             loop.call_soon_threadsafe(self._queue_utterance, text)
         except RuntimeError as e:
-            logger.debug(f"[Pet] 转写入队失败（循环已关闭）: {e}")
+            logger.warning(f"[Pet] 转写入队失败，前端看不到增量文本: {e}")
 
 # @link:block FnModulesDesktopPetPetEngineQueueUtterance_69f805 = Structure
     def _queue_utterance(self, text: str) -> None:
@@ -302,16 +325,18 @@ class PetEngine:
 
 # @link:block FnModulesDesktopPetPetEngineRefreshVoice_e00159 = Structure
     def refresh_voice(self) -> None:
-        """按 realtime_voice 开关启停麦克风（配置变更 / 启动时调用）"""
+        """按集中语音策略启停常开麦克风（仅当 主人已配置 + 声纹开启 + 请求常开 时启动）"""
         if not self._running:
             return
-        want = False
+        from modules.desktop_pet.voice.voice_policy import evaluate_voice_policy
         try:
-            want = bool(self.config.get("realtime_voice"))
+            cfg = self.config
         except Exception:
-            want = False
+            cfg = {}
+        policy = evaluate_voice_policy(pet_config=cfg)
+        want_always_on = policy["effective_mode"] == "always_on"
         mic = getattr(self, "_mic", None)
-        if want:
+        if want_always_on:
             if mic is None:
                 from modules.desktop_pet.voice.mic_listener import BackendMicListener
                 mic = BackendMicListener(
@@ -321,34 +346,74 @@ class PetEngine:
                 self._mic = mic
             if not mic.running and not mic.start():
                 logger.warning(f"[Pet] 麦克风监听启动失败: {mic.last_error}")
-        elif mic is not None and mic.running:
-            mic.stop()
+        else:
+            if policy["requested_always_on"] and policy["blocked_reason"]:
+                logger.info(
+                    f"[Pet] 已请求常开但被策略降级为手动模式 (reason={policy['blocked_reason']})"
+                )
+            if mic is not None and mic.running:
+                mic.stop()
 
 # @link:block FnModulesDesktopPetPetEngineVoiceStatus_eed62d = Structure
     def voice_status(self) -> dict:
-        """实时语音状态（给前端显示“正在听/识别中”）"""
+        """实时语音状态（给前端显示模式、策略拦截原因与麦克风状态）"""
+        from modules.desktop_pet.voice.voice_policy import evaluate_voice_policy
+        from modules.perception.voiceprint_gate import get_dropped_segments_count
+
         mic_obj = getattr(self, "_mic", None)
         mic = mic_obj.status() if mic_obj is not None else {
             "running": False, "state": "idle", "last_error": "",
             "energy_threshold": 0, "silence_duration": 0, "heard_anything": False,
         }
+        try:
+            cfg = self.config
+        except Exception:
+            cfg = {}
+        policy = evaluate_voice_policy(pet_config=cfg)
+        last_rejected = (
+            (mic.get("last_rejected_reason") if isinstance(mic, dict) else "")
+            or getattr(self, "_last_rejected_reason", "")
+        )
         return {
             **mic,
             "pending": len(getattr(self, "_pending_voice", [])),
             "cooldown": self._cooldown_seconds(),
+            "owner_configured": policy["owner_configured"],
+            "owner_name": policy["owner_name"],
+            "voiceprint_enabled": policy["voiceprint_enabled"],
+            "requested_always_on": policy["requested_always_on"],
+            "effective_mode": policy["effective_mode"],
+            "always_on_allowed": policy["always_on_allowed"],
+            "blocked_reason": policy["blocked_reason"],
+            "last_rejected_reason": last_rejected,
+            "dropped_segments": get_dropped_segments_count(),
         }
 
     # ── 语音触发 ──
 
 # @link:block FnModulesDesktopPetPetEngineOnSpeech_1fa161 = Structure
     async def _on_speech(self, event) -> None:
-        """语音事件 → 入队桌宠对话（串行队列统一消费）"""
+        """语音事件 → 校验主人标识 → 入队桌宠对话（串行队列统一消费）"""
         if not self.enabled:
             return
         try:
-            text = (event.payload or {}).get("text", "") if hasattr(event, "payload") else ""
+            payload = (event.payload or {}) if hasattr(event, "payload") else {}
+            text = payload.get("text", "")
             if not text or not text.strip():
                 return
+            owner_verified = payload.get("owner_verified")
+            speaker_role = payload.get("speaker_role")
+            if owner_verified is False or (speaker_role is not None and speaker_role != "owner"):
+                self._last_rejected_reason = "not_owner"
+                logger.info("[Pet] 丢弃非主人 SPEECH_DETECTED 事件")
+                return
+            if owner_verified is not True:
+                from modules.desktop_pet.voice.voice_policy import evaluate_voice_policy
+                policy = evaluate_voice_policy(pet_config=self.config)
+                if policy["owner_configured"]:
+                    self._last_rejected_reason = "owner_not_verified"
+                    logger.info("[Pet] 已配置主人声纹，丢弃未携带 owner_verified=True 的语音事件")
+                    return
             reply = await self.chat(text.strip())
             if not reply:
                 return
@@ -372,6 +437,7 @@ class PetEngine:
         """
         if not self.enabled:
             return ""
+        fut = None
         try:
             # @link:block Pet_Think = Think · Write
             fut = await self.task_queue.submit("chat", lambda: self.loop.run(self, text))
@@ -386,6 +452,12 @@ class PetEngine:
         except Exception as e:
             logger.error(f"[Pet] 对话失败: {e}")
             return ""
+        finally:
+            # 语音打断/外部取消时（CancelledError）必须取消在途 PetTask，避免后台孤儿任务继续烧 token 并堵死队列
+            if fut is not None and not fut.done():
+                pt = getattr(fut, "_pet_task", None)
+                if pt is not None:
+                    pt.cancel()
 
 # @link:block FnModulesDesktopPetPetEngineStreamChat_3b7d61 = Structure
     async def stream_chat(self, text: str, extra_system: str = "", on_reasoning: Optional[Callable[[str], None]] = None):
@@ -405,7 +477,7 @@ class PetEngine:
                 if t != ROUND_DONE:
                     collected.append(t)
             except Exception as _swallowed_err:
-                logger.debug(f"[on_token] ignored Exception: {_swallowed_err}")
+                logger.warning(f"[on_token] 增量推送失败，前端流式文本可能缺失: {_swallowed_err}")
 
 # @link:block FnModulesDesktopPetPetEngineOnTool_8eacd3 = Structure
         def on_tool(kind: str, info: dict):
@@ -429,7 +501,7 @@ class PetEngine:
                     payload["view"] = None
                 queue.put_nowait(TOOL_PREFIX + json.dumps(payload, ensure_ascii=False))
             except Exception as _swallowed_err:
-                logger.debug(f"[on_tool] ignored Exception: {_swallowed_err}")
+                logger.warning(f"[on_tool] 工具事件推送失败: {_swallowed_err}")
 
         # 串行队列：流式对话作为任务入队，等待 worker 执行期间挂起（不占 SSE 连接），
         # 轮到本任务时才开始跑模型 —— 页面聊天/语音/定时思考统一串行。
@@ -454,14 +526,11 @@ class PetEngine:
                     yield token
                 except asyncio.TimeoutError:
                     continue
-            # 任务异常且无任何产出 → 向上传播，让 SSE 层发 error 帧而不是静默"无回复"
+            # 任务异常 → 向上传播，让 SSE 层发 error 帧（绝不再把已流式推送过的 collected 重复 yield）
             await task
         except Exception as e:
             logger.error(f"[Pet] 流式对话失败: {e}")
-            if collected:
-                yield "".join(collected)
-            else:
-                raise
+            raise
         finally:
             # 消费结束/异常/SSE 断开（CancelledError）/生成器被关闭（GeneratorExit）：
             # 任务未跑完（排队中或执行中）则取消，worker 跳过继续下一个
@@ -525,6 +594,11 @@ class PetEngine:
                     if self.config.get("memory_enabled", True):
                         active_pid = store.get_active_persona_id()
                         store.bump_memory_extract_count(active_pid, user_history_id)
+                # 工具观察结果（[tool_name 结果] {...}）仅作为模型内部 ReAct 上下文与 ToolCard 事件，
+                # 严禁作为 assistant 对话文本写入面向前端展示的 pet_history / last_reply 或误发 ROUND_DONE
+                if is_tool:
+                    logger.debug(f"[Pet] 工具观察（不落聊天历史）: {m[:60]}")
+                    return
                 # 防重护栏：主动思考产出与库内最近一条 assistant 完全相同 →
                 # 模型在复述旧话，不落库（否则重开页面历史里全是同一句）
                 # <say> 只是发声标记，不写入历史/气泡
@@ -555,7 +629,7 @@ class PetEngine:
                                 pid, self._get_memory_model_client(),
                             )
                     except Exception as _mem_err:
-                        logger.debug(f"[Pet] 记忆提炼调度失败: {_mem_err}")
+                        logger.warning(f"[Pet] 记忆提炼调度失败: {_mem_err}")
                 # 通知 SSE 层一轮完整回复已产出（前端结束"接收中"，准备下一轮）
                 on_token("\x00ROUND_DONE\x00")
             except Exception as ex:
@@ -625,7 +699,7 @@ class PetEngine:
             try:
                 self._memory_client = self._build_client({})
             except Exception as e:
-                logger.debug(f"[Pet] 记忆提炼模型初始化失败: {e}")
+                logger.warning(f"[Pet] 记忆提炼模型初始化失败: {e}")
                 return None
         return self._memory_client
 
@@ -641,19 +715,14 @@ class PetEngine:
             extras.append(f"【当前时间】{datetime.now().strftime('%Y-%m-%d %H:%M')}")
             extras.append(f"【对话对象】{getattr(_cfg, 'USER_NAME', '用户') or '用户'}")
         except Exception as _swallowed_err:
-            logger.debug(f"[build_context] ignored Exception: {_swallowed_err}")
+            logger.warning(f"[build_context] 上下文片段获取失败，prompt 将缺少该部分: {_swallowed_err}")
         try:
             from modules.thinking.context.sources.perception_source import PerceptionSource
             frag = await PerceptionSource().collect()
             if frag and getattr(frag, "content", ""):  # type: ignore[arg-type]
                 extras.append(frag.content)
         except Exception as _swallowed_err:
-            logger.debug(f"[build_context] ignored Exception: {_swallowed_err}")
-        # 输出前视觉注入：不做持续后台检测，仅在每次即将产出前截屏 + VLM 概括。
-        # 命中缓存窗口（8s）直接复用；最近失败（60s）静默跳过，避免回复被坏后端拖慢。
-        vision = await self._capture_screen_vision()
-        if vision:
-            extras.append(f"【屏幕画面】\n{vision}")
+            logger.warning(f"[build_context] 上下文片段获取失败，prompt 将缺少该部分: {_swallowed_err}")
         try:
             from modules.desktop_pet.memory import PetMemory
             from modules.desktop_pet.store import PetStore
@@ -708,56 +777,61 @@ class PetEngine:
                             + "\n".join(f"  - {x}" for x in causal)
                         )
                 except Exception as _mem_err:
-                    logger.debug(f"[build_context] 事件记忆/因果图检索失败: {_mem_err}")
+                    logger.warning(f"[build_context] 事件记忆/因果图检索失败，prompt 缺少记忆上下文: {_mem_err}")
         except Exception as _swallowed_err:
-            logger.debug(f"[build_context] ignored Exception: {_swallowed_err}")
+            logger.warning(f"[build_context] 上下文片段获取失败，prompt 将缺少该部分: {_swallowed_err}")
         return "\n\n".join(extras)
 
-    # ── 输出前视觉采集（替代旧的持续 proactive 后台检测） ──
+    # ── 同 API 多模态直传判定（不再做独立的视觉文本注入） ──
 
-    _VISION_CACHE_TTL = 8.0      # 命中窗口：连续问答在窗口内复用，避免重复花钱
-    _VISION_FAIL_COOLDOWN = 60.0  # 失败后静默期：坏后端不拖慢每次回复
+    _SCREEN_IMG_CACHE_TTL = 8.0
 
-# @link:block FnModulesDesktopPetPetEngineCaptureScreenVision_223371 = Structure
-    async def _capture_screen_vision(self) -> str:
-        """截屏 + VLM 概括屏幕，返回描述（失败/超时/冷却期返回空串）。"""
-        now = time.time()
-        cache = getattr(self, "_vision_cache", None)
-        fail_at = getattr(self, "_vision_fail_at", 0.0)
-        if cache and (now - cache.get("time", 0) < self._VISION_CACHE_TTL):
-            return cache.get("text", "")
-        if now - fail_at < self._VISION_FAIL_COOLDOWN:
-            return ""
+# @link:block FnModulesDesktopPetPetEngineIsVisionSameAsTextApi_5e2a91 = Structure
+    def is_vision_same_as_text_api(self) -> bool:
+        """判断云端视觉 API 与桌宠当前文本 API 是否一致。
+
+        - 一致时：本轮消息可按标准多模态格式（image_url / image）随文本一起附屏截图，
+          不额外多调一次独立视觉 API。
+        - 不一致时：绝不自动调用视觉 API，仅由桌宠按需调用 understand_screen 工具。
+        """
         try:
-            import asyncio as _asyncio
+            if getattr(self, "_client_override", None) is not None:
+                return settings.vision_matches_text_api("large")
+            cfg = self.config or {}
+            return settings.vision_matches_text_api(
+                "large",
+                api_url=str(cfg.get("api_url") or ""),
+                api_key=str(cfg.get("api_key") or ""),
+                model_name=str(cfg.get("api_model") or ""),
+            )
+        except Exception:
+            return False
 
-# @link:block FnModulesDesktopPetPetEngineDo_351f7e = Structure
-            async def _do():
-                from utils.screen_capture import capture_screen_bytes
-                from infra.data_process.core.image_analyzer import ImageAnalyzer
+# @link:block FnModulesDesktopPetPetEngineCaptureScreenImageDataurl_91b4c2 = Structure
+    def capture_screen_image_dataurl(self, max_width: int = 1024) -> Optional[str]:
+        """截取屏幕并编码为标准 JPEG dataURL（供同 API 多模态随消息直传）。"""
+        now = time.time()
+        cache = getattr(self, "_screen_img_cache", None)
+        if cache and cache.get("dataurl") and (now - cache.get("time", 0.0) < self._SCREEN_IMG_CACHE_TTL):
+            return cache["dataurl"]
+        try:
+            import base64
+            import io
+            from PIL import Image
+            from utils.screen_capture import capture_screen_bytes
 
-                screen_bytes = capture_screen_bytes(max_width=768)
-                if not screen_bytes:
-                    return ""
-                # 共享单例：openai 后端初始化极轻，不 close()，避免把全局实例重置
-                analyzer = ImageAnalyzer()
-                await analyzer.initialize()
-                result = await analyzer.analyze(
-                    screen_bytes,
-                    prompt="用一两句话客观概括当前屏幕内容：什么应用、什么界面、正在做什么。",
-                )
-                return (result.get("description") or "").strip()[:300]
-
-            desc = await _asyncio.wait_for(_do(), timeout=20.0)
-            if not desc:
-                return ""
-            self._vision_cache = {"time": time.time(), "text": desc}
-            logger.info(f"[Pet] 输出前视觉注入: {desc[:80]}")
-            return desc
+            raw = capture_screen_bytes(max_width=max_width)
+            if not raw:
+                return None
+            img = Image.open(io.BytesIO(raw)).convert("RGB")
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=80)
+            dataurl = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+            self._screen_img_cache = {"time": time.time(), "dataurl": dataurl}
+            return dataurl
         except Exception as e:
-            self._vision_fail_at = time.time()
-            logger.warning(f"[Pet] 输出前视觉采集失败 (非致命，{self._VISION_FAIL_COOLDOWN:.0f}s 内跳过): {e}")
-            return ""
+            logger.debug(f"[Pet] 同 API 屏幕截屏编码失败: {e}")
+            return None
 
 # @link:block FnModulesDesktopPetPetEngineBuildMessages_d7f109 = Structure
     def build_messages(self, text: str, extra_system: str = ""):
@@ -781,7 +855,7 @@ class PetEngine:
                 if role in ("user", "assistant") and content:
                     history.append(ChatMessage(role=role, content=content))
         except Exception as _swallowed_err:
-            logger.debug(f"[build_messages] ignored Exception: {_swallowed_err}")
+            logger.warning(f"[build_messages] 上下文获取失败，prompt 将缺少该部分: {_swallowed_err}")
 
         system = cfg.get("persona") or (
             "你是桌面上的 AI 桌宠助手，像 Siri 一样用语音和用户交流。"
@@ -820,8 +894,9 @@ class PetEngine:
             store = PetStore.get_instance()
             store.add_history("user", text)
             store.add_history("assistant", reply)
-        except Exception as _swallowed_err:
-            logger.debug(f"[save_pair] ignored Exception: {_swallowed_err}")
+        except Exception as e:
+            # 桌宠历史的唯一落库点：失败会让整段对话从历史中消失
+            logger.warning(f"[Pet] 对话历史落库失败: {e}", exc_info=True)
 
 # @link:block FnModulesDesktopPetPetEngineEmitReply_5140bb = Structure
     async def emit_reply(self, reply: str) -> None:
@@ -838,7 +913,7 @@ class PetEngine:
                 persist=False,
             )
         except Exception as e:
-            logger.debug(f"[Pet] 广播回复失败: {e}")
+            logger.warning(f"[Pet] 广播回复失败，前端看不到回复气泡: {e}", exc_info=True)
 
 # @link:block FnModulesDesktopPetPetEngineAfterReply_0aef08 = Structure
     async def _after_reply(self, reply: str, user_turn: bool = True) -> None:
@@ -852,18 +927,49 @@ class PetEngine:
         from modules.desktop_pet.speech import clean_for_tts, has_say, split_speech
         visible, spoken = split_speech(reply)
         if not has_say(reply):
-            spoken = visible if user_turn else ""
+            auto_speak = False
+            try:
+                from modules.desktop_pet.store import PetStore
+                auto_speak = bool(PetStore.get_instance().get_config().get("auto_speak"))
+            except Exception as e:
+                logger.debug(f"[Pet] 读取 auto_speak 配置失败: {e}")
+            # 开关打开后，每次文本输出都朗读（包括自主思考的回复）；
+            # 显式 <say> 标记仍然优先，只朗读标记内容。
+            spoken = visible if (user_turn or auto_speak) else ""
         self.last_reply = {"time": time.time(), "text": visible or reply}
         tts_text = clean_for_tts(spoken)
+
+        # 实时语音：把状态机从 THINKING 推进到 SPEAKING，并在 TTS 就绪时推 URL 给前端。
+        # 没有活跃的实时语音管线时这些调用是 no-op（半双工路径不受影响）。
+        notify_reply_started = notify_tts_ready = notify_tts_finished = None
+        realtime_active = False
+        try:
+            from modules.desktop_pet.voice.pipeline import (
+                notify_reply_started, notify_tts_ready, notify_tts_finished,
+                has_active_pipeline,
+            )
+            notify_reply_started()
+            # 全双工连接存在时音频只经 WS 推给浏览器播放，避免本地 afplay 双播放
+            realtime_active = has_active_pipeline()
+        except Exception as e:
+            logger.warning(f"[Pet] 实时语音通知不可用: {e}")
+
         if tts_text:
             try:
                 from modules.desktop_pet.voice import tts as pet_tts
                 path = await asyncio.to_thread(pet_tts.synthesize, tts_text)
                 player = getattr(self, "_player", None)
-                if path and player is not None:
+                if path and player is not None and not realtime_active:
                     player.play_async(path)
+                if path and notify_tts_ready:
+                    notify_tts_ready(path)
             except Exception as e:
-                logger.debug(f"[Pet] TTS 失败: {e}")
+                logger.warning(f"[Pet] TTS 失败，用户听不到回复: {e}", exc_info=True)
+                if notify_tts_finished:
+                    notify_tts_finished()
+        elif notify_tts_finished:
+            # 无需播报（内心独白）→ 直接回 IDLE，避免状态机卡住
+            notify_tts_finished()
         await self.emit_reply(visible or reply)
 
 # @link:block FnModulesDesktopPetPetEngineIsActive_71f960 = Structure
@@ -879,36 +985,19 @@ class PetEngine:
         基于最新一条 assistant 做比对（get_history 已改为取最新 N 条）。
         """
         try:
-            rows = store.get_history(limit=1)
+            rows = store.get_history(limit=10)
             if not rows:
                 return False
-            last_assistant = rows[-1].get("content")
+            last_assistant = None
+            for r in reversed(rows):
+                if r.get("role") == "assistant" and r.get("content"):
+                    last_assistant = r.get("content")
+                    break
             if not last_assistant:
                 return False
             return last_assistant.strip() == message.strip()
         except Exception:
             return False
-
-# @link:block FnModulesDesktopPetPetEngineLastAssistantSameAsRaw_799b69 = Structure
-    @staticmethod
-    def _last_assistant_same_as_raw(engine_self, message: str, store) -> Optional[str]:
-        """供测试审计：与防重轴缘一致的最新 assistant 内容（命中时返回该内容，否则 None）
-
-        用于测试捕获防重轴缘命中，并揭示为什么重复落库还是发生（
-        比如 get_history 返回的是旧缓存而非最新写入的行）。
-        """
-        try:
-            rows = store.get_history(limit=1)
-            if not rows:
-                return None
-            last = rows[-1].get("content")
-            if not last:
-                return None
-            if last.strip() == message.strip():
-                return last
-            return None
-        except Exception:
-            return None
 
 class _AudioPlayer:
     """可打断的 TTS 播放器
@@ -922,23 +1011,22 @@ class _AudioPlayer:
         self._proc = None
         self._lock = threading.Lock()
         self._thread = None
-
-# @link:block FnModulesDesktopPetPetEnginePlaying_58aa73 = Structure
-    @property
-    def playing(self) -> bool:
-        with self._lock:
-            return self._proc is not None and self._proc.poll() is None
+        self._gen = 0
 
 # @link:block FnModulesDesktopPetPetEnginePlayAsync_d23267 = Structure
     def play_async(self, path: str) -> None:
         if not path or not os.path.exists(path):
             return
         self.stop()
-        self._thread = threading.Thread(target=self._play, args=(path,), name="pet-tts-play", daemon=True)
+        with self._lock:
+            self._gen += 1
+            gen = self._gen
+        self._thread = threading.Thread(target=self._play, args=(path, gen), name="pet-tts-play", daemon=True)
         self._thread.start()
 
 # @link:block FnModulesDesktopPetPetEnginePlay_c1dc59 = Structure
-    def _play(self, path: str) -> None:
+    def _play(self, path: str, gen: int = 0) -> None:
+        proc = None
         try:
             if os.name == "nt":
                 os.startfile(path)  # type: ignore[attr-defined]  # noqa: S606
@@ -949,18 +1037,24 @@ class _AudioPlayer:
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             with self._lock:
+                if gen and gen != self._gen:
+                    proc.terminate()
+                    return
                 self._proc = proc
             proc.wait()
         except Exception as e:
-            logger.debug(f"[Pet] 播放失败: {e}")
+            logger.warning(f"[Pet] 播放失败: {e}")
         finally:
             with self._lock:
-                self._proc = None
+                if self._proc is proc:
+                    self._proc = None
 
 # @link:block FnModulesDesktopPetPetEngineStop_ebdf68 = Structure
     def stop(self) -> None:
         with self._lock:
+            self._gen += 1
             proc = self._proc
+            self._proc = None
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
@@ -983,17 +1077,3 @@ def get_running_pet_engine() -> Optional[PetEngine]:
         return factory()
     return PetEngine._instance
 
-# @link:block FnModulesDesktopPetPetEnginePlayAudio_ecc495 = Structure
-def _play_audio(path: str) -> None:
-    """播放音频（macOS afplay / 通用）"""
-    import subprocess
-    import os
-    if not path or not os.path.exists(path):
-        return
-    try:
-        if os.name == "nt":
-            os.startfile(path)  # type: ignore[attr-defined]  # noqa: S606
-        else:
-            subprocess.run(["afplay", path], capture_output=True, timeout=60)
-    except Exception as _swallowed_err:
-        logger.debug(f"[_play_audio] ignored Exception: {_swallowed_err}")

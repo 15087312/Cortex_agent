@@ -3,23 +3,16 @@
 """
 import asyncio
 import time
-from typing import Any, AsyncIterator, Dict, List
 from unittest.mock import MagicMock
 
 from modules.thinking.core.workflow_thinker import WorkflowThinker
-from modules.thinking.core.workflow_streaming import (
-    ContextPrepNode,
-    EventType,
-    StreamingModelNode,
-    StreamingWorkflowEngine,
-)
 from modules.thinking.core.workflow_react import ReActSubflow
 from modules.thinking.core.workflow_checkpoint import WorkflowCheckpointManager, CheckpointStatus
 
 # @link:block FnScriptsVerifyWorkflowLiveDemonstrateLiveWorkflow_eb9732 = Structure
 async def demonstrate_live_workflow():
     print("=" * 68)
-    print("🚀 [1/4] 实机运行：WorkflowThinker 多轮思考与状态机流转")
+    print("🚀 [1/3] 实机运行：WorkflowThinker 多轮思考与状态机流转")
     print("=" * 68)
     
     thinker = WorkflowThinker(
@@ -81,41 +74,7 @@ async def demonstrate_live_workflow():
     print(f"🎯 选出的最终合成结论: {str(final_res)[:70]}...\n")
 
     print("=" * 68)
-    print("⚡ [2/4] 实机运行：双轨实时流式推流 (Token 逐字 + 节点生命周期事件)")
-    print("=" * 68)
-    
-    engine = StreamingWorkflowEngine(session_id="session_stream_live")
-    
-    prep_node = ContextPrepNode("context_prep")
-    model_node = StreamingModelNode(
-        "model_inference",
-        mock_chunks=[
-            ("正在比对节点延迟...\n", True),
-            ("检测到副本 2 存在 120ms 抖动。\n", True),
-            ("触发自动转移与健康检查流程。", False),
-        ]
-    )
-
-    engine.add_node(prep_node)
-    engine.add_node(model_node)
-    engine.set_entry_point("context_prep")
-    engine.add_edge("context_prep", "model_inference")
-
-    print("▶ 开始从 run_stream 异步迭代器消费实时帧:")
-    chunk_count = 0
-    async for event in engine.run_stream({"question": "分布式集群监控"}):
-        if event.event == EventType.NODE_START.value:
-            print(f"  [节点激活] 🟡 {event.node_id}")
-        elif event.event in (EventType.LLM_THINKING_CHUNK.value, EventType.LLM_TEXT_CHUNK.value):
-            chunk_count += 1
-            print(f"    ↳ [实时 Token #{chunk_count}] {event.payload.get('text', '').strip()}")
-        elif event.event == EventType.NODE_END.value:
-            dur = event.payload.get("duration_ms", 0)
-            print(f"  [节点完成] 🟢 {event.node_id} (耗时: {dur:.1f}ms)")
-    print("✅ 双轨流式推流验证完毕。\n")
-
-    print("=" * 68)
-    print("🔄 [3/4] 实机运行：ReAct 工具调用内循环子流 (ReActSubflow)")
+    print("🔄 [2/3] 实机运行：ReAct 工具调用内循环子流 (ReActSubflow)")
     print("=" * 68)
     
     # 构造 Mock Client 与 Tool Execution
@@ -180,7 +139,7 @@ async def demonstrate_live_workflow():
     print(f"✅ ReAct 循环流转完成！最终产出: {output_text.strip()}\n")
 
     print("=" * 68)
-    print("💾 [4/4] 实机运行：断点挂起 (Suspend) 与磁盘恢复自愈 (Resume)")
+    print("💾 [3/3] 实机运行：断点挂起 (Suspend) 与磁盘恢复自愈 (Resume)")
     print("=" * 68)
     
     checkpoint_dir = "data/checkpoints/live_demo"

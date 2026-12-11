@@ -213,12 +213,23 @@ class KnowledgeIngestor:
 
     # @link:block Knowledge_IngestOne = Write
     def _ingest_one(self, path: Path, result: IngestResult) -> None:
-        ext = path.suffix.lower()
+        # 符号链接逃逸防护：解析真实路径并校验仍在允许根目录白名单内
+        roots = self.roots()
+        try:
+            resolved = path.resolve(strict=True)
+        except OSError as e:
+            result.errors.append({"path": str(path), "error": f"路径解析失败: {e}"})
+            return
+        if not is_path_allowed(resolved, roots):
+            result.skipped.append({"path": str(path), "reason": "符号链接或路径超出知识库白名单目录，已拦截"})
+            return
+
+        ext = resolved.suffix.lower()
         if ext not in SUPPORTED_EXTS:
             result.skipped.append({"path": str(path), "reason": f"不支持的类型 {ext}"})
             return
         try:
-            size = path.stat().st_size
+            size = resolved.stat().st_size
         except OSError as e:
             result.errors.append({"path": str(path), "error": f"stat 失败: {e}"})
             return
@@ -226,7 +237,11 @@ class KnowledgeIngestor:
             result.skipped.append({"path": str(path), "reason": f"文件过大 {size} bytes"})
             return
 
-        raw = _read_text(path)
+        try:
+            raw = _read_text(resolved)
+        except OSError as e:
+            result.errors.append({"path": str(path), "error": f"读取失败: {e}"})
+            return
         if raw is None:
             result.skipped.append({"path": str(path), "reason": "二进制文件，已跳过"})
             return
@@ -336,12 +351,7 @@ class KnowledgeIngestor:
         return {"mode": "full", "documents": len(docs), "vectors": total_vec}
 
 
-# @link:block FnModulesKnowledgeIngestorGetIngestor_8e8024 = Structure
-def get_ingestor() -> KnowledgeIngestor:
-    return KnowledgeIngestor()
-
-
 __all__ = [
-    "KnowledgeIngestor", "get_ingestor", "resolve_knowledge_roots",
+    "KnowledgeIngestor", "resolve_knowledge_roots",
     "parse_roots", "is_path_allowed", "SUPPORTED_EXTS", "PROJECT_ROOT",
 ]

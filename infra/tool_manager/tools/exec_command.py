@@ -70,7 +70,7 @@ _EXTREME_DANGER_PATTERNS_RAW = [
     r'rm\s+-[rRf]*[rR][rRf]*f\s+/\*',          # rm -rf /*
     r'rm\s+-[rRf]*[rR][rRf]*f\s+~',            # rm -rf ~
     r'rm\s+-[rRf]*[rR][rRf]*f\s+\.\s*$',       # rm -rf .
-    r':\(\)\{.*\|.*\&\}.*:',                    # fork bomb
+    r':\(\)\s*\{.*\|.*\&\s*\}\s*;?\s*:',        # fork bomb（兼容空格变体 :(){ :|:& };:）
     r'\bmkfs\.',                                 # mkfs
     r'\bdd\s+if=',                               # dd
     r'>\s*/dev/sd',                              # overwrite disk
@@ -331,15 +331,16 @@ def _kill_process_group(proc) -> None:
     """杀死子进程的整个进程组（含 shell 派生的孙进程），避免残留孤儿进程。"""
     try:
         os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-    except Exception:
+    except Exception as e:
+        logger.warning(f"[exec_command] killpg 失败，回退 proc.kill pid={proc.pid}: {e}")
         try:
             proc.kill()
-        except Exception as _swallowed_err:
-            logger.debug(f"[_kill_process_group] ignored Exception: {_swallowed_err}")
+        except Exception as e2:
+            logger.error(f"[exec_command] 进程组无法清理，可能残留 pid={proc.pid}: {e2}", exc_info=True)
     try:
         proc.wait(timeout=5)
-    except Exception as _swallowed_err:
-        logger.debug(f"[_kill_process_group] ignored Exception: {_swallowed_err}")
+    except Exception as e:
+        logger.warning(f"[exec_command] 子进程回收等待超时 pid={proc.pid}: {e}")
 
 
 # @link:block FnInfraToolManagerToolsExecCommandRunSubprocess_591d92 = Structure
@@ -427,8 +428,22 @@ def exec_command(command: str, timeout: Optional[int] = None, workdir: Optional[
             logger.debug(f"[exec_command] ignored Exception: {_swallowed_err}")
 
     try:
+        from config.settings import settings as _exec_settings
+
+        sandbox_mode = str(getattr(_exec_settings, "EXEC_SANDBOX_MODE", "host") or "host").strip().lower()
         start = time.time()
-        result = _run_subprocess(command, shell=True, cwd=workdir, timeout=timeout)
+        if sandbox_mode == "docker":
+            from infra.tool_manager.sandbox_executor import run_in_docker_sandbox
+
+            docker_image = str(getattr(_exec_settings, "EXEC_SANDBOX_DOCKER_IMAGE", "python:3.11-slim"))
+            result = run_in_docker_sandbox(
+                command,
+                workdir=workdir,
+                timeout=timeout,
+                image=docker_image,
+            )
+        else:
+            result = _run_subprocess(command, shell=True, cwd=workdir, timeout=timeout)
         elapsed = time.time() - start
         stdout = result.stdout or ""
         stderr = result.stderr or ""
@@ -490,7 +505,25 @@ def run_command(command: str, timeout: Optional[int] = None, workdir: Optional[s
             "exit_code": -1,
         }
 
-    return exec_command(command, timeout, workdir)
+    # 直接以 shell=False 执行解析后的 argv，彻底阻断分号/管道/反引号/$() 命令注入绕过白名单
+    effective_timeout = max(1, min(int(timeout or DEFAULT_TIMEOUT), MAX_TIMEOUT))
+    if workdir and not os.path.isdir(workdir):
+        return {"error": f"工作目录不存在: {workdir}", "exit_code": -1}
+    try:
+        start = time.time()
+        result = _run_subprocess(cmd_parts, shell=False, cwd=workdir, timeout=effective_timeout)
+        elapsed = time.time() - start
+        stdout = result.stdout or ""
+        stderr = result.stderr or ""
+        if len(stdout) > MAX_OUTPUT_LENGTH:
+            stdout = stdout[:MAX_OUTPUT_LENGTH] + f"\n... (截断, {len(stdout)} 字符)"
+        if len(stderr) > MAX_OUTPUT_LENGTH:
+            stderr = stderr[:MAX_OUTPUT_LENGTH] + f"\n... (截断, {len(stderr)} 字符)"
+        return {"stdout": stdout, "stderr": stderr, "exit_code": result.returncode, "elapsed_seconds": round(elapsed, 2)}
+    except subprocess.TimeoutExpired:
+        return {"error": f"超时（{effective_timeout}秒）", "exit_code": -1}
+    except Exception as e:
+        return {"error": f"执行失败: {e}", "exit_code": -1}
 
 
 # @link:block FnInfraToolManagerToolsExecCommandRunScript_9aacaf = Structure
@@ -604,9 +637,13 @@ def run_script(code: str, language: str = "python", timeout: Optional[int] = 30)
     tags=["mutation"],
 )
 def kill_process(pid: int, force: bool = False) -> Dict[str, Any]:
-    """杀死进程（跨平台）"""
+    """杀死进程（跨平台，拒绝 pid<=0 及当前/父进程防误杀整组）"""
     try:
         pid = int(pid)
+        if pid <= 0:
+            return {"error": f"非法 PID: {pid}（禁止 <= 0，防止误杀进程组或全部用户进程）"}
+        if pid in (os.getpid(), os.getppid()):
+            return {"error": f"禁止终止当前服务进程或父进程 (pid={pid})"}
         if sys.platform == "win32":
             # Windows: taskkill /F 强制，taskkill 正常
             cmd = ["taskkill", "/F", "/PID", str(pid)] if force else ["taskkill", "/PID", str(pid)]

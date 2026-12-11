@@ -95,10 +95,6 @@ class PerceptionSystem:
         if getattr(settings, "PERCEPTION_SCREEN_ENABLED", True):
             self._setup_window_detector()
 
-        # 7. OCR 检测器（定时截图 + 识别文字）
-        if getattr(settings, "PERCEPTION_SCREEN_ENABLED", True):
-            self._setup_ocr_detector()
-
         logger.info("感知系统组装完成")
 
 # @link:block FnModulesPerceptionSetupSetupVoiceDetector_dfb8eb = Structure
@@ -130,6 +126,7 @@ class PerceptionSystem:
                 timeout=cfg["voice_timeout"],
                 wake_word=cfg.get("voice_wake_prefix", "科特"),
                 end_word=cfg.get("voice_wake_suffix", "完毕"),
+                event_bus=self.event_bus,
             )
         if self.voice_detector and self.voice_detector.is_available():
             self.voice_detector.start()
@@ -188,22 +185,6 @@ class PerceptionSystem:
                     return
                 time.sleep(0.1)
 
-# @link:block FnModulesPerceptionSetupSetupOcrDetector_10789b = Structure
-    def _setup_ocr_detector(self) -> None:
-        """启动 OCR 检测器，订阅 SCREEN_DIFF 事件"""
-        try:
-            from modules.perception.detectors.ocr_detector import OCRDetector
-            self.ocr_detector = OCRDetector(threshold=0.35)
-            if self.ocr_detector.is_available():
-                self.ocr_detector.start(event_bus=self.event_bus)
-                logger.info("OCR 检测器: 已启动 (变化>=15% 时触发)")
-            else:
-                self.ocr_detector = None
-                logger.info("OCR 检测器: 依赖不可用 (rapidocr)")
-        except Exception as e:
-            self.ocr_detector = None
-            logger.debug(f"OCR 检测器初始化失败 (非致命): {e}")
-
 # @link:block FnModulesPerceptionSetupStart_975ec8 = Structure
     def start(self) -> None:
         # @link:block PerceptionSetup_Emit = Guard
@@ -219,10 +200,14 @@ class PerceptionSystem:
 
 # @link:block FnModulesPerceptionSetupStop_860a18 = Structure
     def stop(self) -> None:
-        if not self._started:
+        if not self._started and not self._window_detector_thread and not self.voice_detector:
             return
-        if self.ocr_detector:
-            self.ocr_detector.stop()
+        if self.voice_detector is not None:
+            try:
+                self.voice_detector.stop()
+            except Exception as e:
+                logger.warning(f"停止语音检测器失败: {e}")
+            self.voice_detector = None
         if self._window_detector_thread:
             self._window_stop_event.set()
             self._window_detector_thread.join(timeout=3)
@@ -241,7 +226,7 @@ class PerceptionSystem:
             "voice_available": self.voice_detector is not None,
             "voice_detector_type": self.voice_detector.detector_type if self.voice_detector else None,
             "window_detector_available": self.window_detector is not None and self.window_detector.is_available(),
-            "ocr_detector_available": self.ocr_detector is not None and self.ocr_detector.is_available(),
+            "ocr_detector_available": False,
             "world_state": self.world_state.get_state().to_dict() if self.world_state else None,
             "event_bus": self.event_bus.get_stats() if self.event_bus else None,
         }

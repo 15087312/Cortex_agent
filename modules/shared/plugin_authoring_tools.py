@@ -7,7 +7,7 @@
 依赖方向与探针工具一致：本模块 import infra，由 ``bootstrap`` 在装配末尾触发
 注册（装饰器式自注册），infra 不反过来 import modules。
 
-工具函数是同步的：工具执行走 ``asyncio.to_thread``（见 runtime_expert），而
+工具函数是同步的：工具执行走 ``asyncio.to_thread``，而
 挂载/卸载是协程，所以这里带一个 ``_run`` 桥。worker 线程里没有正在跑的循环，
 直接开一个新循环即可；调用方已经在一个循环里时（测试、直调）把协程送到独立
 线程的循环里跑——绝不在别人的循环上调 ``asyncio.run``。

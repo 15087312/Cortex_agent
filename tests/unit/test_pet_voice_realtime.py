@@ -295,6 +295,13 @@ def pipeline(monkeypatch):
     monkeypatch.setattr(
         "modules.perception.events.bus.get_event_bus", lambda: bus
     )
+    monkeypatch.setattr(
+        "modules.perception.voiceprint_gate.evaluate_voiceprint",
+        lambda *a, **kw: {
+            "enabled": True, "allowed": True, "identified": True, "is_owner": True,
+            "speaker": "主人", "role": "owner", "similarity": 0.9, "reason": "owner_matched",
+        },
+    )
 
     sent = []
     p = RealtimeVoicePipeline(silence_duration=0.0)
@@ -324,7 +331,7 @@ def test_pipeline_speech_then_silence_runs_one_turn(pipeline):
 
     payloads = [m for m in pipeline.sent if "state" in m]
     assert [m["state"] for m in payloads] == ["listening", "thinking"]
-    assert {"final_text": "我说话啦"} in pipeline.sent
+    assert any(m.get("final_text") == "我说话啦" and m.get("owner_verified") is True for m in pipeline.sent)
 
 
 def test_pipeline_final_publishes_speech_detected(pipeline):
@@ -406,6 +413,10 @@ class _FakePipeline:
 
     def feed_audio(self, chunk):
         self.fed.append(chunk)
+
+    def reset(self):
+        self._asr.reset()
+        self._turn_manager.reset()
 
 
 @pytest.fixture
@@ -494,8 +505,12 @@ async def test_ws_handler_startup_failure_is_logged_not_raised(monkeypatch):
     assert handler._pipeline is None
 
 
-def test_pipeline_without_ws_send_or_bus():
+def test_pipeline_without_ws_send_or_bus(monkeypatch):
     """没有前端连接、没有事件总线时，回调必须全部安全空转"""
+    monkeypatch.setattr(
+        "modules.perception.voiceprint_gate.evaluate_voiceprint",
+        lambda *a, **kw: {"allowed": True, "is_owner": True, "speaker": "主人", "role": "owner", "similarity": 0.9},
+    )
     p = RealtimeVoicePipeline()
     p.start()
     p._on_final("孤立的一句话")
@@ -655,6 +670,10 @@ def test_pipeline_survives_missing_event_bus(monkeypatch):
         raise RuntimeError("bus not ready")
 
     monkeypatch.setattr("modules.perception.events.bus.get_event_bus", boom)
+    monkeypatch.setattr(
+        "modules.perception.voiceprint_gate.evaluate_voiceprint",
+        lambda *a, **kw: {"allowed": True, "is_owner": True, "speaker": "主人", "role": "owner", "similarity": 0.9},
+    )
     p = RealtimeVoicePipeline()
     p.start()
     assert p._event_bus is None

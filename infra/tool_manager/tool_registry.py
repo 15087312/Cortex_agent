@@ -251,7 +251,8 @@ class ToolRegistry:
                     data = json.loads(path.read_text(encoding="utf-8"))
                     cls._disabled_tools = set(data.get("disabled", []))
             except Exception as e:
-                cls._logger.debug(f"工具禁用状态加载失败: {e}")
+                # 加载失败会把所有"已禁用"工具重新视为启用（权限/能力放宽），必须告警
+                cls._logger.warning(f"工具禁用状态加载失败，禁用列表按空处理: {e}", exc_info=True)
             cls._disabled_loaded = True
 
 # @link:block FnInfraToolManagerToolRegistrySetToolEnabled_bd0bcb = Structure
@@ -502,28 +503,6 @@ class ToolRegistry:
                 return True
         return False
     
-# @link:block FnInfraToolManagerToolRegistryUnregisterByPlugin_2de776 = Structure
-    @classmethod
-    def unregister_by_plugin(cls, plugin_name: str) -> int:
-        """注销指定插件的所有工具"""
-        # CONC-5: Protect with lock
-        with cls._tools_lock:
-            count = 0
-            to_remove = []
-
-            for name, tool in cls._tools.items():
-                if tool.plugin_name == plugin_name:
-                    to_remove.append(name)
-
-            for name in to_remove:
-                del cls._tools[name]
-                count += 1
-
-            if count > 0:
-                cls._logger.info(f"卸载插件 {plugin_name} 的 {count} 个工具")
-
-        return count
-    
 # @link:block FnInfraToolManagerToolRegistryGetTool_b165cf = Structure
     @classmethod
     def get_tool(cls, name: str) -> Optional[ToolInfo]:
@@ -689,23 +668,28 @@ class ToolRegistry:
             for t in filtered
         ]
 
+    # 小规模角色专属白名单阈值：显式点名且总数不超过此值时，直接返回完整 schema；
+    # 超过此值（如 large 展开 * 后的全量可见列表）严格按 core=True 分层缩减。
+    _SMALL_WHITELIST_SCHEMA_LIMIT: int = 18
+
 # @link:block FnInfraToolManagerToolRegistryGetCoreToolsForApi_1c6825 = Structure
     @classmethod
     def get_core_tools_for_api(cls, tool_whitelist: List[str] = None, sort_by_priority: bool = True) -> List[Dict]:
-        """仅返回核心工具的完整 schema（core=True 或在白名单中显式列出的工具）。
+        """仅返回核心工具的完整 schema（core=True 或小规模角色专属白名单中的工具）。
 
         非核心工具不返回 schema，模型需通过 query_tool_details 查询后才能调用。
-        白名单中显式点名的工具（非 * 通配）即使是非核心也返回完整 schema，
-        否则仅配置了非核心工具的角色会得到空工具列表而无法执行工具调用。
+        小规模专属白名单（非 * 通配且总数 <= _SMALL_WHITELIST_SCHEMA_LIMIT）或完全不含 core 工具时，
+        即使是非核心也返回完整 schema，避免仅配置了少量非核心工具的角色拿到空列表而无法调用。
 
         Returns:
             API 工具列表：[{"type": "function", "function": {...}}, ...]
         """
         filtered = cls._get_filtered_tools(tool_whitelist)
-        whitelist_names = (
-            {item for item in (tool_whitelist or []) if not item.startswith("tag:")}
-            if tool_whitelist and "*" not in tool_whitelist else None
-        )
+        is_wildcard = tool_whitelist is None or "*" in tool_whitelist
+        promote_all = (
+            not is_wildcard
+            and 0 < len(filtered) <= cls._SMALL_WHITELIST_SCHEMA_LIMIT
+        ) or (bool(filtered) and not any(t.core for t in filtered))
 
         if sort_by_priority:
             filtered = sorted(filtered, key=lambda t: (-t.priority, t.name))
@@ -720,18 +704,27 @@ class ToolRegistry:
                 },
             }
             for t in filtered
-            if t.core or (whitelist_names is not None and t.name in whitelist_names)
+            if t.core or promote_all
         ]
 
 # @link:block FnInfraToolManagerToolRegistryListNonCoreTools_dc42e3 = Structure
     @classmethod
     def list_non_core_tools(cls, tool_whitelist: List[str] = None) -> List[Dict[str, str]]:
-        """列出非核心工具的名称和简短描述（用于 prompt 展示）。
+        """列出未随 API 附带完整 schema 的非核心工具名称和简短描述（用于 prompt 展示）。
+
+        与 get_core_tools_for_api 严格互补，保证已下发 schema 的工具不会在提示词中被重复标为“未附带参数定义”。
 
         Returns:
             [{"name": "tool_name", "description": "简短描述"}, ...]
         """
         filtered = cls._get_filtered_tools(tool_whitelist)
+        is_wildcard = tool_whitelist is None or "*" in tool_whitelist
+        promote_all = (
+            not is_wildcard
+            and 0 < len(filtered) <= cls._SMALL_WHITELIST_SCHEMA_LIMIT
+        ) or (bool(filtered) and not any(t.core for t in filtered))
+        if promote_all:
+            return []
         return [
             {"name": t.name, "description": t.description}
             for t in filtered

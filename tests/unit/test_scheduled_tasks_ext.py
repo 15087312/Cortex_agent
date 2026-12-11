@@ -19,6 +19,19 @@ def _mgr():
     return m
 
 
+@pytest.fixture
+def session_repo(tmp_path, monkeypatch):
+    """真临时 SQLite + 真 SessionRepository（与 test_scheduled_tasks.py 同款）。"""
+    import modules.database.connection as conn
+    from modules.database.session_repo import SessionRepository
+
+    monkeypatch.setattr(conn.config, "sqlite_path", str(tmp_path / "sched_ext.db"))
+    monkeypatch.setattr(conn, "_db_manager", None)
+    monkeypatch.setattr(conn, "_db_manager_lock", threading.RLock())
+    conn.get_db_manager().initialize()
+    return SessionRepository()
+
+
 # ── start / stop / loop ────────────────────────────────────────────────
 
 def test_start_and_stop(monkeypatch):
@@ -80,21 +93,20 @@ def test_due_cron_bad_expr():
 
 # ── _scan ──────────────────────────────────────────────────────────────
 
-async def test_scan_runs_tasks(monkeypatch):
+async def test_scan_runs_tasks(monkeypatch, session_repo):
     m = _mgr()
-    repo = MagicMock()
-    repo.get_all_sessions = MagicMock(return_value=[{"session_id": "s1"}, "s2"])
-    repo.get_scheduled_tasks = MagicMock(return_value={
-        "tasks": [
-            {"id": "t1", "enabled": True, "schedule": "10:31", "action": "chat"},
-            {"id": "t2", "enabled": False, "schedule": "10:31"},
-        ],
-    })
-    monkeypatch.setattr("modules.database.session_repo.get_session_repo", lambda: repo)
+    session_repo.create_session("s1")
+    session_repo.set_scheduled_tasks("s1", {"tasks": [
+        {"id": "t1", "enabled": True, "schedule": "10:31", "action": "chat"},
+        {"id": "t2", "enabled": False, "schedule": "10:31"},
+    ]})
+    monkeypatch.setattr("modules.database.session_repo.get_session_repo", lambda: session_repo)
     m._due = MagicMock(side_effect=lambda sid, task, now: task["id"] == "t1")
-    m._fire = AsyncMock()
+    fired = []
+    m._fire = AsyncMock(side_effect=lambda sid, task, **kw: fired.append((sid, task["id"])))
     await m._scan()
     m._fire.assert_awaited_once()
+    assert fired == [("s1", "t1")], "真 DB 里只有 enabled 且 due 的任务被触发"
 
 
 async def test_scan_session_error(monkeypatch):
@@ -142,16 +154,16 @@ async def test_fire_handler_error(monkeypatch):
     m._mark_run.assert_called_with("s", {"id": "c", "action": "chat"}, "error")
 
 
-def test_mark_run(monkeypatch):
+def test_mark_run(monkeypatch, session_repo):
     m = _mgr()
-    repo = MagicMock()
-    cfg = {"tasks": [{"id": "t1"}, {"id": "t2"}]}
-    repo.get_scheduled_tasks = MagicMock(return_value=cfg)
-    repo.set_scheduled_tasks = MagicMock()
-    monkeypatch.setattr("modules.database.session_repo.get_session_repo", lambda: repo)
+    session_repo.create_session("s")
+    session_repo.set_scheduled_tasks("s", {"tasks": [{"id": "t1"}, {"id": "t2"}]})
+    monkeypatch.setattr("modules.database.session_repo.get_session_repo", lambda: session_repo)
     m._mark_run("s", {"id": "t2"}, "success")
+    # 结论是 DB 真被更新，不是"set_scheduled_tasks 被调用"
+    cfg = session_repo.get_scheduled_tasks("s")
     assert cfg["tasks"][1]["last_status"] == "success"
-    repo.set_scheduled_tasks.assert_called_once()
+    assert cfg["tasks"][1]["last_run"]
 
 
 def test_mark_run_error(monkeypatch):

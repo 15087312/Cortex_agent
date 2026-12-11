@@ -180,6 +180,28 @@ class EventRetrieval:
 
         return top_events
 
+# @link:block FnModulesMemoryEventRetrievalAllocateQuotas_8d4a17 = Structure
+    @staticmethod
+    def _allocate_quotas(norm: Dict[str, float], target: int) -> Dict[str, int]:
+        """按权重分配记忆槽位（最大余数法），而不是把权重乘到相关性分数上。
+
+        权重乘分数会被统一阈值截断：10% 的主题几乎不可能过线，于是"按主题配比"
+        实际变成"只有高权重主题"。这里改为按权重分配条数，每个正权重主题至少 1 条。
+        """
+        floors = {k: int(v * target) for k, v in norm.items()}
+        leftover = target - sum(floors.values())
+        # 小数部分大的优先补位；同余数按权重降序、再按主题名保证确定性
+        order = sorted(
+            norm,
+            key=lambda k: (-(norm[k] * target - floors[k]), -norm[k], k),
+        )
+        for k in order[:leftover]:
+            floors[k] += 1
+        for k, v in norm.items():
+            if v > 0 and floors[k] == 0:
+                floors[k] = 1
+        return floors
+
 # @link:block FnModulesMemoryEventRetrievalRetrieveMixed_3bc9e2 = Structure
     async def retrieve_mixed(
         self,
@@ -189,45 +211,85 @@ class EventRetrieval:
         types: Optional[List[str]] = None,
         owner_id: Optional[str] = None,
     ) -> List[MemoryEvent]:
-        """按主题配比多路检索合并"""
+        """按主题配比多路检索合并。
+
+        配比语义（§139 修复）：权重决定每个主题分到多少条记忆槽位，而不是给
+        相关性分数打折。每路独立过真实语义门槛，未入选的候选按权重补齐空位。
+        """
         if not mix:
             return []
 
-        total = sum(mix.values())
+        clean: Dict[str, float] = {}
+        for topic, weight in mix.items():
+            name = str(topic).strip()
+            if not name:
+                continue
+            try:
+                value = float(weight)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(value) or value <= 0:
+                continue
+            clean[name] = value
+        total = sum(clean.values())
         if total <= 0:
             return []
-        norm = {k: v / total for k, v in mix.items()}
+        norm = {k: v / total for k, v in clean.items()}
+
+        # 槽位随主题数扩展，使小权重主题也真的有位置；上限防止多主题拖垮 prompt
+        target = min(12, max(max_results, 3 * len(norm)))
+        quotas = self._allocate_quotas(norm, target)
 
         embedder = self._get_embedder()
-        all_scored: Dict[str, Tuple[MemoryEvent, float]] = {}
+        per_topic: Dict[str, List[Tuple[MemoryEvent, float]]] = {}
         now = datetime.now(timezone.utc)
+        raw_max = sum(SCORE_WEIGHTS.values()) * 1.15
 
         for topic, weight in norm.items():
-            if not topic.strip():
-                continue
             query_embedding = embedder.embed(topic)
             if query_embedding is None:
                 continue
-            topic_top_k = max(3, round(max_results * weight * 3))
-            vector_results = await self._vector_search(query_embedding, top_k=topic_top_k)
+            # 候选量对所有主题一致：配额而非 top_k 决定最终占比
+            vector_results = await self._vector_search(query_embedding, top_k=max(target * 2, 6))
             scored = self._calculate_all_scores(vector_results, now)
-
             if types:
                 ts = set(t.lower() for t in types)
                 scored = [(ev, s) for ev, s in scored if ev.type in ts]
+            if owner_id:
+                scored = [(ev, s) for ev, s in scored if ev.owner_id == owner_id]
+            # 未加权过阈值：低权重主题不能被分数缩放直接抹掉
+            passed = [(ev, s) for ev, s in scored if s / raw_max >= threshold]
+            passed.sort(key=lambda item: item[1], reverse=True)
+            per_topic[topic] = passed
 
-            for ev, s in scored:
-                adjusted = s * weight
-                if ev.id not in all_scored or adjusted > all_scored[ev.id][1]:
-                    all_scored[ev.id] = (ev, adjusted)
+        selected: List[Tuple[MemoryEvent, float]] = []
+        seen = set()
+        for topic, quota in quotas.items():
+            picked = 0
+            for ev, score in per_topic.get(topic, []):
+                if ev.id in seen:
+                    continue
+                seen.add(ev.id)
+                selected.append((ev, score))
+                picked += 1
+                if picked >= quota:
+                    break
 
-        scored_list = list(all_scored.values())
+        # 某主题候选不足时，用其他主题的剩余候选按权重顺序补齐
+        for topic in quotas:
+            for ev, score in per_topic.get(topic, []):
+                if len(selected) >= target:
+                    break
+                if ev.id in seen:
+                    continue
+                seen.add(ev.id)
+                selected.append((ev, score))
+            if len(selected) >= target:
+                break
 
-        # owner_id 过滤（暂不支持共享记忆）
-        if owner_id:
-            scored_list = [(ev, s) for ev, s in scored_list if ev.owner_id == owner_id]
-
-        return self._rank_and_filter(scored_list, threshold, max_results)
+        # 最终排序按真实相关性；配额只在"选谁"上生效，不在"怎么排"上生效
+        selected.sort(key=lambda item: item[1], reverse=True)
+        return self._rank_and_filter(selected, threshold, target)
 
     # ------------------------------------------------------------------
     # 评分引擎

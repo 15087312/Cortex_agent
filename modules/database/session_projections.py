@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import Column, DateTime, Integer, String, Text, func
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from modules.database.connection import Base, get_db_manager
 from utils.logger import setup_logger
@@ -63,28 +64,38 @@ class ProjectionRepository:
         """写入/覆盖一个投影，返回 `{key, value, seq}`。
 
         seq 未显式给定 → 向事件仓储申请（与事件同一序号空间，客户端可统一比较）。
+        使用原子 ON CONFLICT ... WHERE excluded.seq >= session_projections.seq，
+        避免并发乱序覆盖或主键冲突。
         """
         if seq is None:
             seq = self._allocate_seq(session_id)
         assigned = int(seq)
         payload = _dumps(value)
+        now = _utcnow()
         with self._session() as s:
+            stmt = sqlite_insert(SessionProjection).values(
+                session_id=session_id,
+                key=key,
+                value_json=payload,
+                seq=assigned,
+                updated_at=now,
+            )
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["session_id", "key"],
+                set_={
+                    "value_json": stmt.excluded.value_json,
+                    "seq": stmt.excluded.seq,
+                    "updated_at": stmt.excluded.updated_at,
+                },
+                where=(stmt.excluded.seq >= SessionProjection.seq),
+            )
+            s.execute(stmt)
             row = s.query(SessionProjection).filter(
                 SessionProjection.session_id == session_id,
                 SessionProjection.key == key,
             ).first()
-            if row is None:
-                s.add(SessionProjection(
-                    session_id=session_id,
-                    key=key,
-                    value_json=payload,
-                    seq=assigned,
-                    updated_at=_utcnow(),
-                ))
-            else:
-                row.value_json = payload
-                row.seq = assigned
-                row.updated_at = _utcnow()
+            if row is not None:
+                return {"key": row.key, "value": _loads(row.value_json), "seq": int(row.seq or 0)}
         return {"key": key, "value": _loads(payload), "seq": assigned}
 
 # @link:block FnModulesDatabaseSessionProjectionsMaxSeq_d16908 = Structure
@@ -96,19 +107,20 @@ class ProjectionRepository:
 
 # @link:block FnModulesDatabaseSessionProjectionsAllocateSeq_c3f53e = Structure
     def _allocate_seq(self, session_id: str) -> int:
-        """申请一个严格大于该会话旧投影的 seq。
-
-        事件计数器在进程重启后从事件表的 max(seq) 重建，而刚重启时事件表可能
-        落后于投影表（例如上一轮只更新了 todo）。直接用事件计数器会和旧投影
-        撞号 —— 前端 `higher-seq-wins` 会把新快照当旧帧丢掉。因此这里取
-        “事件计数器 vs 投影水位 + 1”的较大值，必要时向事件仓储连续申请（中间
-        的空号对客户端的“按序补发”无影响）。
-        """
-        seq = _next_seq(session_id)
+        """O(1) 申请一个严格大于该会话旧投影的 seq。"""
         current = self._max_seq(session_id)
-        while seq <= current:
-            seq = _next_seq(session_id)
-        return seq
+        target = current + 1
+        try:
+            from modules.database.session_events import get_session_event_repo
+            repo = get_session_event_repo()
+            if hasattr(repo, "bump_seq_at_least"):
+                return repo.bump_seq_at_least(session_id, target)
+            seq = repo.next_seq(session_id)
+            return max(seq, target)
+        except Exception as e:
+            logger.debug(f"[Projection] 申请 seq 失败，退回时间戳: {e}")
+            import time
+            return max(target, int(time.time() * 1000))
 
 # @link:block FnModulesDatabaseSessionProjectionsGet_3707ee = Structure
     def get(self, session_id: str, key: str) -> Optional[Dict[str, Any]]:
@@ -150,7 +162,7 @@ class ProjectionRepository:
                     SessionProjection.session_id == session_id
                 ).delete(synchronize_session=False) or 0)
         except Exception as e:
-            logger.debug(f"[Projection] 清理投影失败: {e}")
+            logger.warning(f"[Projection] 清理投影失败，旧快照可能复活 session={session_id}: {e}", exc_info=True)
             return 0
 
 
@@ -170,9 +182,15 @@ def _next_seq(session_id: str) -> int:
 def _dumps(value: Any) -> str:
     try:
         payload = json.dumps(value if value is not None else {}, ensure_ascii=False, default=str)
-    except Exception:
+    except Exception as e:
+        logger.warning(f"[Projection] 投影值无法序列化，已存占位符: {e}")
         payload = json.dumps({"_unserializable": str(value)[:500]}, ensure_ascii=False)
-    return payload[:_MAX_VALUE_CHARS]
+    if len(payload) > _MAX_VALUE_CHARS:
+        return json.dumps(
+            {"_truncated": True, "_preview": payload[: max(0, _MAX_VALUE_CHARS - 200)]},
+            ensure_ascii=False,
+        )
+    return payload
 
 
 # @link:block FnModulesDatabaseSessionProjectionsLoads_1ca36d = Structure

@@ -29,17 +29,3 @@ class ContentValidator:
                 return False, f"[L1内容拦截] 检测到敏感词「{keyword}」"
         
         return True, content
-
-# @link:block FnModulesSecuritySystemValidatorsContentValidatorAddKeyword_86cf43 = Structure
-    def add_keyword(self, keyword: str) -> None:
-        if keyword not in self.sensitive_keywords:
-            self.sensitive_keywords.append(keyword)
-
-# @link:block FnModulesSecuritySystemValidatorsContentValidatorRemoveKeyword_1b7a68 = Structure
-    def remove_keyword(self, keyword: str) -> None:
-        if keyword in self.sensitive_keywords:
-            self.sensitive_keywords.remove(keyword)
-
-# @link:block FnModulesSecuritySystemValidatorsContentValidatorGetKeywords_4ea72a = Structure
-    def get_keywords(self) -> List[str]:
-        return self.sensitive_keywords.copy()

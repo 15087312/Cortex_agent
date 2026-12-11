@@ -84,10 +84,6 @@ def test_event_reducer_real_init():
     assert r._model_client is None
     assert r._store is None
     assert r._embedder is None
-    # set_model 兼容旧 API
-    client = MagicMock()
-    r.set_model(client)
-    assert r._model_client is client
 
 
 def test_reduce_uses_dedicated_system_prompt():

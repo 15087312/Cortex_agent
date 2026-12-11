@@ -83,12 +83,19 @@ def test_power_enable_already_active():
 # ── 自启启动器 ──
 
 def test_launcher_starts_backend_and_frontend(monkeypatch):
-    procs = []
-    popen = MagicMock(side_effect=lambda *a, **k: procs.append(a) or MagicMock())
-    monkeypatch.setattr(launcher.subprocess, "Popen", popen)
+    calls = []
+
+    def fake_popen(*a, **k):
+        p = MagicMock()
+        p.pid = 54321
+        calls.append((a, k))
+        return p
+
+    monkeypatch.setattr(launcher.subprocess, "Popen", fake_popen)
     launcher.main()
-    assert len(procs) == 2  # 后端 + 前端
+    assert len(calls) == 2  # 后端 + 前端
     # 第一个是 uvicorn 后端
-    assert "uvicorn" in procs[0][0]
-    # 第二个是 frontend/main.py
-    assert procs[1][0][-1].endswith("frontend/main.py")
+    assert "uvicorn" in calls[0][0][0]
+    # 第二个是 frontend/main.py，且透传了后端 PID 防止双后端冲突
+    assert calls[1][0][0][-1].endswith("frontend/main.py")
+    assert calls[1][1]["env"]["CORTEX_BACKEND_PID"] == "54321"

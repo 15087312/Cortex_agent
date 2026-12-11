@@ -33,15 +33,11 @@ def _ct(monkeypatch):
     ct._runner_ref = None
     ct._context_tokens = 0
     ct._context_window_size = 128000
-    ct._supervisor_strict_retries = 0
-    ct._consecutive_new_delegation_rounds = 0
-    ct._last_sd_read_count = 0
     ct._last_process_snapshot = None
     ct._process_collector = MagicMock()
     ct._process_collector.reset = MagicMock()
     ct._process_collector.record_step = MagicMock()
     ct._process_collector.complete = MagicMock(return_value="snap")
-    ct._delegation_port = MagicMock()
     ct.notebook = MagicMock()
     ct.notebook.content = "任务刚开始，请制定初步计划。"
     ct.notebook.append = MagicMock()

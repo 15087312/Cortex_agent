@@ -35,21 +35,47 @@ class SileroVAD:
             return True
         if self._load_error:
             return False
+        with self._lock:
+            if self._loaded:
+                return True
+            if self._load_error:
+                return False
+            try:
+                import torch
+                model, utils = torch.hub.load(
+                    repo_or_dir="snakers4/silero-vad",
+                    model="silero_vad",
+                    trust_repo=True,
+                )
+                self._model = model
+                self._utils = utils
+                self._loaded = True
+                logger.info("Silero VAD 模型加载完成")
+                return True
+            except Exception as e:
+                self._load_error = str(e)
+                logger.warning(f"Silero VAD 加载失败: {e}")
+                return False
+
+# @link:block FnModulesDesktopPetVoiceVadEnergyFallback_4f81d2 = Structure
+    def _energy_is_speech(self, audio_chunk: bytes) -> bool:
+        """Silero 不可用（离线/torch.hub 失败）时的能量 VAD 兜底。
+
+        与 BackendMicListener 的能量门控同源：按 RMS 判断，不依赖任何网络模型，
+        保证全双工管线在离线环境仍可用（原先永久静默 = 功能为零）。
+        """
+        if not audio_chunk:
+            return False
         try:
-            import torch
-            model, utils = torch.hub.load(
-                repo_or_dir="snakers4/silero-vad",
-                model="silero_vad",
-                trust_repo=True,
-            )
-            self._model = model
-            self._utils = utils
-            self._loaded = True
-            logger.info("Silero VAD 模型加载完成")
-            return True
+            audio_np = np.frombuffer(audio_chunk, dtype=np.int16).astype(np.float32) / 32768.0
+            if audio_np.size == 0:
+                return False
+            rms = float(np.sqrt(np.mean(audio_np ** 2)))
+            # threshold 0.5 → 约 -46dB RMS；低于该值视为静音
+            gate = max(0.004, self._threshold * 0.02)
+            return rms >= gate
         except Exception as e:
-            self._load_error = str(e)
-            logger.warning(f"Silero VAD 加载失败: {e}")
+            logger.debug(f"能量 VAD 判定失败: {e}")
             return False
 
 # @link:block FnModulesDesktopPetVoiceVadIsSpeech_068761 = Structure
@@ -60,7 +86,7 @@ class SileroVAD:
             audio_chunk: 16kHz 16bit mono PCM 字节（512 samples = 32ms）
         """
         if not self._ensure_loaded():
-            return False
+            return self._energy_is_speech(audio_chunk)  # 模型加载失败 → 能量门控兜底
         model = self._model
         if model is None:
             return False
@@ -72,8 +98,8 @@ class SileroVAD:
                 confidence = model(tensor, self._sample_rate).item()
             return confidence >= self._threshold
         except Exception as e:
-            logger.debug(f"VAD 推理失败: {e}")
-            return False
+            logger.warning(f"VAD 推理失败，本帧改用能量门控: {e}")
+            return self._energy_is_speech(audio_chunk)
 
 # @link:block FnModulesDesktopPetVoiceVadThreshold_ad573b = Structure
     @property

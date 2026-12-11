@@ -73,10 +73,11 @@ def test_enable_starts_thread(monkeypatch):
 # ── 后端锚定 bind_backend ──
 
 
-def _reset_backend_binding(monkeypatch, env="", pidfile=0):
+def _reset_backend_binding(monkeypatch, env="", pidfile=0, alive=True):
     """重置绑定状态并固定 env / PID 文件读取"""
     monkeypatch.setattr(wd.os.environ, "get", lambda k, d="": env if k == "CORTEX_BACKEND_PID" else d)
     monkeypatch.setattr(wd, "_read_backend_pid_file", lambda: pidfile)
+    monkeypatch.setattr(wd, "_parent_alive", lambda pid: alive)
     monkeypatch.setattr(wd.threading.Thread, "start", lambda self: None)
     wd._bound = False
 
@@ -134,6 +135,7 @@ def test_bind_backend_waits_for_backend(monkeypatch):
         return 99999 if calls["n"] >= 2 else 0
     monkeypatch.setattr(wd.os.environ, "get", lambda k, d="": "")
     monkeypatch.setattr(wd, "_read_backend_pid_file", _fake_read)
+    monkeypatch.setattr(wd, "_parent_alive", lambda pid: True)
     monkeypatch.setattr(wd.time, "sleep", lambda s: None)
     monkeypatch.setattr(wd.threading.Thread, "start", lambda self: None)
     wd._bound = False
@@ -141,11 +143,50 @@ def test_bind_backend_waits_for_backend(monkeypatch):
     wd._bound = False
 
 
+def test_bind_backend_ignores_stale_dead_pid_file_and_waits_for_live(monkeypatch):
+    """PID 文件残留上次异常退出的死 PID 时，bind_backend 必须忽略死 PID 并等待新后端写入活 PID。"""
+    reads = iter([77777, 77777, 88888])
+    alive_pids = {88888}
+    bound_args = []
+
+    class FakeThread:
+        def __init__(self, *a, **k):
+            bound_args.append(k.get("args"))
+
+        def start(self):
+            return None
+
+    monkeypatch.setattr(wd.os.environ, "get", lambda k, d="": "")
+    monkeypatch.setattr(wd, "_read_backend_pid_file", lambda: next(reads, 88888))
+    monkeypatch.setattr(wd, "_parent_alive", lambda pid: pid in alive_pids)
+    monkeypatch.setattr(wd.time, "sleep", lambda s: None)
+    monkeypatch.setattr(wd.threading, "Thread", FakeThread)
+    wd._bound = False
+    assert wd.bind_backend(fail_after=30) is True
+    assert bound_args and bound_args[0][0] == 88888
+    wd._bound = False
+
+
+def test_bind_backend_stale_dead_pid_file_no_wait_returns_false(monkeypatch):
+    """PID 文件只有死 PID 且 fail_after=0 时，不绑定到死 PID。"""
+    _reset_backend_binding(monkeypatch, env="", pidfile=77777, alive=False)
+    assert wd.bind_backend(fail_after=0) is False
+    assert wd._bound is False
+
+
 def test_bind_backend_idempotent(monkeypatch):
     _reset_backend_binding(monkeypatch, env="99999")
     assert wd.bind_backend(fail_after=0) is True
     assert wd.bind_backend(fail_after=0) is True  # 已绑定 → 直接返回
     wd._bound = False
+
+
+def test_pid_file_missing_is_silent(tmp_path, monkeypatch, caplog):
+    """后端尚未启动时文件缺失是正常状态，不能刷 warning（bind 会轮询读取）。"""
+    monkeypatch.setattr(wd, "_BACKEND_PID_FILE", str(tmp_path / "missing.json"))
+    with caplog.at_level("WARNING", logger="watchdog"):
+        assert wd._read_backend_pid_file() == 0
+    assert "PID 文件读取失败" not in caplog.text
 
 
 def test_pid_file_roundtrip(tmp_path, monkeypatch):

@@ -1,15 +1,21 @@
-"""桌宠本地 TTS — Piper（开源、离线）→ macOS say → edge-tts 兜底
+"""桌宠本地 TTS — Kokoro（神经 TTS）→ Piper → macOS say → edge-tts 兜底
 
 背景：原 `output_system.tts` 走 edge-tts，微软侧已返回 403，桌宠完全没声音。
 这里给桌宠一条独立的本地合成链路，优先级：
 
-1. **Piper**（开源神经 TTS，CPU 实时）：模型放在 `data/models/piper/*.onnx`
-   找到就用，进程内缓存 voice 实例
-2. **macOS say**：没有 Piper 模型时用系统中文语音，零依赖立刻能出声
-3. **edge-tts**：仅作最后兜底（当前服务端 403，可能仍不可用）
+1. **Kokoro-82M**（Apache-2.0，82M 参数，明显比系统语音自然）：
+   权重与中文 voice 放在 `data/models/kokoro/`（本地文件，不联网）；
+   默认 CPU 推理（MPS 上 stft/istft 会抖动）、不切分（交给模型处理标点）、语速 0.95
+   —— 这是实测听感最好的组合。女声 `zf_xiaoyi`（晓艺），男声 `zm_yunxi`（云析），
+   通过 `settings.PET_TTS_VOICE=female/male` 切换（环境变量 `PET_TTS_KOKORO_VOICE` 优先）。
+2. **Piper**（神经 TTS，CPU 实时）：模型放在 `data/models/piper/*.onnx`；
+   默认 `zh_CN-huayan-medium`，比 macOS say 自然。
+3. **macOS say**：两者都没有时用系统中文语音，零依赖立刻能出声。
+4. **edge-tts**：仅作最后兜底（当前服务端 403，可能仍不可用）。
 
 合成产物统一写 `OUTPUT_TTS_OUTPUT_DIR`（默认 data/output，已由后端挂到 /audio）。
 """
+import os
 import shutil
 import subprocess
 import time
@@ -25,8 +31,10 @@ logger = setup_logger("pet_tts")
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 _PIPER_DIR = _PROJECT_ROOT / "data" / "models" / "piper"
+_KOKORO_DIR = _PROJECT_ROOT / "data" / "models" / "kokoro"
 
 _VOICE_CACHE: dict = {}
+_KOKORO_CACHE: dict = {}
 _SAY_VOICE: Optional[str] = None
 _SAY_VOICE_PROBED = False
 # edge-tts 只能靠真实请求验证（当前服务端稳定 403）：记录上一次结果，
@@ -45,10 +53,23 @@ def _output_dir() -> Path:
     return p if p.is_absolute() else _PROJECT_ROOT / p
 
 
+_MAX_KEPT_WAVS = 30
+
+
 # @link:block FnModulesDesktopPetVoiceTtsNewWavPath_1ca970 = Structure
 def _new_wav_path() -> Path:
     d = _output_dir()
     d.mkdir(parents=True, exist_ok=True)
+    # 定期清理过旧的 pet_tts_*.wav，防止长驻运行耗尽磁盘
+    try:
+        old = sorted(d.glob("pet_tts_*.wav"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for stale in old[_MAX_KEPT_WAVS:]:
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
     return d / f"pet_tts_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}.wav"
 
 
@@ -91,36 +112,47 @@ def _piper_voice():
         return None
 
 
+_TTS_LOCK = __import__("threading").Lock()
+_SAFE_VOICE_RE = __import__("re").compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
 # @link:block FnModulesDesktopPetVoiceTtsSayVoice_f089bd = Structure
 def _say_voice() -> Optional[str]:
-    """挑一个系统中文语音（避免念英文腔），结果缓存"""
+    """挑一个系统中文语音（避免念英文腔），结果加锁缓存"""
     global _SAY_VOICE, _SAY_VOICE_PROBED
     if _SAY_VOICE_PROBED:
         return _SAY_VOICE
-    _SAY_VOICE_PROBED = True
-    if not shutil.which("say"):
-        return None
-    try:
-        out = subprocess.run(["say", "-v", "?"], capture_output=True, text=True, timeout=5).stdout
-    except Exception:
-        return None
-    # 每行形如："Meijia (中文（中国大陆）)   zh_CN    # 你好！我叫 Meijia。"
-    names = []
-    for line in out.splitlines():
-        if "zh_CN" not in line:
-            continue
-        name = line.split("(", 1)[0].strip()
-        if name:
-            names.append(name)
-    if not names:
-        return None
-    for hint in _SAY_HINTS:
-        for name in names:
-            if name.lower().startswith(hint.lower()):
-                _SAY_VOICE = name
-                return _SAY_VOICE
-    _SAY_VOICE = names[0]
-    return _SAY_VOICE
+    with _TTS_LOCK:
+        if _SAY_VOICE_PROBED:
+            return _SAY_VOICE
+        if not shutil.which("say"):
+            _SAY_VOICE_PROBED = True
+            return None
+        try:
+            out = subprocess.run(["say", "-v", "?"], capture_output=True, text=True, timeout=5).stdout
+        except Exception:
+            _SAY_VOICE_PROBED = True
+            return None
+        names = []
+        for line in out.splitlines():
+            if "zh_CN" not in line:
+                continue
+            name = line.split("(", 1)[0].strip()
+            if name:
+                names.append(name)
+        if names:
+            chosen = names[0]
+            for hint in _SAY_HINTS:
+                for name in names:
+                    if name.lower().startswith(hint.lower()):
+                        chosen = name
+                        break
+                else:
+                    continue
+                break
+            _SAY_VOICE = chosen
+        _SAY_VOICE_PROBED = True
+        return _SAY_VOICE
 
 
 # @link:block FnModulesDesktopPetVoiceTtsWavIsAudible_897a74 = Structure
@@ -151,6 +183,148 @@ def wav_is_audible(path, min_seconds: float = 0.15, min_peak: int = 8) -> bool:
         return False
 
 
+# @link:block FnModulesDesktopPetVoiceTtsKokoro_9d21a4 = Structure
+_KOKORO_VOICE_ALIASES = {"female": "zf_xiaoyi", "male": "zm_yunxi"}
+
+
+def _kokoro_voice_name() -> str:
+    """环境变量 > settings.PET_TTS_VOICE > 默认女声。支持直接写 voice id。"""
+    name = os.environ.get("PET_TTS_KOKORO_VOICE")
+    if not name:
+        try:
+            from config.settings import settings
+            name = getattr(settings, "PET_TTS_VOICE", "female")
+        except Exception:
+            name = "female"
+    name = str(name or "female")
+    return _KOKORO_VOICE_ALIASES.get(name, name)
+
+
+def _kokoro_files() -> Optional[tuple]:
+    """Kokoro 本地权重是否齐全（缺一个就回退 Piper，绝不联网下载；严格校验 voice 路径防穿越）。"""
+    if os.environ.get("PET_TTS_DISABLE_KOKORO") == "1":
+        return None
+    model = _KOKORO_DIR / "kokoro-v1_0.pth"
+    config = _KOKORO_DIR / "config.json"
+    voice_name = _kokoro_voice_name()
+    if not _SAFE_VOICE_RE.match(voice_name):
+        logger.warning(f"非法 Kokoro voice 名称，拒绝加载: {voice_name!r}")
+        return None
+    voices_root = (_KOKORO_DIR / "voices").resolve()
+    voice = (voices_root / f"{voice_name}.pt").resolve()
+    if voice.parent != voices_root:
+        logger.warning(f"Kokoro voice 路径越界，拒绝加载: {voice}")
+        return None
+    if model.is_file() and config.is_file() and voice.is_file():
+        return model, config, voice
+    return None
+
+
+def _kokoro_pipeline():
+    """进程内加锁缓存 Kokoro 模型 + 中文 G2P（冷启动几秒，之后复用）。"""
+    files = _kokoro_files()
+    if files is None:
+        return None
+    key = tuple(str(p) for p in files)
+    with _TTS_LOCK:
+        if "pipeline" in _KOKORO_CACHE and _KOKORO_CACHE.get("key") == key:
+            return _KOKORO_CACHE["pipeline"]
+        try:
+            from kokoro import KModel, KPipeline
+
+            model, config, voice = files
+            # 默认 CPU：MPS 上 torch.stft/istft 会产生抖动与伪影（实测），CPU 更稳。
+            device = os.environ.get("PET_TTS_KOKORO_DEVICE", "cpu").lower()
+            if device not in ("cpu", "mps"):
+                device = "cpu"
+            kmodel = KModel(config=str(config), model=str(model)).to(device).eval()
+            pipeline = KPipeline(lang_code="z", model=kmodel)
+            pack = pipeline.load_voice(str(voice))
+            _KOKORO_CACHE.clear()
+            _KOKORO_CACHE.update({"key": key, "pipeline": pipeline, "voice": pack})
+            logger.info(f"Kokoro 语音已加载: {voice.name} ({device})")
+            return pipeline
+        except Exception as e:
+            logger.warning(f"Kokoro 语音加载失败，回退 Piper: {e}", exc_info=True)
+            return None
+
+
+# misaki 的中文 G2P 会把全角标点原样塞进音素串，而 Kokoro 词表只有半角
+# , . ? ! ; : —— 全角符号是 OOV，模型不会在正确的位置停顿，听感就是"断句奇怪"。
+_KOKORO_PUNCT = str.maketrans({
+    "，": ",", "。": ".", "？": "?", "！": "!", "；": ";", "：": ":",
+    "、": ",", "（": "(", "）": ")", "【": "[", "】": "]",
+    "“": '"', "”": '"', "‘": "'", "’": "'",
+})
+
+
+def _normalize_for_kokoro(text: str) -> str:
+    return text.translate(_KOKORO_PUNCT)
+
+
+# Kokoro 词表没有显式"停顿"token，中文标点只会被当成普通符号，停顿时长学不稳。
+# 开源社区（Kokoro FastAPI / FluidAudio issue #1105）的通用做法是：按标点切句，
+# 分段合成后在段间插入可控静音。这里用同样的思路，秒数按中文朗读习惯取值。
+_KOKORO_PAUSES = {",": 0.16, ";": 0.20, ":": 0.18, ".": 0.30, "?": 0.32, "!": 0.34, "…": 0.40}
+
+
+def _split_for_kokoro(text: str) -> list:
+    """切成 (短语, 该短语后的停顿秒数)；标点留在短语末尾。"""
+    import re
+
+    phrases = []
+    buf = ""
+    for ch in text:
+        buf += ch
+        if ch in _KOKORO_PAUSES:
+            phrases.append((buf.strip(), _KOKORO_PAUSES[ch]))
+            buf = ""
+    if buf.strip():
+        phrases.append((buf.strip(), 0.0))
+    return [p for p in phrases if p[0]]
+
+
+def _synth_kokoro(text: str) -> Optional[str]:
+    pipeline = _kokoro_pipeline()
+    if pipeline is None:
+        return None
+    path = _new_wav_path()
+    try:
+        import soundfile as sf
+        import torch
+
+        chunks = []
+        normalized = _normalize_for_kokoro(text)
+        # 默认不切分：显式插静音在这两个中文音色上显得生硬，由模型自己处理标点更自然。
+        # 需要强制分句时用 PET_TTS_KOKORO_SPLIT=1（旧变量 NO_SPLIT=1 仍然兼容）。
+        split = os.environ.get("PET_TTS_KOKORO_SPLIT") == "1" and os.environ.get("PET_TTS_KOKORO_NO_SPLIT") != "1"
+        phrases = _split_for_kokoro(normalized) if split else [(normalized, 0.0)]
+        for phrase, pause in phrases:
+            for _gs, _ps, audio in pipeline(
+                phrase, voice=_KOKORO_CACHE["voice"],
+                speed=float(os.environ.get("PET_TTS_KOKORO_SPEED", "0.95")),
+            ):
+                if audio is None:
+                    continue
+                chunks.append(audio)
+            if pause and chunks:
+                # 标点后的可控停顿（开源社区通用的 Kokoro 中文断句方案）
+                chunks.append(torch.zeros(int(24000 * pause), dtype=chunks[-1].dtype, device=chunks[-1].device))
+        if not chunks:
+            return None
+        wav = torch.cat(chunks).detach().cpu().numpy()
+        sf.write(str(path), wav, 24000, subtype="PCM_16")
+        if path.stat().st_size > 1024 and wav_is_audible(path):
+            return str(path)
+    except Exception as e:
+        logger.warning(f"Kokoro 合成失败，回退 Piper: {e}", exc_info=True)
+    try:
+        path.unlink()
+    except OSError:
+        pass
+    return None
+
+
 # @link:block FnModulesDesktopPetVoiceTtsSynthPiper_6375cf = Structure
 def _synth_piper(text: str) -> Optional[str]:
     voice = _piper_voice()
@@ -179,7 +353,7 @@ def _synth_say(text: str) -> Optional[str]:
     path = _new_wav_path()
     try:
         r = subprocess.run(
-            ["say", "-v", name, "--data-format=LEI16@22050", "-r", "190", "-o", str(path), text],
+            ["say", "-v", name, "--data-format=LEI16@22050", "-r", "190", "-o", str(path), "--", text],
             capture_output=True, text=True, timeout=60,
         )
         if (
@@ -218,6 +392,8 @@ def _synth_edge(text: str) -> Optional[str]:
 # @link:block FnModulesDesktopPetVoiceTtsActiveBackend_3b36fb = Structure
 def active_backend() -> str:
     """当前实际会用的合成后端（给前端显示状态）"""
+    if _kokoro_files() is not None and _kokoro_pipeline() is not None:
+        return "kokoro"
     if piper_model() is not None and _piper_voice() is not None:
         return "piper"
     if _say_voice():
@@ -237,9 +413,9 @@ def synthesize(text: str) -> Optional[str]:
     text = (text or "").strip()
     if not text:
         return None
-    for fn in (_synth_piper, _synth_say, _synth_edge):
+    for fn in (_synth_kokoro, _synth_piper, _synth_say, _synth_edge):
         path = fn(text)
         if path:
             return path
-    logger.warning("所有 TTS 后端均不可用（Piper 模型缺失 / say 不可用 / edge-tts 失败）")
+    logger.warning("所有 TTS 后端均不可用（Kokoro/Piper 模型缺失 / say 不可用 / edge-tts 失败）")
     return None

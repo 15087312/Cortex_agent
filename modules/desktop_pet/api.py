@@ -6,55 +6,87 @@
 路径保持 /stream/pet/* 不变（兼容 Qt/前端既有调用）。
 """
 import asyncio
+import contextlib
+import ipaddress
 import json
 import os
 import re
 from typing import List, Optional
+from urllib.parse import urlparse
 
-from fastapi import APIRouter, HTTPException, WebSocket
-from pydantic import BaseModel
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile, WebSocket
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
 from utils.logger import setup_logger
 
 logger = setup_logger("desktop_pet_api")
 
+_MAX_MOVE_SUBSCRIBERS = 32
+_MAX_MOVE_QUEUE_SIZE = 64
+_MAX_VOICE_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB
+
+
+def _validate_pet_api_url(url: str) -> None:
+    """校验桌宠自定义 API URL：只允许空串或 http(s)，拒绝云元数据与链接本地地址（SSRF 防护）。"""
+    u = (url or "").strip()
+    if not u:
+        return
+    parsed = urlparse(u)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise HTTPException(status_code=400, detail="api_url 必须为合法的 http:// 或 https:// 地址")
+    host = parsed.hostname.lower()
+    if host in ("metadata.google.internal", "metadata.goog", "169.254.169.254", "100.100.100.200"):
+        raise HTTPException(status_code=400, detail="禁止指向云元数据地址")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_link_local or ip.is_multicast:
+            raise HTTPException(status_code=400, detail="禁止指向链接本地或组播地址")
+    except ValueError:
+        pass
+
+
 class PetChatRequest(BaseModel):
-    action_id: str = ""
-    text: str = ""
+    text: str = Field(default="", max_length=20000)
+
 
 class PetMoveRequest(BaseModel):
-    dx: float = 0
-    dy: float = 0
+    dx: float = Field(default=0, allow_inf_nan=False, ge=-10000, le=10000)
+    dy: float = Field(default=0, allow_inf_nan=False, ge=-10000, le=10000)
     active: Optional[bool] = None
 
+
 class PetConfigRequest(BaseModel):
-    persona: Optional[str] = None
-    api_url: Optional[str] = None
-    api_key: Optional[str] = None
-    api_model: Optional[str] = None
-    api_format: Optional[str] = None
-    api_provider: Optional[str] = None
-    loop_type: Optional[str] = None
+    persona: Optional[str] = Field(default=None, max_length=16000)
+    api_url: Optional[str] = Field(default=None, max_length=2048)
+    api_key: Optional[str] = Field(default=None, max_length=1024)
+    api_model: Optional[str] = Field(default=None, max_length=256)
+    api_format: Optional[str] = Field(default=None, max_length=64)
+    api_provider: Optional[str] = Field(default=None, max_length=64)
+    loop_type: Optional[str] = Field(default=None, max_length=32)
     memory_enabled: Optional[bool] = None
     # 桌宠专属循环（CustomLoop）参数
-    min_think_interval: Optional[float] = None
+    min_think_interval: Optional[float] = Field(default=None, allow_inf_nan=False, ge=0, le=3600)
     tools_enabled: Optional[bool] = None
-    max_history: Optional[int] = None
-    max_output_tokens: Optional[int] = None
-    max_loop_rounds: Optional[int] = None
-    idle_backoff_max: Optional[float] = None
+    max_history: Optional[int] = Field(default=None, ge=1, le=200)
+    max_output_tokens: Optional[int] = Field(default=None, ge=32, le=32768)
+    max_loop_rounds: Optional[int] = Field(default=None, ge=0, le=1000)
+    idle_backoff_max: Optional[float] = Field(default=None, allow_inf_nan=False, ge=1, le=64)
     voice_enabled: Optional[bool] = None
     realtime_voice: Optional[bool] = None
-    active_persona_id: Optional[int] = None
-    tools_whitelist: Optional[List[str]] = None
+    auto_speak: Optional[bool] = None  # 每次文本输出后自动朗读（不用 <say> 标记）
+    active_persona_id: Optional[int] = Field(default=None, ge=1)
+    tools_whitelist: Optional[List[str]] = Field(default=None, max_length=128)
+
 
 class PetPersonaRequest(BaseModel):
-    name: str = ""
-    prompt: str = ""
+    name: str = Field(default="", max_length=128)
+    prompt: str = Field(default="", max_length=16000)
+
 
 class PetMemoryRequest(BaseModel):
-    kind: str = "fact"
-    text: str = ""
+    kind: str = Field(default="fact", max_length=32)
+    text: str = Field(default="", max_length=4000)
 
 _pet_move = {"dx": 0.0, "dy": 0.0, "active": False}
 _pet_move_queues: set = set()  # SSE 推送连接（Qt 长连接收位移，替代轮询）
@@ -71,13 +103,6 @@ async def pet_last_reply():
     except Exception:
         return {"success": True, "data": None}
 
-# @link:block FnModulesDesktopPetApiPetActions_603510 = Structure
-@router.get("/actions")
-async def pet_actions():
-    """桌宠互动动作模板（圆环菜单 + Chat 图标检测统一数据源）"""
-    from modules.desktop_pet.actions import CATEGORIES, public_actions
-    return {"success": True, "data": {"categories": CATEGORIES, "actions": public_actions()}}
-
 # @link:block FnModulesDesktopPetApiPetMove_0c4a69 = Structure
 @router.post("/move")
 async def pet_move(body: PetMoveRequest):
@@ -92,6 +117,9 @@ async def pet_move(body: PetMoveRequest):
         _pet_move["dy"] = 0.0
         for q in list(_pet_move_queues):
             try:
+                if q.full():
+                    with contextlib.suppress(asyncio.QueueEmpty):
+                        q.get_nowait()
                 q.put_nowait(m)
             except Exception as _swallowed_err:
                 logger.debug(f"[pet_move] ignored Exception: {_swallowed_err}")
@@ -102,7 +130,9 @@ async def pet_move(body: PetMoveRequest):
 async def pet_move_stream():
     """SSE 长连接：Qt 收桌宠拖动位移推送（替代 GET /pet/move 轮询）"""
     from sse_starlette.sse import EventSourceResponse
-    queue: "asyncio.Queue" = asyncio.Queue()
+    if len(_pet_move_queues) >= _MAX_MOVE_SUBSCRIBERS:
+        raise HTTPException(status_code=429, detail="too many move stream subscribers")
+    queue: "asyncio.Queue" = asyncio.Queue(maxsize=_MAX_MOVE_QUEUE_SIZE)
     _pet_move_queues.add(queue)
 
 # @link:block FnModulesDesktopPetApiGen_bf7edd = Structure
@@ -132,15 +162,10 @@ async def pet_chat_stream(body: PetChatRequest):
 # @link:block FnModulesDesktopPetApiGen_2fddc1 = Structure
     async def gen():
         try:
-            from modules.desktop_pet.actions import get_action
             from modules.desktop_pet.pet_engine import PetEngine
             from modules.desktop_pet.store import PetStore
 
-            action_id = (body.action_id or "").strip()
-            if action_id and get_action(action_id):
-                text = get_action(action_id)["prompt"]
-            else:
-                text = (body.text or "").strip()
+            text = (body.text or "").strip()
             extra_system = ""
             if not text:
                 # 主动思考模式：空输入 = 桌宠自己决定说什么（页面加载自动触发）。
@@ -224,6 +249,10 @@ async def pet_chat_stream(body: PetChatRequest):
             finally:
                 if not pump.done():
                     pump.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await pump
+                with contextlib.suppress(Exception):
+                    await stream_gen.aclose()
             # 收尾：补发剩余思考片段
             while not reason_q.empty():
                 yield {"event": "thinking", "data": json.dumps({"chunk": reason_q.get_nowait()}, ensure_ascii=False)}
@@ -236,11 +265,11 @@ async def pet_chat_stream(body: PetChatRequest):
                 reply_text = reply_text.replace("*", "").replace("#", "").strip()
             audio_url = ""
             if voice_on and reply_text:
-                # 拼接完整回复文本，合成 MP3 → 静态目录（/audio 挂载）→ 相对 URL
+                # 拼接完整回复文本，合成 MP3 → 静态目录（/audio 挂载）→ 相对 URL（放到线程池避免阻塞事件循环）
                 try:
                     from modules.output_system.tts import TTSEngine
                     tts = TTSEngine()
-                    path = tts.synthesize_sync(reply_text)
+                    path = await asyncio.to_thread(tts.synthesize_sync, reply_text)
                     if path:
                         audio_url = "/audio/" + os.path.basename(path)
                 except Exception as e:
@@ -270,13 +299,44 @@ async def pet_get_config():
 async def pet_update_config(body: PetConfigRequest):
     """更新桌宠独立配置（仅更新传入字段）"""
     from modules.desktop_pet.store import PetStore
+    from modules.desktop_pet.voice.voice_policy import evaluate_voice_policy
+
     store = PetStore.get_instance()
     patch = {k: v for k, v in body.model_dump(exclude_none=True).items()}
     pid = patch.pop("active_persona_id", None)
+
+    if "api_url" in patch:
+        _validate_pet_api_url(patch["api_url"])
+        cur_url = str(store.get_config().get("api_url") or "").strip()
+        new_url = str(patch["api_url"] or "").strip()
+        # 切换 api_url 但未显式传入新 api_key 时，清空旧密钥防止原密钥发送到新目标地址
+        if new_url and new_url != cur_url and "api_key" not in patch:
+            patch["api_key"] = ""
+
+    # 守卫：禁止在未配置主人声纹或未开启声纹开关时开启常开麦克风
+    if patch.get("realtime_voice") is True:
+        policy = evaluate_voice_policy(requested_always_on=True)
+        if not policy["always_on_allowed"]:
+            if policy["blocked_reason"] == "owner_voiceprint_required":
+                code = "OWNER_VOICEPRINT_REQUIRED"
+                message = "请先录入主人声音记忆"
+            else:
+                code = "VOICEPRINT_DISABLED"
+                message = "请先开启声纹识别开关后再启用常开麦克风"
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "success": False,
+                    "code": code,
+                    "message": message,
+                    "error": {"code": code, "message": message},
+                },
+            )
+
     if pid is not None and store.set_active_persona(int(pid)) is None:
         return {"success": False, "error": "persona not found"}
     cfg = store.update_config(patch) if patch else store.get_config()
-    # 实时监听开关即时生效（打开→拉起麦克风，关闭→释放设备）
+    # 实时监听开关即时生效（打开→按策略拉起麦克风，关闭→释放设备）
     if "realtime_voice" in patch:
         try:
             from modules.desktop_pet.pet_engine import get_running_pet_engine
@@ -337,7 +397,9 @@ async def pet_persona_delete(pid: int):
         from modules.desktop_pet.memory_bank import PetMemoryBank
         PetMemoryBank.get_instance().delete_persona(pid)
     except Exception as e:
-        logger.debug(f"[pet] 清理人设记忆文件失败: {e}")
+        # DB 行已删除，文件残留且响应报成功 → 孤儿记忆永远不会被清理
+        logger.warning(f"[pet] 清理人设 {pid} 记忆文件失败（DB 记录已删除）: {e}", exc_info=True)
+        return {"success": True, "warning": f"记忆文件清理失败: {e}"}
     return {"success": True}
 
 # @link:block FnModulesDesktopPetApiPetPersonaActivate_d1da9f = Structure
@@ -391,6 +453,9 @@ async def pet_memory_stats():
 
 # ── 桌宠独立对话历史 ──
 
+_TOOL_OBS_HISTORY_RE = re.compile(r"^\[[^\]\n]{1,64}\s结果\]")
+
+
 # @link:block FnModulesDesktopPetApiPetHistory_79fc51 = Structure
 @router.get("/history")
 async def pet_history(limit: int = 50, persona_id: Optional[int] = None):
@@ -399,6 +464,11 @@ async def pet_history(limit: int = 50, persona_id: Optional[int] = None):
     rows = PetStore.get_instance().get_history(
         limit=max(1, min(200, limit)), persona_id=persona_id,
     )
+    # 过滤历史上旧版本误落库的原始工具观察文本（如 "[knowledge_search 结果] {...}"），避免裸露到前端聊天气泡
+    rows = [
+        r for r in rows
+        if not (r.get("role") == "assistant" and _TOOL_OBS_HISTORY_RE.match(str(r.get("content") or "").lstrip()))
+    ]
     return {"success": True, "data": {"items": rows}}
 
 # @link:block FnModulesDesktopPetApiPetHistoryDelete_043c02 = Structure
@@ -457,14 +527,14 @@ async def pet_memory_delete(mid: int):
 async def pet_window_status():
     """桌宠窗口进程状态（运行中/pid/重启次数/退出码）"""
     from modules.desktop_pet.window_supervisor import get_pet_window_supervisor
-    return {"success": True, "data": get_pet_window_supervisor().status()}
+    return {"success": True, "data": await asyncio.to_thread(get_pet_window_supervisor().status)}
 
 # @link:block FnModulesDesktopPetApiPetWindowStart_4b1dbe = Structure
 @router.post("/window/start")
 async def pet_window_start():
     """拉起桌宠窗口进程（已在跑则直接返回；崩溃后自动重启看护同步生效）"""
     from modules.desktop_pet.window_supervisor import get_pet_window_supervisor
-    r = get_pet_window_supervisor().start()
+    r = await asyncio.to_thread(get_pet_window_supervisor().start)
     if not r.get("ok"):
         return {"success": False, "error": r.get("reason", "start failed")}
     return {"success": True, "data": r}
@@ -474,7 +544,7 @@ async def pet_window_start():
 async def pet_window_stop():
     """停止桌宠窗口进程（用户主动关闭，不再自动重启）"""
     from modules.desktop_pet.window_supervisor import get_pet_window_supervisor
-    r = get_pet_window_supervisor().stop()
+    r = await asyncio.to_thread(get_pet_window_supervisor().stop)
     return {"success": True, "data": r}
 
 # ── 实时语音（后端麦克风常驻监听） ──
@@ -482,25 +552,123 @@ async def pet_window_stop():
 # @link:block FnModulesDesktopPetApiPetVoiceStatus_f6af42 = Structure
 @router.get("/voice/status")
 async def pet_voice_status():
-    """实时语音状态：麦克风是否在听、待唤醒段数、冷却、TTS 后端"""
+    """实时语音状态：麦克风是否在听、待唤醒段数、冷却、策略状态、TTS 后端"""
+    from modules.desktop_pet.voice.voice_policy import evaluate_voice_policy
+    from modules.perception.voiceprint_gate import get_dropped_segments_count
+
     try:
         from modules.desktop_pet.pet_engine import get_running_pet_engine
         # 只读已存在的实例：这里是高频轮询，绝不能因查状态而创建
         # 一个没有事件总线的单例（会让后续 start() 失去语音订阅）
         engine = get_running_pet_engine()
-        data = engine.voice_status() if engine is not None else {
-            "running": False, "state": "idle", "last_error": "",
-            "energy_threshold": 0, "silence_duration": 0,
-            "heard_anything": False, "pending": 0, "cooldown": 0,
-        }
+        if engine is not None:
+            data = engine.voice_status()
+        else:
+            policy = evaluate_voice_policy()
+            data = {
+                "running": False, "state": "idle", "last_error": "",
+                "energy_threshold": 0, "silence_duration": 0,
+                "heard_anything": False, "pending": 0, "cooldown": 0,
+                "owner_configured": policy["owner_configured"],
+                "owner_name": policy["owner_name"],
+                "voiceprint_enabled": policy["voiceprint_enabled"],
+                "requested_always_on": policy["requested_always_on"],
+                "effective_mode": policy["effective_mode"],
+                "always_on_allowed": policy["always_on_allowed"],
+                "blocked_reason": policy["blocked_reason"],
+                "last_rejected_reason": "",
+                "dropped_segments": get_dropped_segments_count(),
+            }
     except Exception as e:
-        data = {"running": False, "state": "idle", "last_error": str(e)}
+        policy = evaluate_voice_policy()
+        data = {
+            "running": False, "state": "idle", "last_error": str(e),
+            "owner_configured": policy["owner_configured"],
+            "owner_name": policy["owner_name"],
+            "voiceprint_enabled": policy["voiceprint_enabled"],
+            "requested_always_on": policy["requested_always_on"],
+            "effective_mode": policy["effective_mode"],
+            "always_on_allowed": policy["always_on_allowed"],
+            "blocked_reason": policy["blocked_reason"],
+            "last_rejected_reason": "",
+        }
     try:
         from modules.desktop_pet.voice import tts as pet_tts
         data["tts_backend"] = pet_tts.active_backend()
     except Exception:
         data["tts_backend"] = "unknown"
     return {"success": True, "data": data}
+
+
+@router.post("/voice/transcribe")
+async def pet_voice_transcribe(
+    file: UploadFile = File(...),
+    language: str = Form("zh"),
+):
+    """手动点击录音转写端点：有主人声纹时先验证主人（非主人返回 403 且不 ASR），无主人时直接转写。"""
+    from modules.perception.voiceprint_gate import evaluate_voiceprint_async
+
+    chunks = []
+    total = 0
+    while True:
+        chunk = await file.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > _MAX_VOICE_UPLOAD_BYTES:
+            return JSONResponse(
+                status_code=413,
+                content={"success": False, "code": "AUDIO_TOO_LARGE", "message": "音频文件超过 25MB 限制"},
+            )
+        chunks.append(chunk)
+    audio_bytes = b"".join(chunks)
+    if not audio_bytes:
+        return JSONResponse(
+            status_code=400,
+            content={"success": False, "code": "EMPTY_AUDIO", "message": "音频内容为空"},
+        )
+
+    vp = await evaluate_voiceprint_async(
+        audio_bytes,
+        mode="manual",
+        owner_required=True,
+        is_raw_pcm=False,
+    )
+    if not vp.get("allowed"):
+        return JSONResponse(
+            status_code=403,
+            content={
+                "success": False,
+                "code": "NOT_OWNER",
+                "message": "仅识别主人声音",
+                "reason": vp.get("reason", "not_owner"),
+                "similarity": vp.get("similarity", 0.0),
+                "error": {"code": "NOT_OWNER", "message": "仅识别主人声音"},
+            },
+        )
+
+    try:
+        from infra.data_process.core.speech_recognizer import get_default_recognizer
+        recognizer = await get_default_recognizer()
+        res = await recognizer.recognize(audio_bytes, language=language or "zh")
+        text = (res.get("text") if isinstance(res, dict) else str(res or "")).strip()
+    except Exception as e:
+        logger.warning(f"[Pet] 手动录音转写失败: {e}")
+        return JSONResponse(
+            status_code=500,
+            content={"success": False, "code": "ASR_FAILED", "message": f"语音识别失败: {e}"},
+        )
+
+    return {
+        "success": True,
+        "data": {
+            "text": text,
+            "owner_verified": bool(vp.get("is_owner")),
+            "speaker": vp.get("speaker"),
+            "role": vp.get("role"),
+            "similarity": vp.get("similarity", 0.0),
+        },
+    }
 
 # ── 实时语音（全双工 WebSocket，浏览器麦克风备用通道） ──
 
@@ -509,13 +677,26 @@ async def pet_voice_status():
 async def pet_voice_websocket(websocket: WebSocket):
     """实时语音 WebSocket — 前端麦克风 PCM 音频流 → VAD → ASR → PetEngine → TTS
 
-    仅当 PERCEPTION_VOICE_REALTIME=true 时可用。
+    仅当常开策略允许（已配置主人声纹 + 开启声纹识别）且启用了实时语音时可用。
     """
+    # WS 握手鉴权：浏览器无法设 header，前端用 ?api_key=；与主会话 WS 同一套校验
+    from modules.thinking.api_stream import _ws_auth_ok
+    if not _ws_auth_ok(websocket):
+        await websocket.close(code=1008, reason="Unauthorized")
+        return
+
     from config.settings import settings
     from modules.desktop_pet.store import PetStore
+    from modules.desktop_pet.voice.voice_policy import evaluate_voice_policy
+
     pet_cfg = PetStore.get_instance().get_config()
-    if not pet_cfg.get("realtime_voice") and not getattr(settings, "PERCEPTION_VOICE_REALTIME", False):
+    want_realtime = bool(pet_cfg.get("realtime_voice") or getattr(settings, "PERCEPTION_VOICE_REALTIME", False))
+    policy = evaluate_voice_policy(requested_always_on=want_realtime, pet_config=pet_cfg)
+    if not want_realtime:
         await websocket.close(code=1008, reason="Realtime voice disabled")
+        return
+    if not policy["always_on_allowed"]:
+        await websocket.close(code=1008, reason=policy["blocked_reason"] or "Owner voiceprint required")
         return
 
     from modules.desktop_pet.voice.ws_handler import VoiceWebSocketHandler

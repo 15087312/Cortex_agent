@@ -10,7 +10,6 @@ import pytest
 from infra.model.base_model import ChatMessage
 from modules.thinking.core.workflow_react import (
     ReActInferenceNode,
-    ReActLoopState,
     ReActSubflow,
     ReActToolDispatchNode,
     ReActToolExecutionNode,
@@ -132,11 +131,8 @@ def test_model_runner_workflow_react_full_pipeline(monkeypatch):
     """端到端验证 ModelRunner._generate_with_tools 在 workflow 模式下完整对接前端推流、安全门控与工具执行。"""
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
-    from config.settings import settings
     from modules.thinking.core.model_runner import ModelRunner
     import modules.thinking.core.model_runner as mr_mod
-
-    monkeypatch.setattr(settings, "THINKING_ENGINE_MODE", "workflow")
 
     runner = ModelRunner.__new__(ModelRunner)
     runner.model_id = "large_e2e"

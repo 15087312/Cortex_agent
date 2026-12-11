@@ -22,7 +22,6 @@ def _orch():
 def test_init_defaults(monkeypatch):
     monkeypatch.setattr("modules.security_system.audit_logger.SecurityAuditLogger", lambda: MagicMock())
     o = MultiModelOrchestrator()
-    assert o._gcm_pool is None
     assert o._request_queues == {}
     assert o._queue_consumers == {}
 
@@ -163,10 +162,15 @@ def test_match_skill_forced_exception(monkeypatch):
 # ── _execute_multi_model_thinking 收尾分支 ──────────────────────────────
 
 class FakeBlackboard:
-    def __init__(self, final=""):
+    def __init__(self, final="", session_id="", turn_id="", **kwargs):
+        # 生产调用点是 CognitiveBlackboard(session_id=..., turn_id=...)，
+        # 替身签名必须兼容，否则 TypeError 被"非致命"分支吞掉 → blackboard=None，
+        # 测试断言的 bb 根本没进链路（§133 替身签名一致）。
         self.runtime_state = {}
         self.final_response = final
         self.observations = []
+        self.session_id = session_id
+        self.turn_id = turn_id
 
     def set_goal(self, g):
         pass
@@ -182,6 +186,10 @@ class FakeTurnContext:
     def __init__(self, *a, **k):
         self.turn_id = "turn-1"
         self.last_user_message_time = 0.0
+        # 生产紧接着读 turn_context.state.value / is_active 写入会话注册表；
+        # 替身缺字段会抛 AttributeError，被"非致命"分支吞掉并把 blackboard 清空。
+        self.state = type("S", (), {"value": "planning"})()
+        self.is_active = True
 
 
 class FakeBus:
@@ -219,8 +227,10 @@ class FakeBus:
         return self._peek_store.get(channel, [])
 
     async def receive(self, channel):
+        # 与真实 ModelMessageBus.receive 一致：返回 List[Message]，不是单条。
+        # 之前返回单条，掩盖了生产"把列表当单条读"的 bug。
         if self._stale:
-            return self._stale.pop(0)
+            return [self._stale.pop(0)]
         return []
 
 
@@ -448,16 +458,30 @@ async def test_execute_dialog_history_write_error(monkeypatch):
 async def test_execute_inner_thoughts_no_blackboard(monkeypatch):
     """inner_thoughts 存在但 blackboard 为 None → 只走 set_session_guidance（563->569）"""
     orch = _orch()
+    # 真总线预置完成信号（本用例 session="s"），否则走到等待循环白等超时
+    from modules.thinking.communication.addressing import orch_channel
+    from modules.thinking.communication.message_bus import (
+        Message, MessageType, ModelMessageBus,
+    )
+
+    bus = ModelMessageBus()
+    await bus.send(Message(
+        msg_type=MessageType.SYSTEM, sender="large_primary",
+        recipient=orch_channel("s"),
+        content={"action": "thinking_complete", "tier": "large", "session_id": "s"},
+    ))
+    monkeypatch.setattr("modules.thinking.communication.message_bus.get_message_bus", lambda: bus)
+
     monkeypatch.setattr("modules.thinking.context.pool.TurnContext",
                         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no ctx")))
     monkeypatch.setattr("modules.thinking.core.model_runner.remove_runner_manager", AsyncMock())
-    set_guidance = MagicMock()
-    monkeypatch.setattr("modules.thinking.probes.probe_tools.set_session_guidance", set_guidance)
+    import modules.thinking.probes.probe_tools as pt
+    monkeypatch.setattr(pt, "_session_guidance", {})
     out = await orch._execute_multi_model_thinking(
         "q", "s", {"inner_thoughts": "独白"}, None,
     )
     assert out["blackboard"] is None
-    set_guidance.assert_called_once()
+    assert pt._session_guidance[("large_primary", "s")]["inner_thoughts"] == "独白"
 
 
 async def test_execute_callback_peek_error(monkeypatch):
@@ -528,28 +552,23 @@ async def test_has_pending_delegations_missing_info(monkeypatch):
     monkeypatch.setattr("modules.thinking.core.model_runner.get_runner_manager",
                         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no mgr")))
     monkeypatch.setattr("modules.thinking.core.model_runner.remove_runner_manager", AsyncMock())
-    monkeypatch.setattr("modules.thinking.communication.message_bus.get_message_bus",
-                        lambda: FakeBus(session_id="ghost", auto_done=False))
+    # 真总线 + 真完成信号：不再 patch wait_for / time.time（旧版同步 fake_wait_for
+    # 不 await 入参，留下未 await 的协程并让等待循环忙转）。
+    from modules.thinking.communication.addressing import orch_channel
+    from modules.thinking.communication.message_bus import (
+        Message, MessageType, ModelMessageBus,
+    )
 
-    def fake_wait_for(awaitable, timeout=None):
-        raise asyncio.TimeoutError()
+    bus = ModelMessageBus()
+    await bus.send(Message(
+        msg_type=MessageType.SYSTEM, sender="large_primary",
+        recipient=orch_channel("ghost"),
+        content={"action": "thinking_complete", "tier": "large", "session_id": "ghost"},
+    ))
+    monkeypatch.setattr("modules.thinking.communication.message_bus.get_message_bus", lambda: bus)
 
-    monkeypatch.setattr(mmo.asyncio, "wait_for", fake_wait_for)
-    # 时间序：t_wait_start 之前返回 0；第 1 次 while 条件 100（进入）；
-    # elapsed 100；第 2 次 while 条件 100000（退出）
-    t = {"n": 0}
-
-    def fake_time():
-        t["n"] += 1
-        if t["n"] <= 6:
-            return 0.0
-        if t["n"] in (7, 8):
-            return 100.0
-        return 100000.0
-
-    monkeypatch.setattr(mmo.time, "time", fake_time)
     out = await orch._execute_multi_model_thinking("q", "ghost", {}, None)
-    assert out["response"]  # 无回复 → 超时提示
+    assert out["response"]  # 无回复 → 系统通知
 
 
 async def test_has_pending_delegations_info_no_manager(monkeypatch):

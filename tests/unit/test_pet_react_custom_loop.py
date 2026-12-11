@@ -72,9 +72,8 @@ def _engine(monkeypatch, cfg_patch=None):
     # 替换独立 client（只读 property 的缓存槽位；fingerprint 与默认空配置一致）
     e._client = _FakeClient()
     e._client_cfg = ("", "", "", "", "")
-    # 输出前视觉采集不打真实网络（build_context 新增注入点，单测固定为空）
-    from unittest.mock import AsyncMock
-    monkeypatch.setattr(PetEngine, "_capture_screen_vision", AsyncMock(return_value=""))
+    # 默认关闭同 API 截屏附图（由专门测试显式验证同 API / 异 API 两条路径）
+    monkeypatch.setattr(PetEngine, "is_vision_same_as_text_api", lambda self: False)
     return e
 
 
@@ -518,15 +517,14 @@ def test_idle_backoff_mult_cap_configurable():
 
 @pytest.mark.asyncio
 async def test_consecutive_empty_output_keeps_loop_alive(monkeypatch, _pet_db):
-    """连续空输出不终止循环（持续思考语义）：空拍退避后继续，直到产出文本。
-    新语义：ReAct cycle 内空输出直接继续（不等待），cycle 间才退避。"""
-    e = _engine(monkeypatch, {"min_think_interval": 0, "max_loop_rounds": 2})
+    """连续空输出不终止循环（永久持续思考语义）：单拍空输出立即交由轮间退避休眠（不狂刷 10 次 API），下轮继续产出文本。"""
+    e = _engine(monkeypatch, {"min_think_interval": 0, "max_loop_rounds": 3})
     e._client = _FakeClient(["", "", "你好呀"])
+    monkeypatch.setattr("modules.desktop_pet.react_loop.asyncio.sleep", AsyncMock())
     loop = CustomLoop()
     reply = await loop.run(e, "hi")
     assert reply == "你好呀"
-    # 第1 cycle 内 3 步（空、空、文本）；第2 cycle 空转耗尽后结束
-    assert len(e._client.calls) >= 3
+    assert len(e._client.calls) == 3
 
 
 @pytest.mark.asyncio
@@ -880,13 +878,6 @@ async def test_run_tolerates_garbage_backoff_config(monkeypatch, _pet_db):
     assert await CustomLoop().run(e, "hi") == "好"
 
 
-def test_messages_chars_sums_content():
-    from infra.model.base_model import ChatMessage
-    msgs = [ChatMessage(role="user", content="abc"), ChatMessage(role="assistant", content=None),
-            ChatMessage(role="assistant", content="de")]
-    assert CustomLoop._messages_chars(msgs) == 5
-
-
 @pytest.mark.asyncio
 async def test_think_injects_observation_when_missing(monkeypatch, _pet_db):
     """obs 存在但最近消息里既无 role=tool 也无【工具观察】→ 补一条文本观察"""
@@ -1095,3 +1086,40 @@ async def test_pet_sleep_tool_adds_extra_sleep_on_top_of_base_interval(monkeypat
     assert len(slept) == 2
     assert 24.0 <= slept[0] <= 25.5   # 基础 10s + 自主额外 15s
     assert 9.0 <= slept[1] <= 10.5    # 额外休眠已清零，仅基础 10s
+
+
+@pytest.mark.asyncio
+async def test_optional_params_not_rejected_and_evolve_self_persists(monkeypatch, _pet_db):
+    """可选参数不再误判为必填；evolve_self 安全追加人设与写入前端可见记忆本。"""
+    import infra.tool_manager.tools  # noqa: F401
+    from modules.desktop_pet.store import PetStore
+
+    # 1) 真实工具签名：git_status / list_windows 全部参数均有默认值，空参数不得被误拒
+    assert CustomLoop._required_params("git_status", {"workdir": "可选，目录"}) == []
+    assert CustomLoop._required_params("list_windows", {"only_active": {"type": "boolean", "description": "可选"}}) == []
+    # 真正必填参数（如 web_fetch.url）仍被识别
+    assert "url" in CustomLoop._required_params("web_fetch", {"url": "网页链接", "max_chars": "可选"})
+
+    # 2) evolve_self: add_habit / add_fact 写入 PetStore.pet_memory 且自动去重
+    loop = CustomLoop()
+    e = _engine(monkeypatch)
+    r1 = await loop._run_tool(e, "evolve_self", {"action": "add_habit", "content": "深夜写代码时先安静观察"})
+    assert "已记入桌宠记忆本" in r1
+    r1_dup = await loop._run_tool(e, "evolve_self", {"action": "add_habit", "content": "深夜写代码时先安静观察"})
+    assert "已存在" in r1_dup
+
+    mems = PetStore.get_instance().list_memory(limit=20)
+    assert len(mems) == 1
+    assert "【习惯】深夜写代码时先安静观察" in mems[0]["text"]
+
+    # 3) evolve_self: append_persona 安全追加到当前人设，不覆盖主人原始人设
+    pid = PetStore.get_instance().get_active_persona_id()
+    orig_prompt = PetStore.get_instance().get_persona(pid)["prompt"]
+    r2 = await loop._run_tool(e, "evolve_self", {"action": "append_persona", "content": "喜欢在查完文档后汇报要点"})
+    assert "已安全追加到当前人设" in r2
+    updated_prompt = PetStore.get_instance().get_persona(pid)["prompt"]
+    assert updated_prompt.startswith(orig_prompt.rstrip())
+    assert "【自主成长与习惯】" in updated_prompt
+    assert "喜欢在查完文档后汇报要点" in updated_prompt
+    # 同步到 pet_config.persona（下一轮 build_messages 立即生效）
+    assert "喜欢在查完文档后汇报要点" in PetStore.get_instance().get_config()["persona"]

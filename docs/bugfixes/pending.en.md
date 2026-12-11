@@ -23,3 +23,17 @@
 | 94 | chat.js thinking | Substring dedup false positives (includes matching) | "Analyze requirements" is contained in "Analyze requirements and draft a plan", so the latter is skipped | Switch to exact matching (Set or trimmed comparison) | ✅ Fixed (`_thinkingSeen` Set with exact matching) |
 
 See `docs/bugfixes/` §85-§94, §96, §101-§102 for details.
+
+## Dead-code audit — newly confirmed items (§136–§141, 2026-11-23)
+
+> Source: full-repo dead-code audit per-function pros/cons (method and conclusions in `09-process-docs.en.md` §142); process artifacts deleted.
+> These are API/product trade-offs, not clear-cut bugs: registered first, semantics unchanged.
+
+| # | Module | Issue | Impact | Suggested fix | Status |
+|---|------|------|------|----------|------|
+| 136 | config/settings.py / providers.registry / tool_registry | 5 public APIs with zero production callers (full-chain research conclusions merged into `09-process-docs.en.md` §142) | Out-of-repo consumers cannot be verified statically; unregister_by_plugin was documented | ✅ Deleted: `set_persona`/`set_system_override` (replaced by atomic version), `get_persona_preset` (list returns all fields), `resolve_spec` (never wired), `unregister_by_plugin` (incompatible with current undo teardown); tests and docs synced | ✅ closed |
+| 137 | infra/tool_manager/context_budget.py, tool_discovery.py | Two subsystems with zero production callers (study: `docs/decision-136-to-139-2026-11-24.md Part I`) | Capabilities covered by existing mechanisms; out-of-repo consumers unverifiable | ✅ Deleted: both modules + 29 unit tests + 3 integration assertions; docs synced; `context_controller` port registration untouched | ✅ closed |
+| 138 | ui_interactor / realtime voice / MCP replace_server | Functional study: `docs/decision-136-to-139-2026-11-24.md Part II` | All three were real code with no product entry point | ✅ Wired: 5 refined actions exposed via `ui_semantic_tools` (cross-platform modifier fixed); full-duplex WS fixed (TTS URL, ack, offline VAD, crosstalk, double playback, auth) with a frontend PCM client; `replace_server` fixed (14-field fidelity, rollback, in-flight drain) and exposed via `mcp_replace_server` | ✅ closed |
+| 139 | control_tools.py:529 SET_MEMORY_FOCUS_TOOL | Half-wired: schema unregistered, no validation/reset (study: `docs/decision-136-to-139-2026-11-24.md Part III`) | The "prompt injection" label is really model-controlled memory self-steering; recurring cost is real | ✅ Wired: weights now allocate result slots (70/20/10 → 6/2/1, real FAISS test), schema registered + large-only, validation + ack + reset + task-boundary clearing, focus shown in prompt; docs synced | ✅ closed |
+| 140 | full-audit P3/P4 leftovers | Full log payloads (sensitive), `_session_guidance` unlocked/uncleaned, fire-and-forget returns "scheduled" not "delivered" | Privacy leak, cross-session contention, caller misjudgement | Product/design confirmation before any change | ⏳ pending |
+| 141 | event_store.py:352 increment_mention | `mention_count` topic heat has no production writer (already P2 in an older audit) | Heat field stays 0 | ✅ Fixed: `EventReducer.reduce` calls `store.increment_mention()` on cross-session dedup (event_reducer.py:313) | ✅ closed |

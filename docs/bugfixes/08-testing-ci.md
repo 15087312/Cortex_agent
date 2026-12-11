@@ -275,9 +275,9 @@ causal_tree（12%）关键路径覆盖。
 ### 27.12 继续补测：tool_discovery / context_budget / management 因果图端点
 
 **新增测试（全量 1657 → 1685 全绿）：**
-- `test_tool_discovery.py`（9 项）——工具发现引擎（此前 0%）：精确名/关键词/标签/分类相关度、
+- `test_tool_discovery.py`（历史记录：9 项，后续实际增至 15 项；模块与测试已于 §137 删除）——工具发现引擎（此前 0%）：精确名/关键词/标签/分类相关度、
   排序/limit/min_relevance、按分类/标签获取、任务推荐（calc 命中）。
-- `test_context_budget.py`（14 项）——上下文预算（此前 0%）：allocate 分档（工具少/多/中）、
+- `test_context_budget.py`（14 项；模块与测试已于 §137 删除）——上下文预算（此前 0%）：allocate 分档（工具少/多/中）、
   token 估算（中英）、工具描述 token 经验值、简化判断、记忆/对话轮次推荐、角色化预算。
 - `test_management_api_ext.py` 追加 5 项——causal-graph 端点：图数据（nodes/edges/stats）、
   指标、节点详情（前驱/后继/关联事件/不存在抛 AppError）、因果树展开。

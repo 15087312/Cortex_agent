@@ -20,11 +20,9 @@ from infra.tool_manager.tools import web_search as ws
 @pytest.fixture(autouse=True)
 def _reset_globals():
     ws._ddg_reachable = None
-    ws._sogou_session = None
     ws._crawler = None
     yield
     ws._ddg_reachable = None
-    ws._sogou_session = None
     ws._crawler = None
 
 
@@ -481,24 +479,6 @@ def test_ddg_reachable_head_fail(monkeypatch):
     assert ws._ddg_reachable[0] is False
 
 
-# ── 搜狗 session ───────────────────────────────────────────────────────────
-
-def test_get_sogou_session_creates_and_caches(monkeypatch):
-    session = MagicMock()
-    monkeypatch.setattr(ws.requests, "Session", lambda: session)
-    s1 = ws._get_sogou_session()
-    s2 = ws._get_sogou_session()
-    assert s1 is s2
-    session.get.assert_called_once()
-
-
-def test_get_sogou_session_warmup_failure(monkeypatch):
-    session = MagicMock()
-    session.get.side_effect = Exception("net down")
-    monkeypatch.setattr(ws.requests, "Session", lambda: session)
-    assert ws._get_sogou_session() is session
-
-
 # ── crawl4ai 爬取 ──────────────────────────────────────────────────────────
 
 def test_get_crawler_creates_and_reuses(monkeypatch):
@@ -642,7 +622,8 @@ def test_fetch_page_content_ssrf_check_error(monkeypatch):
         lambda *a, **k: _Resp(text="<p>hi</p>", status=200, url="https://example.com/x",
                                headers={"content-type": "text/html"}),
     )
-    assert ws._fetch_page_content("http://example.com/x") == "hi"
+    # DNS/地址检查失败必须拒绝抓取（fail-closed），不能再回退请求任意地址
+    assert "SSRF 防护: 地址检查失败" in ws._fetch_page_content("http://example.com/x")
 
 
 def test_fetch_page_content_crawl_no_loop(monkeypatch):
@@ -1113,7 +1094,8 @@ def test_fetch_page_content_host_none(monkeypatch):
         return "ok"
 
     monkeypatch.setattr(ws, "_crawl_url", fake_crawl)
-    assert ws._fetch_page_content("https:///path") == "ok"  # hostname None → 跳过 SSRF
+    # hostname 为空无法做 SSRF 校验 → 拒绝，不能跳过检查
+    assert "SSRF 防护: 无法解析主机名" in ws._fetch_page_content("https:///path")
 
 
 def test_search_sogou_regex_fallback_empty_title(monkeypatch):
@@ -1454,3 +1436,36 @@ def test_api_engines_in_priority_chain(monkeypatch):
     r = asyncio.run(ws.web_search("hello", fetch_content=False))
     assert r["source"] == "tavily"
     assert r["results"][0]["cite_id"] == "[cite:1]"
+
+
+def test_tool_registration_points_to_high_level_entry():
+    """web_search 工具必须注册到高层入口（支持 fetch_content），不是低层 searxng 引擎"""
+    import inspect
+    from infra.tool_manager.tool_registry import ToolRegistry
+
+    func = ToolRegistry.get_func("web_search")
+    assert func is not None
+    assert func.__name__ == "web_search"
+    assert inspect.iscoroutinefunction(func)
+    info = ToolRegistry.get_tool("web_search")
+    assert "fetch_content" in info.params
+
+
+def test_parse_html_results_fallback_when_primary_empty():
+    """主解析器 0 结果时启用备用解析器（data-testid / class=snippet）"""
+    html = (
+        '<a data-testid="result-title-a" href="https://example.com/x">备用标题</a>'
+        '<div class="snippet">备用摘要</div>'
+    )
+    out = ws._parse_html_results(html, 5)
+    assert out and out[0]["url"] == "https://example.com/x"
+    assert out[0]["title"] == "备用标题"
+
+
+def test_parse_html_results_respects_explicit_parser():
+    """显式传入 parser_class 时不被 fallback 覆盖"""
+    html = (
+        '<a data-testid="result-title-a" href="https://example.com/x">备用标题</a>'
+        '<div class="snippet">备用摘要</div>'
+    )
+    assert ws._parse_html_results(html, 5, parser_class=ws._DDGHTMLParser) == []

@@ -20,8 +20,9 @@ MAX_TODOS = 50
 
 # @link:block FnInfraToolManagerToolsTodoTodosPath_c81537 = Structure
 def _todos_path(session_id: str = "") -> str:
-    """每个会话独立的任务文件（对齐主流 AI 的 per-task todo）"""
-    sid = (session_id or "default").strip().replace("/", "_")
+    """每个会话独立的任务文件（严格清洗 session_id 防止路径遍历）"""
+    import re
+    sid = re.sub(r"[^A-Za-z0-9_-]", "_", (session_id or "default").strip()) or "default"
     return str(Path.home() / ".cortex" / "todos" / f"{sid}.json")
 
 
@@ -47,6 +48,23 @@ def _save_todos(todos: list, session_id: str = ""):
         json.dump(todos, f, ensure_ascii=False, indent=2)
 
 
+# @link:block FnInfraToolManagerToolsTodoClearTodos_6f2a91 = Structure
+def clear_todos(session_id: str = "") -> int:
+    """清空并删除指定会话的任务文件（返回清空前条数）。
+
+    会话删除/清空消息时必须调用，否则 JSON 源文件残留，下一次读取会复活旧任务。
+    """
+    path = _todos_path(session_id)
+    count = len(_load_todos(session_id))
+    try:
+        if os.path.exists(path):
+            os.remove(path)
+    except Exception as e:
+        logger.debug(f"任务文件删除失败，改写空列表: {e}")
+        _save_todos([], session_id)
+    return count
+
+
 # @link:block FnInfraToolManagerToolsTodoTodo_73e8bf = Structure
 @ToolRegistry.register(
     "todo",
@@ -55,10 +73,11 @@ def _save_todos(todos: list, session_id: str = ""):
         "（类似 Claude Code 的 TodoWrite）。开始执行任务时先创建步骤清单，"
         "每完成一步用 update 标记为 completed，让用户实时看到进度。"
         "用法：action='list' 查看任务，action='create' 创建，"
-        "action='update' 更新状态/内容，action='delete' 删除。"
+        "action='update' 更新状态/内容，action='delete' 删除单条，"
+        "action='clear' 清空整个列表（新任务开始前建议先清空）。"
     ),
     params={
-        "action": "操作类型: list（列出）、create（创建）、update（更新状态）、delete（删除）",
+        "action": "操作类型: list（列出）、create（创建）、update（更新状态）、delete（删除单条）、clear（清空整个列表）",
         "items": (
             "任务列表，JSON 字符串格式。每个任务包含 id（可选，自动生成）、"
             "content（任务描述）、status（pending/in_progress/completed）。"
@@ -73,6 +92,10 @@ def _save_todos(todos: list, session_id: str = ""):
 def todo(action: str = "list", items: Optional[str] = None, session_id: str = "") -> Dict[str, Any]:
     """任务管理"""
     action = action.lower().strip()
+
+    if action == "clear":
+        deleted = clear_todos(session_id)
+        return {"action": "clear", "deleted": deleted}
 
     if action == "list":
         todos = _load_todos(session_id)
@@ -169,4 +192,4 @@ def todo(action: str = "list", items: Optional[str] = None, session_id: str = ""
         return {"action": "delete", "deleted": deleted}
 
     else:
-        return {"error": f"不支持的操作: {action}，支持: list/create/update/delete"}
+        return {"error": f"不支持的操作: {action}，支持: list/create/update/delete/clear"}

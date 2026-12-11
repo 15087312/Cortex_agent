@@ -3,7 +3,7 @@
 **Language / 语言**: [简体中文](./README.md) | [English](./README.en.md)
 
 > 本目录集中存放项目的 bug 修复记录，由原 `docs/ERRORS_AND_FIXES.md`（107 节）按模块拆分而成，
-> 后续新增 §108–§135（§78/§127/§129/§132/§134 已按重复题材合并到对应章节）。
+> 后续新增 §108–§135、§142–§144（§78/§127/§129/§132/§134 已按重复题材合并到对应章节）。
 > 章节编号与原文一致，历史引用（`ERRORS_AND_FIXES.md §N`）仍然可用——旧路径现在是一个跳转页。
 > 待确认的高危行为变更见 [`pending.md`](./pending.md)。
 
@@ -178,3 +178,11 @@
 | §131 | 实时链路 | 询问用户卡死与修复回归：事件断链、按会话路由、审批 fail-closed、挂起引用计数（合并原 §132） | [06-realtime-streaming](./06-realtime-streaming.md) |
 | §133 | 流程/方法论 | 按失败经验的两轮审计与假绿测试治理（合并原 §134） | [09-process-docs](./09-process-docs.md) |
 | §135 | 记忆/因果 | 良知反馈并入记忆总结 —— 取消每轮独立模型调用 | [02-backend-memory](./02-backend-memory.md) |
+| §142 | 流程/方法论 | 全项目死代码审计：AST 扫描 + 逐函数正反论证 + 分批执行 | [09-process-docs](./09-process-docs.md) |
+| §143 | 流程/方法论 | 检测静默 except 与永远为 True 的代码：追消费者、比承诺与保证 | [09-process-docs](./09-process-docs.md) |
+| §144 | 流程/方法论 | 删除物功能性复核：逐项确认功能覆盖，唯一缺口 screen.diff 判定不加回 | [09-process-docs](./09-process-docs.md) |
+| §145 | 流程/方法论 | 上下文容量功能 mock 全绿→真机翻车：真 DB 逐字比对、反向验证、等效果而非等标志（方法论） | [09-process-docs](./09-process-docs.md) |
+| §146 | 流程/方法论 | 清理活着的死代码（单份 L3 + 演示节点）+ continuous_think 价值 / 300s 等待 / 子 agent 派送调研（方法论） | [09-process-docs](./09-process-docs.md) |
+| §147 | 流程/方法论 | 接线防编造规则+强制收口兜底：真机抓到清洗正则吞内容、反向验证防假绿（方法论） | [09-process-docs](./09-process-docs.md) |
+| §148 | 流程/方法论 | todo 清单删除路径与会话清理；上下文预览栏滚动修复 | [09-process-docs](./09-process-docs.md) |
+| §149 | 进程/启动 | 启动异常退出：watchdog 误绑陈旧死 PID 2s 自杀 + 双后端抢 8080 竞态 + 单实例锁滞后修复经验 | [09-process-docs](./09-process-docs.md) |

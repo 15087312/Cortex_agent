@@ -557,3 +557,55 @@ def test_control_tool_schemas_replaced():
     assert {"create_agent", "update_persona"} <= names
     assert ct.CREATE_AGENT_TOOL["function"]["parameters"]["required"] == ["role", "tier"]
     assert ct.UPDATE_PERSONA_TOOL["function"]["parameters"]["required"] == ["role", "persona"]
+
+
+def test_identity_whitelist_matches_exact_role_not_first_same_tier(monkeypatch):
+    """回归：同 tier 下前一个身份配置了 tool_whitelist 时，不应串给另一个具名 role。"""
+    fake_ids = {
+        "w_other": {"tier": "expert", "role": "other_role", "tool_whitelist": ["only_other"]},
+        "w_writer": {"tier": "expert", "role": "code_writer", "tool_whitelist": ["run_command", "todo"]},
+    }
+    monkeypatch.setattr("infra.security_gate.get_identities", lambda: fake_ids)
+    assert ToolPermissionController._identity_whitelist("expert", "code_writer", {}) == ["run_command", "todo"]
+    assert ToolPermissionController._identity_whitelist(
+        "expert", "unconfigured_role", {"expert_unconfigured_role": ["fallback_tool"]}
+    ) == ["fallback_tool"]
+
+
+def test_large_visible_tools_core_and_non_core_disjoint():
+    """回归：get_visible_tools('large') 传入 get_core_tools_for_api 与 list_non_core_tools 必须严格互斥。"""
+    from infra.tool_manager.tool_registry import ToolRegistry
+    ctrl = _make()
+    vis = ctrl.get_visible_tools(tier="large", mode="edit", role="orchestrator")
+    core_names = {t["function"]["name"] for t in ToolRegistry.get_core_tools_for_api(vis)}
+    non_core_names = {t["name"] for t in ToolRegistry.list_non_core_tools(vis)}
+    assert core_names
+    assert non_core_names
+    assert core_names.isdisjoint(non_core_names)
+
+
+def test_get_control_tools_dynamic_pruning():
+    """回归：技能关闭、nocheck 模式、无下级委托、未收窄工具时按需隐藏无关控制工具。"""
+    _ensure_control_tools_registered()
+    ctrl = _make()
+    pruned = _names(ctrl.get_control_tools(
+        "large",
+        "nocheck",
+        delegation_available=True,
+        skills_enabled=False,
+        has_delegations=False,
+        is_narrowed=False,
+    ))
+    assert "delegate_task" in pruned
+    assert "continue_thinking" in pruned
+    assert "narrow_my_tools" in pruned
+    assert "reset_my_tools" not in pruned
+    assert "request_skill" not in pruned
+    assert "list_skills" not in pruned
+    assert "stop_skill" not in pruned
+    assert "request_mode_change" not in pruned
+    assert "stop_task" not in pruned
+    assert "query_delegation" not in pruned
+    assert "resume_delegation" not in pruned
+    assert "inspect_delegation" not in pruned
+

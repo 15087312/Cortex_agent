@@ -331,11 +331,11 @@ def test_ui_detect_elements_error(client, mock_io):
 
 
 def test_ui_click_by_text(client, mock_io):
-    mock_io[1].find_and_click = MagicMock(return_value=_click_result(element="确定", mode="text"))
+    mock_io[1].find_and_click = AsyncMock(return_value=_click_result(element="确定", mode="text"))
     r = _post(client, "/output/ui/click", json={"element_text": "确定", "element_type": "button"})
     assert r.status_code == 200
     assert r.json()["data"]["mode"] == "text"
-    mock_io[1].find_and_click.assert_called_once_with("确定", "button")
+    mock_io[1].find_and_click.assert_awaited_once_with("确定", "button")
 
 
 def test_ui_click_by_position(client, mock_io):
@@ -353,7 +353,7 @@ def test_ui_click_current_position(client, mock_io):
 
 
 def test_ui_click_error(client, mock_io):
-    mock_io[1].find_and_click = MagicMock(side_effect=RuntimeError("click"))
+    mock_io[1].find_and_click = AsyncMock(side_effect=RuntimeError("click"))
     r = _post(client, "/output/ui/click", json={"element_text": "x"})
     assert r.status_code == 500
 

@@ -7,6 +7,7 @@
 - 这里不 mock 产物：假后端写真实 WAV（带样本），再用 `wav_is_audible`
   校验时长/峰值；静音、只有 WAV 头、0 帧都必须判失败并落到下一个后端。
 """
+import shutil
 import sys
 import types
 import wave
@@ -189,6 +190,90 @@ def test_say_success_returns_audible_wav(monkeypatch, _isolate):
     monkeypatch.setattr(tts_mod.subprocess, "run", fake_run)
     path = tts_mod._synth_say("你好")
     assert path and tts_mod.wav_is_audible(path)
+
+
+def test_kokoro_is_first_backend_when_available(monkeypatch, _isolate):
+    """Kokoro 权重齐全时优先使用；失败仍需能回退 Piper。"""
+    monkeypatch.setattr(tts_mod, "_kokoro_files", lambda: ("model.pth", "config.json", "voice.pt"))
+    monkeypatch.setattr(tts_mod, "_kokoro_pipeline", lambda: object())
+    monkeypatch.setattr(tts_mod, "piper_model", lambda: None)
+    assert tts_mod.active_backend() == "kokoro"
+
+    called = []
+    monkeypatch.setattr(tts_mod, "_synth_kokoro", lambda text: write_wav(_isolate / "kokoro.wav"))
+    monkeypatch.setattr(tts_mod, "_synth_piper", lambda text: called.append(text))
+    path = tts_mod.synthesize("你好呀")
+    assert path and Path(path).name == "kokoro.wav"
+    assert called == []
+
+
+def test_kokoro_can_be_disabled(monkeypatch):
+    monkeypatch.setenv("PET_TTS_DISABLE_KOKORO", "1")
+    assert tts_mod._kokoro_files() is None
+
+
+def test_kokoro_voice_aliases(monkeypatch):
+    """保留 A/C 音色：female=晓艺、male=云析；也允许直接写 voice id。"""
+    monkeypatch.delenv("PET_TTS_KOKORO_VOICE", raising=False)
+    from config.settings import settings
+
+    monkeypatch.setattr(settings, "PET_TTS_VOICE", "female")
+    assert tts_mod._kokoro_voice_name() == "zf_xiaoyi"
+    monkeypatch.setattr(settings, "PET_TTS_VOICE", "male")
+    assert tts_mod._kokoro_voice_name() == "zm_yunxi"
+    monkeypatch.setattr(settings, "PET_TTS_VOICE", "zf_xiaoni")
+    assert tts_mod._kokoro_voice_name() == "zf_xiaoni"
+    monkeypatch.setenv("PET_TTS_KOKORO_VOICE", "zm_yunxi")
+    assert tts_mod._kokoro_voice_name() == "zm_yunxi"
+
+
+def test_kokoro_normalizes_fullwidth_punctuation():
+    """全角标点不在 Kokoro 词表里，必须换成半角才能正确停顿。"""
+    out = tts_mod._normalize_for_kokoro("你好，我是科特。今天天气不错？真的吗！")
+    assert out == "你好,我是科特.今天天气不错?真的吗!"
+
+
+def test_kokoro_stable_defaults(monkeypatch, _isolate):
+    """锁定实测最好的默认组合：不切分 + 语速 0.95（避免生硬/抖动）。"""
+    for key in (
+        "PET_TTS_KOKORO_DEVICE", "PET_TTS_KOKORO_SPLIT",
+        "PET_TTS_KOKORO_NO_SPLIT", "PET_TTS_KOKORO_SPEED",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    seen = {}
+
+    class FakePipeline:
+        def __call__(self, text, voice=None, speed=1.0):
+            seen.update(text=text, speed=speed)
+            return [("", "", None)]
+
+    monkeypatch.setattr(tts_mod, "_kokoro_pipeline", lambda: FakePipeline())
+    monkeypatch.setattr(tts_mod, "_KOKORO_CACHE", {"voice": object()})
+    # conftest 把 torch 设为 None 以避开原生库冲突，这里给个最小替身
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(zeros=lambda *a, **k: None))
+    assert tts_mod._synth_kokoro("你好，我是科特。") is None
+    assert seen == {"text": "你好,我是科特.", "speed": 0.95}
+
+
+def test_kokoro_splits_phrases_with_pauses():
+    """按标点切短语并给出停顿秒数（开源社区处理 Kokoro 中文断句的通用做法）。"""
+    phrases = tts_mod._split_for_kokoro("你好,我是科特.今天天气不错?")
+    assert [p for p, _ in phrases] == ["你好,", "我是科特.", "今天天气不错?"]
+    assert [round(s, 2) for _, s in phrases] == [0.16, 0.3, 0.32]
+
+
+@pytest.mark.skipif(
+    not (sys.platform.startswith("darwin") and shutil.which("say")),
+    reason="需要 macOS 系统 say 做真实语音输出自检",
+)
+def test_real_say_produces_audible_wav(monkeypatch, _isolate):
+    """本机真跑 say：不是只断言文件存在，而是校验真的有波形（能出声）。"""
+    monkeypatch.setattr(tts_mod.shutil, "which", lambda name: "/usr/bin/say" if name == "say" else None)
+    monkeypatch.setattr(tts_mod, "_say_voice", lambda: "Tingting")
+    path = tts_mod._synth_say("语音输出自检")
+    assert path and Path(path).is_file()
+    assert tts_mod.wav_is_audible(path), "say 必须产出可听音频，不能是空壳 WAV"
 
 
 def test_edge_is_last_and_all_failure_returns_none(monkeypatch, _isolate):

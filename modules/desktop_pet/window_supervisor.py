@@ -214,6 +214,7 @@ class PetWindowSupervisor:
         with self._lock:
             self._expected = True
             self._gave_up = False
+            self._death_streak = 0
             self._adopt_if_needed_locked()
             if self._alive_locked():
                 return {"ok": True, "already_running": True, "pid": self._current_pid()}
@@ -229,16 +230,17 @@ class PetWindowSupervisor:
             try:
                 from cortex.process_registry import register
                 register("pet_window", proc)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning(f"[PetWindow] 子进程登记失败，退出时可能残留 pid={proc.pid}: {e}")
             logger.info(f"[PetWindow] 已拉起桌宠窗口进程 pid={proc.pid}")
             return {"ok": True, "already_running": False, "pid": proc.pid}
 
 # @link:block FnModulesDesktopPetWindowSupervisorStop_b6dd2f = Structure
     def stop(self) -> Dict[str, Any]:
-        """停止桌宠窗口进程（用户主动关闭，不再自动重启）。"""
+        """停止桌宠窗口进程（用户主动关闭，不再自动重启；耗时等待放锁外并回收 SIGKILL 子进程）。"""
         with self._lock:
             self._expected = False
+            self._adopt_if_needed_locked()
             pid = self._current_pid()
             proc, self._proc = self._proc, None
             self._adopted_pid = None
@@ -248,24 +250,33 @@ class PetWindowSupervisor:
             except Exception:
                 pass
             self._clear_pid_file_locked(pid)
-            if proc is not None:
-                try:
-                    if proc.poll() is None:
-                        proc.terminate()
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=_STOP_TIMEOUT)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
                         try:
-                            proc.wait(timeout=_STOP_TIMEOUT)
+                            proc.wait(timeout=2.0)
                         except subprocess.TimeoutExpired:
-                            proc.kill()
-                    self._last_exit_code = proc.poll()
-                except Exception as e:
-                    logger.warning(f"[PetWindow] 停止进程异常: {e}")
-            elif pid is not None:
+                            pass
+                exit_code = proc.poll()
+                with self._lock:
+                    self._last_exit_code = exit_code
+            except Exception as e:
+                logger.warning(f"[PetWindow] 停止进程异常: {e}")
+        elif pid is not None:
+            # 二次核验 PID 仍为桌宠进程，防止 PID 复用误杀无关进程
+            if _pid_is_pet(pid):
                 _terminate_pid(pid)
+            with self._lock:
                 self._last_exit_code = None
-            else:
-                return {"ok": True, "already_stopped": True}
-            logger.info(f"[PetWindow] 已停止桌宠窗口进程 pid={pid}")
-            return {"ok": True, "pid": pid}
+        else:
+            return {"ok": True, "already_stopped": True}
+        logger.info(f"[PetWindow] 已停止桌宠窗口进程 pid={pid}")
+        return {"ok": True, "pid": pid}
 
     # ── 内部 ──
 
@@ -428,8 +439,8 @@ class PetWindowSupervisor:
             try:
                 from cortex.process_registry import register
                 register("pet_window", proc)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning(f"[PetWindow] 子进程登记失败，退出时可能残留 pid={proc.pid}: {e}")
 
 # @link:block FnModulesDesktopPetWindowSupervisorShutdown_cd6fb8 = Structure
     def shutdown(self) -> None:

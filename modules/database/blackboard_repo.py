@@ -43,7 +43,10 @@ def save_blackboard(state: Dict[str, Any]) -> bool:
                 ))
         return True
     except Exception as e:
-        logger.debug(f"[blackboard_repo] 黑板快照落库失败: {e}")
+        logger.warning(
+            f"[blackboard_repo] 黑板快照落库失败 session={state.get('session_id', '')} "
+            f"bb={state.get('blackboard_id', '')}: {e}", exc_info=True,
+        )
         return False
 
 
@@ -53,9 +56,12 @@ def load_blackboard(session_id: str, blackboard_id: str) -> Optional[Dict[str, A
     try:
         db = get_db_manager()
         with db.get_session() as s:
-            row = s.query(BlackboardSnapshotRecord).filter_by(
-                session_id=session_id, blackboard_id=blackboard_id
-            ).first()
+            row = (
+                s.query(BlackboardSnapshotRecord)
+                .filter_by(session_id=session_id, blackboard_id=blackboard_id)
+                .order_by(BlackboardSnapshotRecord.updated_at.desc())
+                .first()
+            )
             if not row:
                 return None
             return json.loads(row.snapshot_json or "{}")
@@ -90,7 +96,7 @@ def save_observation(session_id: str, obs) -> bool:
     try:
         created = getattr(obs, "created_at", None)
         if isinstance(created, (int, float)) and created:
-            created_dt = datetime.fromtimestamp(created)
+            created_dt = datetime.fromtimestamp(created, tz=timezone.utc).replace(tzinfo=None)
         else:
             created_dt = datetime.now(timezone.utc).replace(tzinfo=None)
         row = BlackboardObservation(
@@ -106,7 +112,7 @@ def save_observation(session_id: str, obs) -> bool:
             s.add(row)
         return True
     except Exception as e:
-        logger.debug(f"[blackboard_repo] 观察落库失败: {e}")
+        logger.warning(f"[blackboard_repo] 观察落库失败 session={session_id}: {e}", exc_info=True)
         return False
 
 

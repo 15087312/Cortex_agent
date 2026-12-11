@@ -20,7 +20,7 @@
 | §12、§24、§68、§82、§98–§100、§104 | 实时链路 · WS / SSE / 推送 / 代理 / TUI | [06-realtime-streaming.md](./bugfixes/06-realtime-streaming.md) |
 | §103、§109 | 桌宠 | [07-desktop-pet.md](./bugfixes/07-desktop-pet.md) |
 | §20、§27、§30–§37、§44–§45、§52–§55、§58、§66、§81、§110、§111–§113 | 测试 / CI / 环境 / 依赖 | [08-testing-ci.md](./bugfixes/08-testing-ci.md) |
-| §15、§38 | 流程 · 审计方法论 / 文档治理 | [09-process-docs.md](./bugfixes/09-process-docs.md) |
+| §15、§38、§116、§125、§130、§133、§142–§149 | 流程 · 审计方法论 / 文档治理 | [09-process-docs.md](./bugfixes/09-process-docs.md) |
 
 ## 其它 bug 文档
 

@@ -90,10 +90,21 @@ def test_search_maps_hits_to_dicts(svc, parts, enabled):
 
 
 def test_search_text_returns_rendered_block(svc, parts, enabled):
+    from modules.knowledge.models import KnowledgeHit
+    from modules.knowledge.retrieval import KnowledgeRetrieval
+
     _, _, retrieval = parts
-    retrieval.search.return_value = [FakeHit({"doc": "a"})]
-    retrieval.format.return_value = "[1] a"
-    assert svc.search_text("q") == "[1] a"
+    # 渲染是本用例的结论层：用真 KnowledgeRetrieval.format，断言真出的可引用块
+    hit = KnowledgeHit(
+        title="部署手册", heading_path="部署", text="步骤一\n步骤二",
+        source_path="docs/deploy.md",
+    )
+    retrieval.search.return_value = [hit]
+    retrieval.format.side_effect = KnowledgeRetrieval().format
+    out = svc.search_text("q")
+    assert "【参考资料】" in out
+    assert "《部署手册》" in out and "docs/deploy.md" in out
+    assert "步骤一" in out and "步骤二" in out
     retrieval.format.assert_called_once()
 
 

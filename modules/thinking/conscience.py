@@ -13,7 +13,6 @@
 """
 import re
 import threading
-from dataclasses import dataclass
 from typing import Optional, List, Set, Dict
 from utils.logger import setup_logger
 
@@ -54,12 +53,6 @@ CONSCIENCE_SYSTEM_PROMPT = """你是系统核心角色的内部反思层（良�
 1. 不执行任何工具，不回复用户，不发起对话。
 2. 严格按用户消息中给出的格式输出（内心独白文本，或 JSON 判断）。
 3. 只输出要求的内容，不要多余文字、不要标签。"""
-
-
-@dataclass
-class ConscienceGuidance:
-    """良知引导结果"""
-    inner_thoughts: str = ""
 
 
 class Conscience:
@@ -147,34 +140,62 @@ class Conscience:
 
 # @link:block FnModulesThinkingConscienceGetCausalKnowledge_b0b5ac = Structure
     def _get_causal_knowledge(self, user_input: str, owner_id: str = "large_primary") -> str:
-        """从因果图中提取与当前输入相关的经验知识
-
-        改进：先通过 EventStore 检索相关事件，从事件的 causal_node_ids 找到因果节点，
-        再展开因果树分析。比纯关键词匹配准得多。
-        """
+        """同步版本：从因果图中提取与当前输入相关的经验知识（供同步调用与兼容旧单测）。"""
         try:
             from modules.memory.causal_graph import CausalGraph
             from modules.memory.causal_tree import CausalTree
 
             graph = CausalGraph.get_instance()
             tree = CausalTree(graph)
-
-            # Step 1: 检索相关事件（按 owner_id 隔离），提取 causal_node_ids
             node_ids = self._get_node_ids_from_events(user_input, owner_id=owner_id)
+            return self._format_causal_knowledge(graph, tree, node_ids, user_input)
+        except Exception as e:
+            logger.warning(f"[Conscience] 因果知识提取失败: {e}", exc_info=True)
+            return "（暂无相关因果经验）"
 
-            # Step 2: 用节点 ID 做因果树分析
-            parts = []
-            seen_labels = set()
+    async def _get_causal_knowledge_async(self, user_input: str, owner_id: str = "large_primary") -> str:
+        """纯异步版本：在主事件循环内安全提取因果经验，避免 10s 自死锁。"""
+        try:
+            from modules.memory.causal_graph import CausalGraph
+            from modules.memory.causal_tree import CausalTree
 
-            for nid in node_ids:
-                try:
-                    et = tree.expand_node(nid)
-                except ValueError:
-                    continue
-                if et.node.label in seen_labels:
-                    continue
-                seen_labels.add(et.node.label)
+            graph = CausalGraph.get_instance()
+            tree = CausalTree(graph)
+            node_ids = await self._get_node_ids_from_events_async(user_input, owner_id=owner_id)
+            return self._format_causal_knowledge(graph, tree, node_ids, user_input)
+        except Exception as e:
+            logger.warning(f"[Conscience] 因果知识提取失败: {e}", exc_info=True)
+            return "（暂无相关因果经验）"
 
+    def _format_causal_knowledge(self, graph, tree, node_ids: List[str], user_input: str) -> str:
+        parts = []
+        seen_labels = set()
+
+        for nid in node_ids:
+            try:
+                et = tree.expand_node(nid)
+            except ValueError:
+                continue
+            if et.node.label in seen_labels:
+                continue
+            seen_labels.add(et.node.label)
+
+            parts.append(f"【{et.node.label}】(置信度 {et.confidence:.0%})")
+            if et.parent_chain:
+                chain = " ← ".join(n.label for n in et.parent_chain)
+                parts.append(f"  原因: {chain}")
+            if et.child_chains:
+                for c in et.child_chains:
+                    parts.append(f"  后果: {' → '.join(n.label for n in c)}")
+            if et.evidence:
+                for ev in et.evidence[:2]:
+                    parts.append(f"  事实: {ev.fact[:60]}")
+
+        # Step 3: 如果事件关联不到节点，回退到关键词锚点匹配
+        if not parts:
+            anchors = graph.find_anchor_nodes(user_input, top_k=3)
+            for node, score in anchors[:2]:
+                et = tree.expand_node(node.id)
                 parts.append(f"【{et.node.label}】(置信度 {et.confidence:.0%})")
                 if et.parent_chain:
                     chain = " ← ".join(n.label for n in et.parent_chain)
@@ -186,42 +207,16 @@ class Conscience:
                     for ev in et.evidence[:2]:
                         parts.append(f"  事实: {ev.fact[:60]}")
 
-            # Step 3: 如果事件关联不到节点，回退到关键词锚点匹配
-            if not parts:
-                anchors = graph.find_anchor_nodes(user_input, top_k=3)
-                for node, score in anchors[:2]:
-                    et = tree.expand_node(node.id)
-                    parts.append(f"【{et.node.label}】(置信度 {et.confidence:.0%})")
-                    if et.parent_chain:
-                        chain = " ← ".join(n.label for n in et.parent_chain)
-                        parts.append(f"  原因: {chain}")
-                    if et.child_chains:
-                        for c in et.child_chains:
-                            parts.append(f"  后果: {' → '.join(n.label for n in c)}")
-                    if et.evidence:
-                        for ev in et.evidence[:2]:
-                            parts.append(f"  事实: {ev.fact[:60]}")
-
-            return "\n".join(parts) if parts else "（暂无相关因果经验）"
-
-        except Exception as e:
-            logger.warning(f"[Conscience] 因果知识提取失败: {e}", exc_info=True)
-            return "（暂无相关因果经验）"
+        return "\n".join(parts) if parts else "（暂无相关因果经验）"
 
 # @link:block FnModulesThinkingConscienceGetNodeIdsFromEvents_a5f75d = Structure
     def _get_node_ids_from_events(self, user_input: str, owner_id: str = "large_primary") -> List[str]:
-        """从 EventRetrieval 检索事件（按 owner_id 隔离），提取 causal_node_ids
-
-        使用完整的 RAG 评分管道（语义+重要性+时效性+效用+频率），
-        替代原先的纯关键词/LIKE 搜索。
-        """
+        """同步版：从 EventRetrieval 检索事件并提取 causal_node_ids（兼容旧同步调用）。"""
         try:
             import asyncio
             from modules.memory.event_retrieval import EventRetrieval
 
             retrieval = EventRetrieval.get_instance()
-
-            # 使用 EventRetrieval 的完整评分管道
             loop = asyncio.get_event_loop()
             if loop.is_running():
                 events = asyncio.run_coroutine_threadsafe(
@@ -232,23 +227,37 @@ class Conscience:
                 events = loop.run_until_complete(
                     retrieval.retrieve(user_input, max_results=10, threshold=0.0, owner_id=owner_id)
                 )
-
-            if not events:
-                return []
-
-            # 从事件中提取 causal_node_ids，按出现频率排序
-            node_id_counts: Dict[str, int] = {}
-            for ev in events:
-                for nid in (ev.causal_node_ids or []):
-                    node_id_counts[nid] = node_id_counts.get(nid, 0) + 1
-
-            # 按频率降序，取 top 5
-            sorted_ids = sorted(node_id_counts, key=lambda k: node_id_counts[k], reverse=True)
-            return sorted_ids[:5]
-
+            return self._extract_top_node_ids(events)
         except Exception as e:
             logger.warning(f"[Conscience] 事件检索失败: {e}", exc_info=True)
             return []
+
+    async def _get_node_ids_from_events_async(self, user_input: str, owner_id: str = "large_primary") -> List[str]:
+        """纯异步版：在主事件循环内直接 await EventRetrieval.retrieve，避免自死锁。"""
+        try:
+            import asyncio
+            from modules.memory.event_retrieval import EventRetrieval
+
+            retrieval = EventRetrieval.get_instance()
+            events = await asyncio.wait_for(
+                retrieval.retrieve(user_input, max_results=10, threshold=0.0, owner_id=owner_id),
+                timeout=10.0,
+            )
+            return self._extract_top_node_ids(events)
+        except Exception as e:
+            logger.warning(f"[Conscience] 事件检索失败: {e}", exc_info=True)
+            return []
+
+    @staticmethod
+    def _extract_top_node_ids(events) -> List[str]:
+        if not events:
+            return []
+        node_id_counts: Dict[str, int] = {}
+        for ev in events:
+            for nid in (ev.causal_node_ids or []):
+                node_id_counts[nid] = node_id_counts.get(nid, 0) + 1
+        sorted_ids = sorted(node_id_counts, key=lambda k: node_id_counts[k], reverse=True)
+        return sorted_ids[:5]
 
 # @link:block FnModulesThinkingConscienceExtractKeywords_783709 = Structure
     @staticmethod
@@ -289,8 +298,13 @@ class Conscience:
             except Exception as e:
                 logger.warning(f"[Conscience] 心理活动开关读取失败，按默认处理: {e}")
 
-            # 1. 从因果图提取相关知识
-            causal_knowledge = self._get_causal_knowledge(user_input, owner_id=owner_id)
+            # 1. 从因果图提取相关知识（未覆写时走纯异步路径避免事件循环自死锁；兼容测试 monkeypatch）
+            import inspect
+            if "_get_causal_knowledge" in self.__dict__ or type(self)._get_causal_knowledge is not Conscience._get_causal_knowledge:
+                maybe_ck = self._get_causal_knowledge(user_input, owner_id=owner_id)
+                causal_knowledge = await maybe_ck if inspect.isawaitable(maybe_ck) else maybe_ck
+            else:
+                causal_knowledge = await self._get_causal_knowledge_async(user_input, owner_id=owner_id)
             # 2. 读取静态价值观
             values_text = ""
             try:

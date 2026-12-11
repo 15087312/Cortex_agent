@@ -129,13 +129,11 @@ class MultiModelOrchestrator:
 # @link:block FnModulesThinkingMultiModelOrchestratorInit_fab4b4 = Structure
     def __init__(
         self,
-        gcm_pool=None,
         activity_notifier: Optional[ActivityNotifierPort] = None,
         security: Optional[SecurityPort] = None,
         guidance_service: Optional[GuidancePort] = None,
         output_reviewer: Optional[OutputReviewPort] = None,
     ):
-        self._gcm_pool = gcm_pool
         self._activity_notifier = activity_notifier
         self._security = security
         self._guidance_service = guidance_service
@@ -197,39 +195,39 @@ class MultiModelOrchestrator:
         queue = self._request_queues[session_id]
         idle_timeout = 300  # 5 分钟无请求则关闭消费者
 
-        while True:
-            try:
-                # 等待队列中的下一个请求，超时则退出消费者
-                request_data = await asyncio.wait_for(queue.get(), timeout=idle_timeout)
-
-                if request_data is None:
-                    # 收到关闭信号
-                    logger.info(f"[Orchestrator] 会话消费者关闭: {session_id[:12]}")
-                    break
-
-                user_input, kwargs, result_queue = request_data
-
+        try:
+            while True:
                 try:
-                    # 异步调用 process()，获取结果
-                    result = await self.process(user_input, session_id=session_id, **kwargs)
-                    await result_queue.put(("success", result))
-                except Exception as e:
-                    logger.error(f"[Orchestrator] 会话处理异常: {e}")
-                    await result_queue.put(("error", str(e)))
-                finally:
-                    queue.task_done()
+                    # 等待队列中的下一个请求，超时则退出消费者
+                    request_data = await asyncio.wait_for(queue.get(), timeout=idle_timeout)
 
-            except asyncio.TimeoutError:
-                # 队列空闲超时，退出消费者（下次请求时重建）
-                logger.info(f"[Orchestrator] 会话消费者空闲超时，关闭: {session_id[:12]}")
-                self._request_queues.pop(session_id, None)
-                self._queue_consumers.pop(session_id, None)
-                break
-            except Exception as e:
-                logger.error(f"[Orchestrator] 会话消费者异常: {e}")
-                self._request_queues.pop(session_id, None)
-                self._queue_consumers.pop(session_id, None)
-                break
+                    if request_data is None:
+                        # 收到关闭信号
+                        logger.info(f"[Orchestrator] 会话消费者关闭: {session_id[:12]}")
+                        break
+
+                    user_input, kwargs, result_queue = request_data
+
+                    try:
+                        # 异步调用 process()，获取结果
+                        result = await self.process(user_input, session_id=session_id, **kwargs)
+                        await result_queue.put(("success", result))
+                    except Exception as e:
+                        logger.error(f"[Orchestrator] 会话处理异常: {e}")
+                        await result_queue.put(("error", str(e)))
+                    finally:
+                        queue.task_done()
+
+                except asyncio.TimeoutError:
+                    # 队列空闲超时，退出消费者（下次请求时重建）
+                    logger.info(f"[Orchestrator] 会话消费者空闲超时，关闭: {session_id[:12]}")
+                    break
+                except Exception as e:
+                    logger.error(f"[Orchestrator] 会话消费者异常: {e}")
+                    break
+        finally:
+            self._request_queues.pop(session_id, None)
+            self._queue_consumers.pop(session_id, None)
 
 # @link:block FnModulesThinkingMultiModelOrchestratorProcessAsync_78739a = Structure
     async def process_async(
@@ -598,7 +596,7 @@ class MultiModelOrchestrator:
                     from infra.security_gate import get_tool_security_gate
                     get_tool_security_gate().set_active_blackboard(blackboard)
                 except Exception as e:
-                    logger.debug("注入 Blackboard 到 SecurityGate 失败: %s", e)
+                    logger.warning("注入 Blackboard 到 SecurityGate 失败，安全判定可能缺少上下文: %s", e, exc_info=True)
 
             # ---- ModelRunnerManager: 监听 probe_start/probe_stop 命令 ----
             try:
@@ -669,10 +667,13 @@ class MultiModelOrchestrator:
 
             # ---- 直接激活大模型（替代 SessionMonitor）----
             # 用户输入后立即发送 probe_start，通知 ModelRunnerManager 启动大模型
+            # 必须无条件导入：下方等待 thinking_complete 也会用 get_message_bus，
+            # 之前它只在 `runner_manager and blackboard` 为真时才导入 → 另一分支
+            # 走到轮询处抛 UnboundLocalError，整轮思考失败（见 §133 静默失败教训）。
+            from modules.thinking.communication.message_bus import Message, MessageType, get_message_bus
+            from modules.thinking.communication.addressing import runner_manager_channel
             try:
                 if runner_manager and blackboard:
-                    from modules.thinking.communication.message_bus import Message, MessageType, get_message_bus
-                    from modules.thinking.communication.addressing import runner_manager_channel
                     bus = get_message_bus()
                     probe_start_msg = Message(
                         msg_type=MessageType.SYSTEM,
@@ -714,7 +715,7 @@ class MultiModelOrchestrator:
 # @link:block FnModulesThinkingMultiModelOrchestratorOnOrchestratorMsg_49f7a5 = Structure
             async def _on_orchestrator_msg(_msg):
                 try:
-                    msgs = await bus.peek(orch_channel, limit=5)
+                    msgs = await bus.receive(orch_channel, limit=100)
                     for m in msgs:
                         content = m.content if hasattr(m, 'content') else {}
                         if (
@@ -765,16 +766,22 @@ class MultiModelOrchestrator:
 
             try:
                 await bus.subscribe(orch_channel, _on_orchestrator_msg)
+                # ModelMessageBus.receive() 返回 List[Message]，必须逐条检查。
+                # 此前当成单条 Message 读 .content，永远匹配不到 → 订阅前就到达的
+                # thinking_complete 被丢掉，编排器白等到轮询超时（假 bus 掩盖了它）。
                 stale = await bus.receive(orch_channel)
                 while stale:
-                    content = stale.content if hasattr(stale, "content") else {}
-                    if (
-                        isinstance(content, dict)
-                        and content.get("action") == "thinking_complete"
-                        and content.get("tier") == "large"
-                        and content.get("session_id") == session_id
-                    ):
-                        done_event.set()
+                    for msg in stale:
+                        content = msg.content if hasattr(msg, "content") else {}
+                        if (
+                            isinstance(content, dict)
+                            and content.get("action") == "thinking_complete"
+                            and content.get("tier") == "large"
+                            and content.get("session_id") == session_id
+                        ):
+                            done_event.set()
+                            break
+                    if done_event.is_set():
                         break
                     stale = await bus.receive(orch_channel)
 
@@ -838,7 +845,7 @@ class MultiModelOrchestrator:
                 try:
                     await bus.unsubscribe(orch_channel, _on_orchestrator_msg)
                 except Exception as e:
-                    logger.debug(f"[编排器] 取消订阅失败 (非致命): {e}")
+                    logger.warning(f"[编排器] 取消订阅失败，回调可能残留到下一轮 session={session_id}: {e}", exc_info=True)
 
             if not final_response:
                 if completed:
@@ -900,7 +907,7 @@ class MultiModelOrchestrator:
                 from modules.thinking.core.model_runner import remove_runner_manager
                 await remove_runner_manager(session_id or "")
             except Exception as e:
-                logger.debug(f"[编排器] runner_manager 清理失败 (非致命): {e}")
+                logger.warning(f"[编排器] runner_manager 清理失败，下一轮可能复用旧状态 session={session_id}: {e}", exc_info=True)
 
 # @link:block FnModulesThinkingMultiModelOrchestratorIsUserVisibleResponse_ce66f4 = Structure
     @staticmethod

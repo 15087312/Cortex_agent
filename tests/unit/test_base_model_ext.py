@@ -297,96 +297,6 @@ class TestApiFormat:
         assert BaseModelClient.detect_api_format("https://api.anthropic.com/v1/messages") == "anthropic"
         assert BaseModelClient.detect_api_format("https://api.claude.ai/v1") == "anthropic"
 
-    def test_build_headers_anthropic(self):
-        h = _client()._build_headers("anthropic")
-        assert h["x-api-key"] == "k"
-        assert h["anthropic-version"] == "2023-06-01"
-        assert h["content-type"] == "application/json"
-
-    def test_build_headers_bearer(self):
-        h = _client()._build_headers("openai")
-        assert h["Authorization"] == "Bearer k"
-        assert h["Content-Type"] == "application/json"
-
-
-class TestMessagesToAnthropic:
-    def test_system_and_plain(self):
-        sys_text, msgs = _client()._messages_to_anthropic([
-            ChatMessage(role="system", content="s"),
-            ChatMessage(role="user", content="u"),
-            ChatMessage(role="assistant", content="a", name="x"),
-        ])
-        assert sys_text == "s"
-        assert msgs == [{"role": "user", "content": "u"}, {"role": "assistant", "content": "a"}]
-
-    def test_tool_role(self):
-        _, msgs = _client()._messages_to_anthropic([
-            ChatMessage(role="tool", content="res", tool_call_id="t1"),
-        ])
-        assert msgs == [{"role": "user", "content": [
-            {"type": "tool_result", "tool_use_id": "t1", "content": "res"}]}]
-
-    def test_assistant_tool_calls(self):
-        _, msgs = _client()._messages_to_anthropic([
-            ChatMessage(role="assistant", content="txt",
-                        tool_calls=[ToolCall(id="1", name="fn", arguments='{"a":1}')]),
-        ])
-        assert msgs[0]["content"][0] == {"type": "text", "text": "txt"}
-        assert msgs[0]["content"][1] == {"type": "tool_use", "id": "1", "name": "fn", "input": {"a": 1}}
-
-    def test_assistant_tool_calls_bad_json(self):
-        _, msgs = _client()._messages_to_anthropic([
-            ChatMessage(role="assistant", content=None,
-                        tool_calls=[ToolCall(id="1", name="fn", arguments="not-json")]),
-        ])
-        assert msgs[0]["content"][0]["type"] == "tool_use"
-        assert msgs[0]["content"][0]["input"] == {}
-
-    def test_empty_system(self):
-        sys_text, msgs = _client()._messages_to_anthropic([ChatMessage(role="system", content="")])
-        assert sys_text == ""
-        assert msgs == []
-
-
-class TestParseAnthropicResponse:
-    def test_text_only(self):
-        r = BaseModelClient._parse_anthropic_response({
-            "content": [{"type": "text", "text": "hi"}],
-            "stop_reason": "end_turn",
-        })
-        assert r.message.content == "hi"
-        assert r.finish_reason == "stop"
-        assert r.usage is None
-
-    def test_text_join(self):
-        r = BaseModelClient._parse_anthropic_response({
-            "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}],
-        })
-        assert r.message.content == "a\nb"
-
-    def test_tool_use_and_stop_reason(self):
-        r = BaseModelClient._parse_anthropic_response({
-            "content": [
-                {"type": "tool_use", "id": "u1", "name": "f", "input": {"x": 1}},
-            ],
-            "stop_reason": "tool_use",
-        })
-        assert r.finish_reason == "tool_calls"
-        tc = r.message.tool_calls[0]
-        assert tc.id == "u1" and tc.name == "f"
-        assert json.loads(tc.arguments) == {"x": 1}
-        assert r.message.content is None
-
-    def test_max_tokens(self):
-        r = BaseModelClient._parse_anthropic_response({
-            "content": [],
-            "stop_reason": "max_tokens",
-            "usage": {"input_tokens": 3, "output_tokens": 2},
-        })
-        assert r.finish_reason == "length"
-        assert r.usage == {"prompt_tokens": 3, "completion_tokens": 2}
-
-
 class TestToolsToAnthropic:
     def test_with_function_wrapper(self):
         out = _client()._tools_to_anthropic([{
@@ -399,30 +309,6 @@ class TestToolsToAnthropic:
         out = _client()._tools_to_anthropic([{"name": "g", "description": "", "input_schema": {}}])
         assert out[0]["name"] == "g"
         assert out[0]["input_schema"] == {}
-
-
-class TestUsageStats:
-    def test_update_and_get(self):
-        c = _client()
-        c._update_usage_stats(10)
-        c._update_usage_stats(5)
-        stats = c.get_usage_stats()
-        assert stats["request_count"] == 2
-        assert stats["total_tokens_used"] == 15
-        assert stats["last_request_time"] is not None
-
-    def test_get_without_last_request(self):
-        stats = _client().get_usage_stats()
-        assert stats["last_request_time"] is None
-
-    def test_reset(self):
-        c = _client()
-        c._update_usage_stats(7)
-        c.reset_usage_stats()
-        stats = c.get_usage_stats()
-        assert stats["request_count"] == 0
-        assert stats["total_tokens_used"] == 0
-        assert stats["last_request_time"] is None
 
 
 class TestLogging:
@@ -462,12 +348,6 @@ class TestLogging:
         text = info.call_args.args[0]
         assert "status=200" in text and "elapsed=12ms" in text and "tokens=3" in text
         assert text.endswith("ok")
-
-    def test_log_response(self, monkeypatch):
-        info = self._info(monkeypatch)
-        _client()._log_response(200, 1.0, tokens=2)
-        text = info.call_args.args[0]
-        assert "status=200" in text and "elapsed=1ms" in text and "tokens=2" in text
 
 
 class TestAsyncContextManager:

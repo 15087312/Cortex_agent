@@ -129,7 +129,7 @@ def test_ws_auth_ok_import_error(monkeypatch):
 
     proxy.__getattr__ = _no_settings
     monkeypatch.setitem(sys.modules, "config.settings", proxy)
-    assert _ws_auth_ok(MagicMock()) is True  # 降级放行
+    assert _ws_auth_ok(MagicMock()) is False  # 配置读取失败必须 fail-closed，不能免鉴权放行
 
 
 # ── _resolve_identity_name 空名称 / 空 model_id ─────────────────────────

@@ -834,18 +834,31 @@ def test_detect_ui_qwen_invalid_json_fallback(monkeypatch):
 
 # ── _detect_ui_openai ───────────────────────────────────────────────────────
 
-def _patch_openai_client(monkeypatch, captured, content):
+def _patch_vision(monkeypatch, url, model, fmt=""):
+    """视觉配置走 VISION_*（与 analyze() 一致），不再用 OPENAI_*/IMAGE_MODEL_NAME"""
+    monkeypatch.setattr(settings, "VISION_API_URL", url)
+    monkeypatch.setattr(settings, "VISION_API_KEY", "sk")
+    monkeypatch.setattr(settings, "VISION_API_MODEL", model)
+    monkeypatch.setattr(settings, "VISION_API_FORMAT", fmt)
+
+
+def _patch_openai_client(monkeypatch, captured, content, reasoning=None):
     import openai as openai_mod
     import httpx as httpx_mod
 
     class FakeClient:
         def __init__(self, *a, **kw):
             self.base_url = kw.get("base_url")
+            captured["base_url"] = self.base_url
             self.chat = type("C", (), {"completions": type("CC", (), {"create": self._create})()})()
 
         async def _create(self, **kw):
             captured["payload"] = kw
-            return type("R", (), {"choices": [type("C", (), {"message": type("M", (), {"content": content})()})()]})()
+            captured.setdefault("calls", []).append(kw)
+            msg = type("M", (), {"content": content})()
+            if reasoning is not None:
+                msg.reasoning_content = reasoning
+            return type("R", (), {"choices": [type("C", (), {"message": msg})()]})()
 
         async def close(self):
             pass
@@ -856,46 +869,41 @@ def _patch_openai_client(monkeypatch, captured, content):
 
 def test_detect_ui_openai_deepseek_inline(monkeypatch):
     inst = _make(model_type="openai")
-    monkeypatch.setattr(settings, "OPENAI_API_BASE_URL", "https://api.deepseek.com/v1")
-    monkeypatch.setattr(settings, "OPENAI_API_KEY", "sk")
-    monkeypatch.setattr(settings, "IMAGE_MODEL_NAME", "deepseek-vl")
+    _patch_vision(monkeypatch, "https://api.deepseek.com/v1", "deepseek-vl")
     captured = {}
     _patch_openai_client(monkeypatch, captured, '{"elements": [{"type": "button"}]}')
     r = asyncio.run(inst._detect_ui_openai(_png(), ["button"]))
     assert r["elements"][0]["type"] == "button"
+    assert captured["payload"]["model"] == "deepseek-vl"
     content = captured["payload"]["messages"][0]["content"]
     assert isinstance(content, str) and content.startswith("[image: data:image/jpeg;base64,")
 
 
 def test_detect_ui_openai_image_url(monkeypatch):
     inst = _make(model_type="openai")
-    monkeypatch.setattr(settings, "OPENAI_API_BASE_URL", "https://api.openai.com/v1")
-    monkeypatch.setattr(settings, "OPENAI_API_KEY", "sk")
-    monkeypatch.setattr(settings, "IMAGE_MODEL_NAME", "gpt-4o")
+    _patch_vision(monkeypatch, "https://api.openai.com/v1", "gpt-4o", fmt="openai")
     captured = {}
     _patch_openai_client(monkeypatch, captured, '{"elements": []}')
     asyncio.run(inst._detect_ui_openai(_png(), ["button"]))
     content = captured["payload"]["messages"][0]["content"]
     assert isinstance(content, list)
     assert content[0]["type"] == "image_url"
+    assert captured["payload"]["model"] == "gpt-4o"
 
 
 def test_detect_ui_openai_normalizes_chat_completions_url(monkeypatch):
     inst = _make(model_type="openai")
-    monkeypatch.setattr(settings, "OPENAI_API_BASE_URL", "https://x.com/v1/chat/completions")
-    monkeypatch.setattr(settings, "OPENAI_API_KEY", "sk")
-    monkeypatch.setattr(settings, "IMAGE_MODEL_NAME", "gpt-4o")
+    _patch_vision(monkeypatch, "https://x.com/v1/chat/completions", "gpt-4o", fmt="openai")
     captured = {}
     _patch_openai_client(monkeypatch, captured, "{}")
     asyncio.run(inst._detect_ui_openai(_png(), ["button"]))
+    assert captured["base_url"] == "https://x.com/v1"
     assert captured["payload"]["messages"][0]["content"][0]["type"] == "image_url"
 
 
 def test_detect_ui_openai_invalid_json_fallback(monkeypatch):
     inst = _make(model_type="openai")
-    monkeypatch.setattr(settings, "OPENAI_API_BASE_URL", "https://api.openai.com/v1")
-    monkeypatch.setattr(settings, "OPENAI_API_KEY", "sk")
-    monkeypatch.setattr(settings, "IMAGE_MODEL_NAME", "gpt-4o")
+    _patch_vision(monkeypatch, "https://api.openai.com/v1", "gpt-4o", fmt="openai")
     captured = {}
     _patch_openai_client(monkeypatch, captured, "不是json")
     async def fake_mock(data, types):
@@ -903,6 +911,66 @@ def test_detect_ui_openai_invalid_json_fallback(monkeypatch):
     inst._detect_ui_mock = fake_mock
     r = asyncio.run(inst._detect_ui_openai(_png(), ["button"]))
     assert r == {"mock": True}
+
+
+def test_detect_ui_openai_fenced_json_in_reasoning(monkeypatch):
+    """思考模型把 JSON 放在 reasoning_content 且带 ```json 围栏时也能解析"""
+    inst = _make(model_type="openai")
+    _patch_vision(monkeypatch, "https://api.openai.com/v1", "gpt-4o", fmt="openai")
+    captured = {}
+    _patch_openai_client(
+        monkeypatch, captured, None,
+        reasoning='```json\n{"elements": [{"type": "input", "text": "搜索"}]}\n```',
+    )
+    r = asyncio.run(inst._detect_ui_openai(_png(), ["input"]))
+    assert r["elements"][0]["text"] == "搜索"
+
+
+def test_detect_ui_openai_truncated_fence_and_surrounding_text(monkeypatch):
+    """围栏未闭合 / JSON 前后有说明文字时也能解析"""
+    inst = _make(model_type="openai")
+    _patch_vision(monkeypatch, "https://api.openai.com/v1", "gpt-4o", fmt="openai")
+    captured = {}
+    _patch_openai_client(monkeypatch, captured, '```json\n{"elements": [{"type": "button"}]}')
+    r = asyncio.run(inst._detect_ui_openai(_png(), ["button"]))
+    assert r["elements"][0]["type"] == "button"
+
+    captured2 = {}
+    _patch_openai_client(monkeypatch, captured2, '说明\n{"elements": []}\n完毕')
+    r2 = asyncio.run(inst._detect_ui_openai(_png(), ["button"]))
+    assert r2 == {"elements": []}
+
+
+def test_detect_ui_openai_retry_on_empty_content(monkeypatch):
+    """思考模型偶尔把预算全用在 reasoning：重试一次并加倍预算"""
+    inst = _make(model_type="openai")
+    _patch_vision(monkeypatch, "https://openrouter.ai/api/v1", "deepseek/deepseek-v4.1-flash", fmt="openai")
+    import openai as openai_mod
+    import httpx as httpx_mod
+
+    calls = []
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            self.chat = type("C", (), {"completions": type("CC", (), {"create": self._create})()})()
+
+        async def _create(self, **kw):
+            calls.append(kw)
+            content = "" if len(calls) == 1 else '{"elements": [{"type": "button"}]}'
+            msg = type("M", (), {"content": content})()
+            return type("R", (), {"choices": [type("C", (), {"message": msg})()]})()
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(openai_mod, "AsyncOpenAI", FakeClient)
+    monkeypatch.setattr(httpx_mod, "AsyncClient", lambda *a, **k: object())
+
+    r = asyncio.run(inst._detect_ui_openai(_png(), ["button"]))
+    assert len(calls) == 2
+    assert calls[0]["extra_body"] == {"reasoning": {"effort": "low"}}
+    assert calls[1]["max_tokens"] == calls[0]["max_tokens"] * 2
+    assert r["elements"][0]["type"] == "button"
 
 
 # ── 工具方法：_estimate_grid / draw_elements / 查找 ─────────────────────────
@@ -956,65 +1024,6 @@ def test_find_element_by_color():
     assert ia_mod.ImageAnalyzer.find_element_by_color(elems, "#3498db") is not None
     assert ia_mod.ImageAnalyzer.find_element_by_color(elems, "#000000") is None
     assert ia_mod.ImageAnalyzer.find_element_by_color([{}], "#fff") is None
-
-
-# ── UIClickHelper ───────────────────────────────────────────────────────────
-
-def test_ui_click_helper_flow(monkeypatch):
-    analyzer = _make()
-    async def fake_detect(data):
-        return {"elements": [{"type": "button", "text": "确定", "center": {"x": 10, "y": 20}}], "layout": {}}
-    analyzer.detect_ui_elements = fake_detect
-    helper = ia_mod.UIClickHelper(analyzer=analyzer)
-
-    els = asyncio.run(helper.detect_from_image(b"img"))
-    assert len(els) == 1
-    assert helper._image_data == b"img"
-
-    helper.set_elements([{"type": "button", "text": "OK", "center": {"x": 100, "y": 100}}])
-    assert helper.find_by_text("OK") is not None
-    assert helper.find_by_text("OK", "input") is None
-    helper.set_elements([{"colors": {"bg": "#fff"}, "center": {"x": 1, "y": 2}}])
-    assert helper.find_by_color("#fff") is not None
-    assert helper.get_click_point({"center": {"x": 5, "y": 6}}, offset_range=0) == (5, 6)
-
-    helper.set_elements([{"type": "button", "text": "OK", "center": {"x": 100, "y": 100}}])
-    assert helper.click(text="OK", offset_range=0) == (100, 100)
-    helper.set_elements([{"colors": {"bg": "#123456"}, "center": {"x": 7, "y": 8}}])
-    assert helper.click(color="#123456", offset_range=0) == (7, 8)
-    helper.set_elements([{"type": "button", "text": "OK", "center": {"x": 1, "y": 2}}])
-    assert helper.click(text="nope") is None
-    assert helper.click() is None
-
-
-def test_ui_click_helper_analyze_with_coordinates(monkeypatch):
-    analyzer = _make(model_type="unavailable")
-    helper = ia_mod.UIClickHelper(analyzer=analyzer)
-    helper.model_type = "unavailable"
-    async def fake_detect(data):
-        return {"elements": [{"type": "button", "text": "确定"}], "layout": {"grid": "1x1"}}
-    helper.detect_ui_elements = fake_detect
-    async def fake_mock(data, prompt):
-        return {"description": "mock answer"}
-    helper._analyze_mock = fake_mock
-    r = asyncio.run(helper.analyze_with_coordinates(b"img", "按钮在哪里"))
-    assert r["answer"] == "mock answer"
-    assert r["raw_query"] == "按钮在哪里"
-    assert r["layout"] == {"grid": "1x1"}
-
-
-def test_ui_click_helper_analyze_with_coordinates_openai(monkeypatch):
-    analyzer = _make(model_type="openai")
-    helper = ia_mod.UIClickHelper(analyzer=analyzer)
-    helper.model_type = "openai"
-    async def fake_detect(data):
-        return {"elements": [], "layout": {}}
-    helper.detect_ui_elements = fake_detect
-    async def fake_oa(data, prompt):
-        return {"description": "openai answer"}
-    helper._analyze_openai = fake_oa
-    r = asyncio.run(helper.analyze_with_coordinates(b"img"))
-    assert r["answer"] == "openai answer"
 
 
 # ── get_default_analyzer ────────────────────────────────────────────────────
