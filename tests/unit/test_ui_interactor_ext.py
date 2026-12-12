@@ -198,18 +198,16 @@ def test_detect_ui_elements_list_bounds_and_screen_scale(monkeypatch):
     """内部截图被缩小：模型返回 [x1,y1,x2,y2] 时需换算回真实屏幕坐标"""
     import io
     from PIL import Image
-    ui = _ui(controller=MagicMock(), analyzer=MagicMock())
-    buf = io.BytesIO()
-    Image.new("RGB", (1280, 800)).save(buf, format="PNG")
-    ui.capture_screen = lambda: buf.getvalue()
-
-    import infra.data_process.core.image_analyzer as ia_mod
     analyzer = MagicMock()
     analyzer.initialize = AsyncMock()
     async def fake_detect(image_data, element_types):
         return {"elements": [{"type": "button", "text": "确定", "bounds": [100, 200, 180, 230]}]}
     analyzer.detect_ui_elements = fake_detect
-    monkeypatch.setattr(ia_mod, "ImageAnalyzer", lambda: analyzer)
+
+    ui = _ui(controller=MagicMock(), analyzer=analyzer)
+    buf = io.BytesIO()
+    Image.new("RGB", (1280, 800)).save(buf, format="PNG")
+    ui.capture_screen = lambda: buf.getvalue()
 
     import pyautogui
     monkeypatch.setattr(pyautogui, "size", lambda: type("S", (), {"width": 1600, "height": 1000})())
@@ -224,18 +222,16 @@ def test_detect_ui_elements_clamps_hallucinated_bounds(monkeypatch):
     """模型给出屏幕外坐标时裁剪，避免点击落到屏幕外"""
     import io
     from PIL import Image
-    ui = _ui(controller=MagicMock(), analyzer=MagicMock())
-    buf = io.BytesIO()
-    Image.new("RGB", (1280, 800)).save(buf, format="PNG")
-    ui.capture_screen = lambda: buf.getvalue()
-
-    import infra.data_process.core.image_analyzer as ia_mod
     analyzer = MagicMock()
     analyzer.initialize = AsyncMock()
     async def fake_detect(image_data, element_types):
         return {"elements": [{"type": "button", "text": "越界", "bounds": [1600, 1800, 2000, 2000]}]}
     analyzer.detect_ui_elements = fake_detect
-    monkeypatch.setattr(ia_mod, "ImageAnalyzer", lambda: analyzer)
+
+    ui = _ui(controller=MagicMock(), analyzer=analyzer)
+    buf = io.BytesIO()
+    Image.new("RGB", (1280, 800)).save(buf, format="PNG")
+    ui.capture_screen = lambda: buf.getvalue()
 
     import pyautogui
     monkeypatch.setattr(pyautogui, "size", lambda: type("S", (), {"width": 1600, "height": 1000})())

@@ -222,8 +222,10 @@ export const useChatStore = defineStore('chat', () => {
     session.currentTitle = found?.title || found?.name || (sid.slice(0, 12) + '...')
     // 工具轨迹从事件日志回放（与运行时同一套 addToolCall/addToolResult）
     await replayToolEvents(sid, 500, userAnchors)
+    if (session.sessionId !== sid) return
     // 派生状态从投影读回（todos/上下文占用/token 用量）；实时帧到达后按 seq 覆盖
     await loadProjections(sid)
+    if (session.sessionId !== sid) return
     ws.reset()
     streamingIdx.value = -1
     // 多会话并行：始终连接目标会话（处理中的其他会话连接保留，互不干扰）
@@ -589,20 +591,24 @@ export const useChatStore = defineStore('chat', () => {
     _thinkingSeen.clear()
   }
 
-  async function _ensureConnected() {
-    if (ws.wsClient.isConnected(session.sessionId)) return true
+  async function _ensureConnected(targetSid = '') {
+    const sid = targetSid || session.sessionId
+    if (!sid) return false
+    if (ws.wsClient.isConnected(sid)) return true
     // 多会话并行：确保当前会话有独立连接（其他会话连接保留）
-    _connectedSids.value.add(session.sessionId)
+    _connectedSids.value.add(sid)
     try {
-      await Promise.race([ws.wsClient.connect(session.sessionId), new Promise(r => setTimeout(r, 8000))])
+      await Promise.race([ws.wsClient.connect(sid), new Promise(r => setTimeout(r, 8000))])
     } catch {}
-    return ws.wsClient.isConnected(session.sessionId)
+    return ws.wsClient.isConnected(sid)
   }
 
   // 发送前确保连接就绪；失败则最多等待 ~8s 重试（对齐 js/pages/chat.js sendMessage）
-  async function _sendWithRetry(payload) {
+  async function _sendWithRetry(payload, targetSid = '') {
+    const sid = targetSid || session.sessionId
+    if (!sid) return false
     for (let w = 0; w < 8; w++) {
-      if (ws.wsClient.send(session.sessionId, payload)) return true
+      if (ws.wsClient.send(sid, payload)) return true
       await new Promise(r => setTimeout(r, 1000))
     }
     return false
@@ -612,15 +618,17 @@ export const useChatStore = defineStore('chat', () => {
     if (!session.sessionId) {
       await session.createSession()
     }
+    const sid = session.sessionId
+    if (!sid) return
     _stopped.value = false
     _lastInput.value = { content, attachments, webSearch, skillId }
     trajectory.value = []
-    _processingSids.value.add(session.sessionId)
-    await _ensureConnected()
-    const ok = await _sendWithRetry({ type: 'input', content, model: currentModel.value, attachments, web_search: !!webSearch, skill_id: skillId || '' })
+    _processingSids.value.add(sid)
+    await _ensureConnected(sid)
+    const ok = await _sendWithRetry({ type: 'input', content, model: currentModel.value, attachments, web_search: !!webSearch, skill_id: skillId || '' }, sid)
     if (!ok) {
-      _processingSids.value.delete(session.sessionId)
-      hint.value = ''
+      _processingSids.value.delete(sid)
+      if (session.sessionId === sid) hint.value = ''
     }
   }
 
@@ -935,6 +943,7 @@ export const useChatStore = defineStore('chat', () => {
       let events = []
       try {
         const r = await endpoints.sessionEvents(sid, after, pageSize)
+        if (session.sessionId && session.sessionId !== sid) return
         events = (r.data?.events) || []
       } catch {
         return
@@ -1037,6 +1046,7 @@ export const useChatStore = defineStore('chat', () => {
     let list = []
     try {
       const r = await endpoints.sessionProjections(sid)
+      if (session.sessionId && session.sessionId !== sid) return
       list = r?.data?.projections || []
     } catch { return }
     for (const p of list) applyProjection(p)

@@ -17,8 +17,16 @@ const detectors = computed(() => {
   return Object.entries(p).map(([step, st]) => ({ step, ok: st === 'ok' || st === true || st === 'healthy' }))
 })
 
-onMounted(async () => { await refresh(); _interval = setInterval(refresh, 10000) })
-onUnmounted(() => { if (_interval) clearInterval(_interval) })
+let _unmounted = false
+onMounted(async () => {
+  await refresh()
+  if (_unmounted) return
+  _interval = setInterval(refresh, 10000)
+})
+onUnmounted(() => {
+  _unmounted = true
+  if (_interval) clearInterval(_interval)
+})
 async function refresh() { try { const r = await endpoints.perceptionStatus(); status.value = r.data || {} } catch {} }
 async function start() { try { await endpoints.startPerception(); toast.show(t('perception.started'), 'success'); refresh() } catch { toast.show(t('perception.startFailed'), 'error') } }
 async function stop() { try { await endpoints.stopPerception(); toast.show(t('perception.stopped'), 'success'); refresh() } catch { toast.show(t('perception.stopFailed'), 'error') } }

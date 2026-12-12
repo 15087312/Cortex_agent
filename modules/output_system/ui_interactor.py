@@ -187,9 +187,9 @@ class UIInteractor:
             return []
 
         try:
-            from infra.data_process.core.image_analyzer import ImageAnalyzer
-            analyzer = ImageAnalyzer()
-            await analyzer.initialize()
+            analyzer = self.image_analyzer
+            if hasattr(analyzer, "initialize") and not getattr(analyzer, "_initialized", True):
+                await analyzer.initialize()
 
             result = await analyzer.detect_ui_elements(image_data, element_types)
 

@@ -29,6 +29,7 @@ export const useHealthStore = defineStore('health', () => {
   }
 
   function startPolling() {
+    stop()
     check()
     _interval = setInterval(check, 15000)
   }

@@ -160,7 +160,7 @@ def test_collect_database_connect_fail(monkeypatch, tmp_path):
     monkeypatch.setattr(_disk_cache_mod.disk_cache, "get_stats", lambda: {"mode": "disk"})
     sc = StatusCollector(ModuleRegistry())
     out = sc._collect_database()
-    assert out["status"] == "healthy"
+    assert out["status"] == "error"
     assert out["tables"] == []
 
 

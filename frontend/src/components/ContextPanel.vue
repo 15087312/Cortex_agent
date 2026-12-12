@@ -21,15 +21,19 @@ const error = ref('')
 const preview = ref(null)
 const expanded = ref({})
 
+let _loadSeq = 0
 async function load() {
-  if (!props.sessionId) {
+  const sid = props.sessionId
+  const seq = ++_loadSeq
+  if (!sid) {
     preview.value = null
     return
   }
   loading.value = true
   error.value = ''
   try {
-    const r = await endpoints.sessionContextPreview(props.sessionId)
+    const r = await endpoints.sessionContextPreview(sid)
+    if (seq !== _loadSeq || props.sessionId !== sid) return
     if (r?.success === false) throw new Error(r?.error?.message || 'failed')
     preview.value = r?.data || null
     const freshWin = Number(preview.value?.window || 0)
@@ -37,10 +41,11 @@ async function load() {
       emit('sync-window', freshWin)
     }
   } catch (e) {
+    if (seq !== _loadSeq || props.sessionId !== sid) return
     preview.value = null
     error.value = String(e?.message || e)
   } finally {
-    loading.value = false
+    if (seq === _loadSeq) loading.value = false
   }
 }
 

@@ -1,6 +1,6 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
-import { endpoints } from '@/api.js'
+import { endpoints, request } from '@/api.js'
 import { useToastStore } from '@/stores/toast.js'
 import { useConfirm } from '@/composables/useDialog.js'
 import Icon from '@/components/Icon.vue'
@@ -47,9 +47,9 @@ async function loadData() {
   loading.value = true
   try {
     const [o, t, ai] = await Promise.all([
-      fetch('/api/management/orchestration', { headers: { Accept: 'application/json' } }).then((r) => r.json()).catch(() => null),
+      request('GET', '/management/orchestration').catch(() => null),
       endpoints.tools().catch(() => null),
-      fetch('/api/tools/ai', { headers: { Accept: 'application/json' } }).then((r) => r.json()).catch(() => null),
+      request('GET', '/tools/ai').catch(() => null),
     ])
     agents.value = o?.data?.agents || []
     const toolsData = t?.data
@@ -70,12 +70,7 @@ async function loadData() {
 async function savePersona(agent) {
   saving.value = agent.role
   try {
-    const r = await fetch('/api/config/persona/' + encodeURIComponent(agent.role), {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ value: drafts.value[agent.role] || '' }),
-    })
-    const d = await r.json()
+    const d = await request('PUT', '/config/persona/' + encodeURIComponent(agent.role), { value: drafts.value[agent.role] || '' })
     if (d.success) toast.show(t('orchestration.personaSaved', { name: agent.name }), 'success')
     else toast.show(t('orchestration.saveFailed') + ': ' + (d.error?.message || ''), 'error')
   } catch (e) { toast.show(t('orchestration.saveFailed'), 'error') }
@@ -85,12 +80,7 @@ async function savePersona(agent) {
 async function saveOverride(agent) {
   saving.value = 'ov_' + agent.role
   try {
-    const r = await fetch('/api/config/persona/' + encodeURIComponent(agent.role), {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ value: drafts.value[agent.role] || '', system_override: overrides.value[agent.role] || '' }),
-    })
-    const d = await r.json()
+    const d = await request('PUT', '/config/persona/' + encodeURIComponent(agent.role), { value: drafts.value[agent.role] || '', system_override: overrides.value[agent.role] || '' })
     if (d.success) toast.show(t('orchestration.overrideSaved', { name: agent.name }), 'success')
     else toast.show(t('orchestration.saveFailed') + ': ' + (d.error?.message || ''), 'error')
   } catch (e) { toast.show(t('orchestration.saveFailed'), 'error') }
@@ -100,12 +90,7 @@ async function saveOverride(agent) {
 async function saveRoleTools(agent) {
   saving.value = 'tools_' + agent.role
   try {
-    const r = await fetch('/api/config/tools/' + encodeURIComponent(agent.role), {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ tools: toolsCfg.value[agent.role] }),
-    })
-    const d = await r.json()
+    const d = await request('PUT', '/config/tools/' + encodeURIComponent(agent.role), { tools: toolsCfg.value[agent.role] })
     if (d.success) toast.show(t('orchestration.toolsSaved', { name: agent.name }), 'success')
     else toast.show(t('orchestration.saveFailed') + ': ' + (d.error?.message || ''), 'error')
   } catch (e) { toast.show(t('orchestration.saveFailed'), 'error') }
@@ -120,12 +105,7 @@ async function saveModelParams(agent) {
   if (p.max_tokens !== '') body.max_tokens = Number(p.max_tokens)
   if (p.reasoning_effort !== '') body.reasoning_effort = p.reasoning_effort
   try {
-    const r = await fetch('/api/config/model-params/' + encodeURIComponent(agent.role), {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ params: body }),
-    })
-    const d = await r.json()
+    const d = await request('PUT', '/config/model-params/' + encodeURIComponent(agent.role), { params: body })
     if (d.success) toast.show(t('orchestration.paramsSaved', { name: agent.name }), 'success')
     else toast.show(t('orchestration.saveFailed') + ': ' + (d.error?.message || ''), 'error')
   } catch (e) { toast.show(t('orchestration.saveFailed'), 'error') }
@@ -135,12 +115,7 @@ async function saveModelParams(agent) {
 async function previewPrompt(agent) {
   promptPreview.value = { open: true, agentName: agent.name, text: '', loading: true }
   try {
-    const r = await fetch('/api/management/orchestration/preview', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ role: agent.role, tier: agent.tier }),
-    })
-    const d = await r.json()
+    const d = await request('POST', '/management/orchestration/preview', { role: agent.role, tier: agent.tier })
     promptPreview.value.text = d?.data?.prompt || ''
   } catch { promptPreview.value.text = t('orchestration.fetchFailed') } finally { promptPreview.value.loading = false }
 }
@@ -148,12 +123,7 @@ async function previewPrompt(agent) {
 async function toggleTool(tool) {
   const next = !tool.enabled
   try {
-    const r = await fetch('/api/tools/enabled/' + encodeURIComponent(tool.name), {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ enabled: next }),
-    })
-    const d = await r.json()
+    const d = await request('PUT', '/tools/enabled/' + encodeURIComponent(tool.name), { enabled: next })
     if (d.success) tool.enabled = next
     else toast.show(t('orchestration.opFailed') + ': ' + (d.error?.message || ''), 'error')
   } catch (e) { toast.show(t('orchestration.opFailed'), 'error') }
@@ -162,12 +132,7 @@ async function toggleTool(tool) {
 async function toggleAgentActive(agent) {
   const next = !agent.active
   try {
-    const r = await fetch('/api/management/orchestration/agents/' + encodeURIComponent(agent.role) + '/active', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ active: next }),
-    })
-    const d = await r.json()
+    const d = await request('PUT', '/management/orchestration/agents/' + encodeURIComponent(agent.role) + '/active', { active: next })
     if (d.success) {
       // 重新加载数据以同步同层其他 agent 状态（总指挥层互斥）
       await loadData()
@@ -187,12 +152,7 @@ async function saveRoleToolsSel() {
   if (!roleToolSel.value) return
   saving.value = 'role_tools'
   try {
-    const r = await fetch('/api/config/tools/' + encodeURIComponent(roleToolSel.value), {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ tools: roleToolCfg.value }),
-    })
-    const d = await r.json()
+    const d = await request('PUT', '/config/tools/' + encodeURIComponent(roleToolSel.value), { tools: roleToolCfg.value })
     if (d.success) toast.show(t('orchestration.roleToolsSaved'), 'success')
     else toast.show(t('orchestration.saveFailed') + ': ' + (d.error?.message || ''), 'error')
   } catch (e) { toast.show(t('orchestration.saveFailed'), 'error') }
@@ -217,8 +177,7 @@ async function viewSource(tool) {
   if (!name) return
   srcModal.value = { open: true, name, source: t('common.loading'), editable: false }
   try {
-    const r = await fetch('/api/tools/source/' + encodeURIComponent(name), { headers: { Accept: 'application/json' } })
-    const d = await r.json()
+    const d = await request('GET', '/tools/source/' + encodeURIComponent(name))
     srcModal.value.source = d?.data?.source || t('orchestration.noSource')
     srcModal.value.editable = !!d?.data?.editable
   } catch { srcModal.value.source = t('orchestration.sourceFailed') }
@@ -276,12 +235,7 @@ function openAiForm(tool) {
 async function submitAiForm() {
   const body = { tool_name: aiForm.value.tool_name, description: aiForm.value.description, code: aiForm.value.code, params: aiForm.value.params }
   try {
-    const r = await fetch('/api/tools/ai' + (editingAi.value ? '/' + encodeURIComponent(editingAi.value) : ''), {
-      method: editingAi.value ? 'PUT' : 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    })
-    const d = await r.json()
+    const d = await request(editingAi.value ? 'PUT' : 'POST', '/tools/ai' + (editingAi.value ? '/' + encodeURIComponent(editingAi.value) : ''), body)
     if (d.success) {
       toast.show(editingAi.value ? t('orchestration.toolUpdated') : t('orchestration.toolCreated'), 'success')
       showAiForm.value = false
@@ -293,8 +247,7 @@ async function submitAiForm() {
 async function deleteAiTool(name) {
   if (!(await confirm(t('orchestration.deleteAiToolConfirm', { name })))) return
   try {
-    const r = await fetch('/api/tools/ai/' + encodeURIComponent(name), { method: 'DELETE' })
-    const d = await r.json()
+    const d = await request('DELETE', '/tools/ai/' + encodeURIComponent(name))
     if (d.success) { toast.show(t('orchestration.toolDeleted'), 'success'); await loadData() }
     else toast.show(t('orchestration.failed') + ': ' + (d.error?.message || ''), 'error')
   } catch (e) { toast.show(t('orchestration.failed'), 'error') }
@@ -313,12 +266,7 @@ async function submitAgentForm() {
   const f = agentForm.value
   if (!f.role || !f.name) { toast.show(t('orchestration.roleNameRequired'), 'error'); return }
   try {
-    const r = await fetch('/api/management/orchestration/agents', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(f),
-    })
-    const d = await r.json()
+    const d = await request('POST', '/management/orchestration/agents', f)
     if (d.success) {
       toast.show(t('orchestration.agentCreated', { name: f.name }), 'success')
       showAgentForm.value = false
@@ -330,8 +278,7 @@ async function submitAgentForm() {
 async function deleteAgent(agent) {
   if (!(await confirm(t('orchestration.deleteAgentConfirm', { name: agent.name })))) return
   try {
-    const r = await fetch('/api/management/orchestration/agents/' + encodeURIComponent(agent.role), { method: 'DELETE' })
-    const d = await r.json()
+    const d = await request('DELETE', '/management/orchestration/agents/' + encodeURIComponent(agent.role))
     if (d.success) {
       toast.show(t('orchestration.agentDeleted', { name: agent.name }), 'success')
       await loadData()
@@ -347,8 +294,7 @@ const selectedPreset = ref('')
 
 async function loadPresets() {
   try {
-    const r = await fetch('/api/management/persona-presets', { headers: { Accept: 'application/json' } })
-    const d = await r.json()
+    const d = await request('GET', '/management/persona-presets')
     personaPresets.value = d?.data?.presets || []
   } catch {}
 }
@@ -361,12 +307,7 @@ async function saveCurrentAsPreset() {
       const p = drafts.value[a.role]
       if (p) personas[a.role] = p
     })
-    const r = await fetch('/api/management/persona-presets', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: presetName.value.trim(), personas }),
-    })
-    const d = await r.json()
+    const d = await request('POST', '/management/persona-presets', { name: presetName.value.trim(), personas })
     if (d.success) {
       toast.show(t('orchestration.presetSaved', { name: presetName.value }), 'success')
       showPresetSave.value = false
@@ -378,8 +319,7 @@ async function saveCurrentAsPreset() {
 
 async function applyPreset(presetId) {
   try {
-    const r = await fetch('/api/management/persona-presets/' + encodeURIComponent(presetId) + '/apply', { method: 'PUT' })
-    const d = await r.json()
+    const d = await request('PUT', '/management/persona-presets/' + encodeURIComponent(presetId) + '/apply')
     if (d.success) {
       toast.show(t('orchestration.presetApplied'), 'success')
       await loadData()
@@ -390,8 +330,7 @@ async function applyPreset(presetId) {
 async function deletePreset(presetId) {
   if (!(await confirm(t('orchestration.deletePresetConfirm')))) return
   try {
-    const r = await fetch('/api/management/persona-presets/' + encodeURIComponent(presetId), { method: 'DELETE' })
-    const d = await r.json()
+    const d = await request('DELETE', '/management/persona-presets/' + encodeURIComponent(presetId))
     if (d.success) { toast.show(t('orchestration.presetDeleted'), 'success'); await loadPresets() }
     else toast.show(t('orchestration.deleteFailed'), 'error')
   } catch (e) { toast.show(t('orchestration.deleteFailed'), 'error') }

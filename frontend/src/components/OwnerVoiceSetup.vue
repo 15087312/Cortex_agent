@@ -38,6 +38,9 @@ let _recorder = null
 let _stream = null
 let _timer = null
 let _chunks = []
+let _testTimer = null
+let _testStream = null
+let _testRecorder = null
 
 const recordedCount = computed(() => (props.samples || []).filter(Boolean).length)
 const allRecorded = computed(() => recordedCount.value >= 3)
@@ -114,23 +117,31 @@ async function runOwnerTest() {
   micError.value = ''
   testResult.value = null
   testing.value = true
+  let stream = null
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+    _testStream = stream
     const chunks = []
     const rec = new MediaRecorder(stream)
+    _testRecorder = rec
     await new Promise((resolve) => {
       rec.ondataavailable = (ev) => { if (ev.data?.size) chunks.push(ev.data) }
       rec.onstop = resolve
       rec.start()
-      setTimeout(() => { if (rec.state !== 'inactive') rec.stop() }, 3000)
+      _testTimer = setTimeout(() => { if (rec.state !== 'inactive') rec.stop() }, 3000)
     })
-    try { stream.getTracks().forEach((t) => t.stop()) } catch {}
     const blob = new Blob(chunks, { type: rec.mimeType || 'audio/webm' })
     const r = await store.testOwnerVoice(blob)
     testResult.value = r?.data || null
   } catch (e) {
     micError.value = e?.body?.message || e?.message || '主人声音测试失败'
   } finally {
+    if (_testTimer) { clearTimeout(_testTimer); _testTimer = null }
+    _testRecorder = null
+    if (stream) {
+      try { stream.getTracks().forEach((t) => t.stop()) } catch {}
+    }
+    _testStream = null
     testing.value = false
   }
 }
@@ -140,6 +151,14 @@ onUnmounted(() => {
     try { _recorder.stop() } catch {}
   }
   _stopStream()
+  if (_testTimer) { clearTimeout(_testTimer); _testTimer = null }
+  if (_testRecorder && _testRecorder.state !== 'inactive') {
+    try { _testRecorder.stop() } catch {}
+  }
+  if (_testStream) {
+    try { _testStream.getTracks().forEach((t) => t.stop()) } catch {}
+    _testStream = null
+  }
 })
 </script>
 

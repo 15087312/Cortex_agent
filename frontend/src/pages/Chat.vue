@@ -6,7 +6,7 @@ import { useChatStore } from '@/stores/chat.js'
 import { useSessionStore } from '@/stores/session.js'
 import { useToastStore } from '@/stores/toast.js'
 import { useWsStore } from '@/ws/store.js'
-import { endpoints } from '@/api.js'
+import { endpoints, request } from '@/api.js'
 import { useConfirm, usePrompt } from '@/composables/useDialog.js'
 import ChatMessage from '@/components/ChatMessage.vue'
 import ChatInput from '@/components/ChatInput.vue'
@@ -60,22 +60,16 @@ const activeSkill = computed(() => {
 async function loadTodos() {
   try {
     const sid = session.sessionId || ''
-    const r = await fetch('/api/management/todos?session_id=' + encodeURIComponent(sid), { headers: { Accept: 'application/json' } })
-    const d = await r.json()
+    const d = await request('GET', '/management/todos?session_id=' + encodeURIComponent(sid))
     todos.value = d?.data?.todos || []
   } catch {}
 }
-async function toggleTodo(t) {
-  const next = t.status === 'completed' ? 'pending' : 'completed'
+async function toggleTodo(todo) {
+  const next = todo.status === 'completed' ? 'pending' : 'completed'
   try {
     const sid = session.sessionId || ''
-    const r = await fetch('/api/management/todos/' + encodeURIComponent(t.id) + '/status?session_id=' + encodeURIComponent(sid), {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ status: next }),
-    })
-    const d = await r.json()
-    if (d.success) t.status = next
+    const d = await request('PUT', '/management/todos/' + encodeURIComponent(todo.id) + '/status?session_id=' + encodeURIComponent(sid), { status: next })
+    if (d.success) todo.status = next
     else toast.show(t('chat.updateFailed') + ': ' + (d.error?.message || ''), 'error')
   } catch { toast.show(t('chat.updateFailed'), 'error') }
 }
@@ -437,10 +431,12 @@ function _onContextWindowUpdated(e) {
   if (win > 0) chat.contextWindowSize = win
 }
 
+let _unmounted = false
 onMounted(async () => {
   window.addEventListener('cortex-context-window-updated', _onContextWindowUpdated)
   // 先注册 WS 监听，避免会话列表请求（快速启动时可能重试）阻塞对话功能初始化
   await chat.init()
+  if (_unmounted) return
   // 支持从仪表盘等通过 ?session= 跳转到指定会话
   // 必须走 switchToSession：加载历史消息 + 建立该会话的 WS 连接，
   // 仅设置 sessionId（switchSession）会导致历史不加载、回复接收不到
@@ -448,6 +444,7 @@ onMounted(async () => {
   if (qsid) {
     try {
       await chat.switchToSession(String(qsid))
+      if (_unmounted) return
       renderLimit.value = RENDER_LIMIT
       scrollBottom(true)
     } catch {}
@@ -487,6 +484,7 @@ onActivated(() => {
 })
 
 onUnmounted(() => {
+  _unmounted = true
   window.removeEventListener('cortex-context-window-updated', _onContextWindowUpdated)
   ws.wsClient.off('thinking', _onThinking)
   ws.wsClient.off('message', _onMessage)
@@ -630,7 +628,7 @@ async function handleClearChat() {
   chat.clearMessages()
   try {
     if (session.sessionId) {
-      await fetch('/api/stream/session/' + encodeURIComponent(session.sessionId) + '/messages', { method: 'DELETE' })
+      await request('DELETE', '/stream/session/' + encodeURIComponent(session.sessionId) + '/messages')
       await session.loadSessions()
     }
   } catch { toast.show(t('chat.localClearedBackendFailed'), 'error') }

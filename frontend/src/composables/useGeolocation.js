@@ -14,16 +14,21 @@ export function useGeolocation() {
   const position = ref(null) // { latitude, longitude, accuracy, ... }
   const error = ref(null)
 
+  let _permStatus = null
+  const _onPermChange = () => {
+    if (_permStatus) permission.value = _permStatus.state
+  }
+
   function _start() {
     if (!supported.value) return
+    _stop()
     // Query permission state
     if (navigator.permissions) {
       navigator.permissions.query({ name: 'geolocation' }).then((status) => {
+        _permStatus = status
         permission.value = status.state
-        status.addEventListener('change', () => {
-          permission.value = status.state
-        })
-      })
+        status.addEventListener('change', _onPermChange)
+      }).catch(() => {})
     }
     // Start watching
     _watchId = navigator.geolocation.watchPosition(
@@ -48,6 +53,10 @@ export function useGeolocation() {
   }
 
   function _stop() {
+    if (_permStatus) {
+      _permStatus.removeEventListener?.('change', _onPermChange)
+      _permStatus = null
+    }
     if (_watchId != null) {
       navigator.geolocation.clearWatch(_watchId)
       _watchId = null

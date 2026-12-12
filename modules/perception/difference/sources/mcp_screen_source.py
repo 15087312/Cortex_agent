@@ -77,6 +77,7 @@ class ScreenDiffSource(DifferenceSource):
         self._thread: Optional[threading.Thread] = None
         self._proc: Optional[subprocess.Popen] = None
         self._lock = threading.RLock()  # 可重入：_ensure_process 持锁 → _close_process 需要再次 acquire
+        self._rpc_lock = threading.Lock()  # 串行化 _call_mcp_tool 的请求/响应，避免并发交错
         self._event_bus: Optional[PerceptionEventBus] = None  # 延迟获取，避免循环导入
         self._resp_queue: Queue = Queue()  # 跨平台：工作线程读 stdout 放入队列
         self._reader_thread: Optional[threading.Thread] = None
@@ -267,15 +268,23 @@ class ScreenDiffSource(DifferenceSource):
         self._reader_running = False
         with self._lock:
             if self._proc:
+                proc = self._proc
+                self._proc = None
                 try:
-                    self._proc.terminate()
-                    self._proc.wait(timeout=2)
+                    proc.terminate()
+                    proc.wait(timeout=2)
                 except Exception:
                     try:
-                        self._proc.kill()
+                        proc.kill()
+                        proc.wait(timeout=1)
                     except Exception as _swallowed_err:
                         logger.debug(f"[_close_process] ignored Exception: {_swallowed_err}")
-                self._proc = None
+                for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                    if pipe:
+                        try:
+                            pipe.close()
+                        except Exception:
+                            pass
         # 等待旧 reader 线程退出，避免重启后新旧线程竞争读新进程 stdout
         if self._reader_thread:
             self._reader_thread.join(timeout=3)
@@ -304,51 +313,52 @@ class ScreenDiffSource(DifferenceSource):
 # @link:block FnModulesPerceptionDifferenceSourcesMcpScreenSourceCallMcpTool_17d12c = Structure
     def _call_mcp_tool(self, tool_name: str, arguments: dict = None) -> Optional[dict]:
         """调用 MCP 工具的简化封装"""
-        ScreenDiffSource._req_counter += 1
-        req_id = f"tool_{ScreenDiffSource._req_counter}"
-        req = {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "method": "tools/call",
-            "params": {
-                "name": tool_name,
-                "arguments": arguments or {},
-            },
-        }
-        t0 = time.time()
-        self._send_request(req)
-        resp = self._read_response(timeout=_RESPONSE_TIMEOUT, expected_id=req_id)
-        elapsed = time.time() - t0
-        if elapsed > 5:
-            logger.debug(f"[{tool_name}] {elapsed:.1f}s (慢)")
-        if resp is None:
-            # 单次超时只记 warn（可能是偶发慢）；连续 2 次无响应即重启，保证恢复及时。
-            # stderr 已由 StderrDrain 持续排空，不会再出现"管道写满假死"。
-            self._consecutive_timeouts += 1
-            if self._consecutive_timeouts >= _FORCE_RESTART_TIMEOUTS:
-                alive = self._proc is not None and self._proc.poll() is None
-                logger.error(
-                    f"[{tool_name}] 连续 {self._consecutive_timeouts} 次无响应 "
-                    f"(超时 {_RESPONSE_TIMEOUT:.0f}s, 等待 {elapsed:.1f}s, 进程{'存活' if alive else '已退出'})，"
-                    "强制重启子进程"
-                )
-                self._close_process()
-            else:
-                logger.warning(
-                    f"[{tool_name}] 无响应 (超时 {_RESPONSE_TIMEOUT:.0f}s, 等待 {elapsed:.1f}s)，"
-                    "下轮重试"
-                )
+        with self._rpc_lock:
+            ScreenDiffSource._req_counter += 1
+            req_id = f"tool_{ScreenDiffSource._req_counter}"
+            req = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {
+                    "name": tool_name,
+                    "arguments": arguments or {},
+                },
+            }
+            t0 = time.time()
+            self._send_request(req)
+            resp = self._read_response(timeout=_RESPONSE_TIMEOUT, expected_id=req_id)
+            elapsed = time.time() - t0
+            if elapsed > 5:
+                logger.debug(f"[{tool_name}] {elapsed:.1f}s (慢)")
+            if resp is None:
+                # 单次超时只记 warn（可能是偶发慢）；连续 2 次无响应即重启，保证恢复及时。
+                # stderr 已由 StderrDrain 持续排空，不会再出现"管道写满假死"。
+                self._consecutive_timeouts += 1
+                if self._consecutive_timeouts >= _FORCE_RESTART_TIMEOUTS:
+                    alive = self._proc is not None and self._proc.poll() is None
+                    logger.error(
+                        f"[{tool_name}] 连续 {self._consecutive_timeouts} 次无响应 "
+                        f"(超时 {_RESPONSE_TIMEOUT:.0f}s, 等待 {elapsed:.1f}s, 进程{'存活' if alive else '已退出'})，"
+                        "强制重启子进程"
+                    )
+                    self._close_process()
+                else:
+                    logger.warning(
+                        f"[{tool_name}] 无响应 (超时 {_RESPONSE_TIMEOUT:.0f}s, 等待 {elapsed:.1f}s)，"
+                        "下轮重试"
+                    )
+                return None
+            if resp and "result" in resp:
+                content = resp["result"].get("content", [])
+                for item in content:
+                    if item.get("type") == "text":
+                        text = item.get("text", "")
+                        try:
+                            return json.loads(text)
+                        except json.JSONDecodeError:
+                            return {"text": text}
             return None
-        if resp and "result" in resp:
-            content = resp["result"].get("content", [])
-            for item in content:
-                if item.get("type") == "text":
-                    text = item.get("text", "")
-                    try:
-                        return json.loads(text)
-                    except json.JSONDecodeError:
-                        return {"text": text}
-        return None
 
 # @link:block FnModulesPerceptionDifferenceSourcesMcpScreenSourceCapture_b094c8 = Structure
     def capture(self) -> Optional[dict]:

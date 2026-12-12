@@ -301,6 +301,8 @@ function installStatusText(st) {
   return t(map[st] || st || '')
 }
 
+let _installUnmounted = false
+
 function _stopInstallWatchers() {
   if (_installAbort) { try { _installAbort.abort() } catch {} _installAbort = null }
   if (_installPollTimer) { clearInterval(_installPollTimer); _installPollTimer = null }
@@ -357,6 +359,7 @@ function _watchInstallTask(taskId) {
       },
       ctrl.signal,
     ).catch(() => {
+      if (_installUnmounted || ctrl.signal.aborted) return
       // SSE 断开或环境不支持流式 body 时无缝退化为轮询，确保进度条始终实时更新
       if (activeInstallTask.value?.task_id === taskId && isInstallRunning.value) {
         _startPollingInstallTask(taskId)
@@ -418,6 +421,7 @@ async function restoreActiveInstallTask() {
 }
 
 onUnmounted(() => {
+  _installUnmounted = true
   _stopInstallWatchers()
 })
 const debugEnabled = boolCfg('DEBUG', false)

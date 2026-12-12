@@ -438,7 +438,7 @@ class AuthoredPluginStore:
     def __init__(self, path: Optional[Path] = None) -> None:
         raw = path or os.environ.get("CORTEX_AUTHORED_PLUGINS_FILE") or _DEFAULT_STORE_FILE
         self._path = Path(raw)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
 # @link:block FnModulesSharedPluginAuthoringPath_7eeb2b = Structure
     @property

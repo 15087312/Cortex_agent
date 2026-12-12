@@ -47,6 +47,7 @@ class ScreenMonitorSource:
         # 持久子进程状态
         self._proc: Optional[subprocess.Popen] = None
         self._lock = threading.RLock()
+        self._rpc_lock = threading.Lock()  # 串行化 _call_mcp_tool 的请求/响应
         self._reader_running = False
         self._reader_thread: Optional[threading.Thread] = None
         self._resp_queue: Queue = Queue()
@@ -139,15 +140,23 @@ class ScreenMonitorSource:
         self._reader_running = False
         with self._lock:
             if self._proc:
+                proc = self._proc
+                self._proc = None
                 try:
-                    self._proc.terminate()
-                    self._proc.wait(timeout=2)
+                    proc.terminate()
+                    proc.wait(timeout=2)
                 except Exception:
                     try:
-                        self._proc.kill()
+                        proc.kill()
+                        proc.wait(timeout=1)
                     except Exception as _swallowed_err:
                         logger.debug(f"[_close_process] ignored Exception: {_swallowed_err}")
-                self._proc = None
+                for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                    if pipe:
+                        try:
+                            pipe.close()
+                        except Exception:
+                            pass
         # 等待旧 reader 线程退出，避免重启后新旧线程竞争读新进程 stdout
         if self._reader_thread:
             self._reader_thread.join(timeout=3)
@@ -172,40 +181,41 @@ class ScreenMonitorSource:
 
 # @link:block FnModulesPerceptionDifferenceSourcesScreenMonitorSourceCallMcpTool_4b7a6 = Structure
     def _call_mcp_tool(self, tool_name: str, arguments: dict = None) -> Optional[dict]:
-        ScreenMonitorSource._req_counter += 1
-        req_id = f"tool_{ScreenMonitorSource._req_counter}"
-        req = {"jsonrpc": "2.0", "id": req_id,
-               "method": "tools/call", "params": {"name": tool_name, "arguments": arguments or {}}}
-        t0 = time.time()
-        self._send_request(req)
-        resp = self._read_response(timeout=_RESPONSE_TIMEOUT, expected_id=req_id)
-        elapsed = time.time() - t0
-        if elapsed > 15:
-            logger.debug(f"[{tool_name}] 响应 {elapsed:.1f}s (慢)")
-        if resp and "result" in resp:
-            for item in resp["result"].get("content", []):
-                if item.get("type") == "text":
-                    text = item.get("text", "")
-                    if tool_name == "analyze_ui_elements":
-                        return self._parse_ui_elements(text)
-                    return {"text": text}
-        else:
-            # 单次超时只记日志；连续 2 次无响应即重启（stderr 已持续排空，不会假死）。
-            self._consecutive_timeouts += 1
-            if self._consecutive_timeouts >= _FORCE_RESTART_TIMEOUTS:
-                alive = self._proc is not None and self._proc.poll() is None
-                logger.error(
-                    f"[{tool_name}] 连续 {self._consecutive_timeouts} 次无响应 "
-                    f"(超时 {_RESPONSE_TIMEOUT}s, 等待 {elapsed:.1f}s, 进程{'存活' if alive else '已退出'})，"
-                    "强制重启子进程"
-                )
-                self._close_process()
+        with self._rpc_lock:
+            ScreenMonitorSource._req_counter += 1
+            req_id = f"tool_{ScreenMonitorSource._req_counter}"
+            req = {"jsonrpc": "2.0", "id": req_id,
+                   "method": "tools/call", "params": {"name": tool_name, "arguments": arguments or {}}}
+            t0 = time.time()
+            self._send_request(req)
+            resp = self._read_response(timeout=_RESPONSE_TIMEOUT, expected_id=req_id)
+            elapsed = time.time() - t0
+            if elapsed > 15:
+                logger.debug(f"[{tool_name}] 响应 {elapsed:.1f}s (慢)")
+            if resp and "result" in resp:
+                for item in resp["result"].get("content", []):
+                    if item.get("type") == "text":
+                        text = item.get("text", "")
+                        if tool_name == "analyze_ui_elements":
+                            return self._parse_ui_elements(text)
+                        return {"text": text}
             else:
-                logger.error(
-                    f"[{tool_name}] 无响应 (超时 {_RESPONSE_TIMEOUT}s, 实际等待 {elapsed:.1f}s)，"
-                    "下轮重试"
-                )
-        return None
+                # 单次超时只记日志；连续 2 次无响应即重启（stderr 已持续排空，不会假死）。
+                self._consecutive_timeouts += 1
+                if self._consecutive_timeouts >= _FORCE_RESTART_TIMEOUTS:
+                    alive = self._proc is not None and self._proc.poll() is None
+                    logger.error(
+                        f"[{tool_name}] 连续 {self._consecutive_timeouts} 次无响应 "
+                        f"(超时 {_RESPONSE_TIMEOUT}s, 等待 {elapsed:.1f}s, 进程{'存活' if alive else '已退出'})，"
+                        "强制重启子进程"
+                    )
+                    self._close_process()
+                else:
+                    logger.error(
+                        f"[{tool_name}] 无响应 (超时 {_RESPONSE_TIMEOUT}s, 实际等待 {elapsed:.1f}s)，"
+                        "下轮重试"
+                    )
+            return None
 
 # @link:block FnModulesPerceptionDifferenceSourcesScreenMonitorSourceReadResponse_de8f = Structure
     def _read_response(self, timeout: float = 5.0, expected_id: Optional[str] = None) -> Optional[dict]:

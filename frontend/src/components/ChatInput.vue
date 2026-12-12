@@ -220,9 +220,13 @@ async function toggleRecording() {
   }
 }
 
+let activeStream = null
+
 async function startRecording() {
+  let stream = null
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+    activeStream = stream
     const mime = pickAudioMimeType()
     mediaRecorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream)
     audioChunks = []
@@ -232,7 +236,8 @@ async function startRecording() {
     }
 
     mediaRecorder.onstop = async () => {
-      stream.getTracks().forEach(t => t.stop())
+      try { stream.getTracks().forEach(t => t.stop()) } catch {}
+      if (activeStream === stream) activeStream = null
       const blob = new Blob(audioChunks, { type: mediaRecorder?.mimeType || mime || 'audio/webm' })
       audioChunks = []
       await transcribeAudio(blob)
@@ -241,6 +246,10 @@ async function startRecording() {
     mediaRecorder.start()
     recording.value = true
   } catch (e) {
+    if (stream) {
+      try { stream.getTracks().forEach(t => t.stop()) } catch {}
+      if (activeStream === stream) activeStream = null
+    }
     emit('toast', { message: t('chatInput.micError'), type: 'error' })
   }
 }
@@ -292,6 +301,13 @@ onMounted(() => {
 onUnmounted(() => {
   window.removeEventListener('cortex-focus-input', _onFocusRequest)
   document.removeEventListener('click', _onDocClick)
+  if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+    try { mediaRecorder.stop() } catch {}
+  }
+  if (activeStream) {
+    try { activeStream.getTracks().forEach(t => t.stop()) } catch {}
+    activeStream = null
+  }
 })
 
 function handleSend() {

@@ -1,7 +1,7 @@
 <script setup>
 import { ref, computed, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
-import { endpoints } from '@/api.js'
+import { endpoints, request } from '@/api.js'
 import Icon from '@/components/Icon.vue'
 import TrajectoryTimeline from '@/components/TrajectoryTimeline.vue'
 import { useI18n } from 'vue-i18n'
@@ -61,8 +61,16 @@ async function loadData() {
 }
 
 let timer = null
-onMounted(async () => { await loadData(); timer = setInterval(loadData, 30000) })
-onBeforeUnmount(() => { if (timer) clearInterval(timer) })
+let _unmounted = false
+onMounted(async () => {
+  await loadData()
+  if (_unmounted) return
+  timer = setInterval(loadData, 30000)
+})
+onBeforeUnmount(() => {
+  _unmounted = true
+  if (timer) clearInterval(timer)
+})
 
 // ── API 请求日志（持久化，可筛选/分页/统计）──
 const apiReq = ref({ items: [], total: 0 })
@@ -80,8 +88,7 @@ async function loadApiRequests() {
     if (f.since_hours) q.set('since_hours', f.since_hours)
     q.set('limit', API_PAGE)
     q.set('offset', apiReqPage.value * API_PAGE)
-    const r = await fetch('/api/management/api-requests?' + q.toString(), { headers: { Accept: 'application/json' } })
-    const d = await r.json()
+    const d = await request('GET', '/management/api-requests?' + q.toString())
     apiReq.value = d?.data || { items: [], total: 0 }
   } catch (e) {}
 }
@@ -89,8 +96,7 @@ async function loadApiStats() {
   try {
     const f = apiReqFilter.value
     const q = f.since_hours ? '?since_hours=' + f.since_hours : ''
-    const r = await fetch('/api/management/api-requests/stats' + q, { headers: { Accept: 'application/json' } })
-    const d = await r.json()
+    const d = await request('GET', '/management/api-requests/stats' + q)
     apiReqStats.value = d?.data || null
   } catch (e) {}
 }

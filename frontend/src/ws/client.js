@@ -88,14 +88,19 @@ class WsClient {
     }
     conn.onclose = () => { if (rec.shouldReconnect) this._scheduleRetry(sid, rec) }
     conn.onerror = (e) => { console.error('WS error:', e) }
+    if (rec.timeoutId) { clearTimeout(rec.timeoutId); rec.timeoutId = null }
     rec.timeoutId = setTimeout(() => { rec.resolve?.(); rec.resolve = null }, 8000)
   }
 
   _scheduleRetry(sid, rec) {
+    if (!rec.shouldReconnect || this._conns[sid] !== rec) return
     if (rec.attempt >= MAX_RETRY) { rec.reject?.('max retries'); rec.reject = null; return }
     const d = [1, 2, 4][rec.attempt] * 1000
     rec.attempt++
-    setTimeout(() => {
+    if (rec.retryTimerId) { clearTimeout(rec.retryTimerId); rec.retryTimerId = null }
+    rec.retryTimerId = setTimeout(() => {
+      rec.retryTimerId = null
+      if (!rec.shouldReconnect || this._conns[sid] !== rec) return
       // 重连前非阻塞地重新拉取 key/端口（快速启动时首次检测可能失败或后端端口回退）
       try { autoDetectApiKey() } catch {}
       try { this._resolveBackendPort() } catch {}
@@ -107,6 +112,7 @@ class WsClient {
     const rec = this._conns[sid]
     if (!rec) return
     rec.shouldReconnect = false
+    if (rec.retryTimerId) { clearTimeout(rec.retryTimerId); rec.retryTimerId = null }
     if (rec.conn) { rec.conn.close(); rec.conn = null }
     if (rec.timeoutId) { clearTimeout(rec.timeoutId); rec.timeoutId = null }
     delete this._conns[sid]

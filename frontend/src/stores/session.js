@@ -37,13 +37,16 @@ export const useSessionStore = defineStore('session', () => {
       try {
         const r = await endpoints.sessions()
         const list = r.data || []
-        if (list.length || attempt >= maxAttempts) {
+        if (list.length) {
           sessions.value = list
           _stopRetry()
           return
         }
       } catch { /* 后端尚未就绪，继续重试 */ }
-      attempt++
+      if (++attempt >= maxAttempts) {
+        _stopRetry()
+        return
+      }
       _retryTimer = setTimeout(tick, 1000)
     }
     _retryTimer = setTimeout(tick, 1000)

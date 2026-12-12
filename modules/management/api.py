@@ -15,7 +15,7 @@ API 端点：
 9. /database - 数据库状态
 10. /resources - 资源状态
 """
-from fastapi import APIRouter, Query, Path
+from fastapi import APIRouter, HTTPException, Query, Path
 from datetime import datetime
 from pathlib import Path as FilePath
 
@@ -1000,12 +1000,19 @@ async def clear_memory(
     scope: str = Query("short_term", description="清理范围: short_term / long_term / all")
 ):
     """清空记忆"""
+    if scope not in ("short_term", "long_term", "all"):
+        raise HTTPException(status_code=400, detail=f"无效的清理范围: {scope}")
+    if scope != "all":
+        return {
+            "success": True,
+            "data": {"message": f"EventStore 仅支持全量清理，已跳过 {scope} 范围清理（如需清空请传 scope=all）", "cleared": False}
+        }
     from modules.memory import EventStore
     store = EventStore.get_instance()
     store.clear_all()
     return {
         "success": True,
-        "data": {"message": "事件记忆已清空"}
+        "data": {"message": "事件记忆已清空", "cleared": True}
     }
 
 
